@@ -25,6 +25,9 @@ ALIGNER_MODEL = Path("edits/models/japanese-wav2vec2-large-rs35kh-2162c9ed")
 ALIGNER_CODE = Path("src/replay/speech_onsets.py")
 CODE_NAME = "aligner-code.txt"
 MAX_TOKENS = 200000
+# A run this long cannot be drawn on one caption page, so merging it onto a single onset
+# rebuilds the over-budget token that refinement exists to split.
+COLLAPSED_RUN = 8
 SOURCE_NAME = "tokens.json"
 REFINED_NAME = "refined.json"
 
@@ -181,10 +184,44 @@ def _split(
     entries: list[object],
     rate: int,
 ) -> dict[int, tuple[SpokenToken, ...]] | None:
-    """Per-segment local-clock windows, each keeping its segment's exact text."""
+    """Per-segment local-clock windows, each keeping its segment's exact text.
+
+    A recognized token can start inside a segment while nearly all of its audio is in the next
+    one: the whole 59-second fallback chunk that begins on segment 35's last frame belongs to
+    segment 36. Its measured characters are captioned by the segment whose window holds their
+    onset, when that segment also claims the source token, so no segment has to cram a phrase
+    it cannot display onto the last onset it owns.
+    """
     owner = _owner([text for text, _, _ in refined], stream)
     if owner is None:
         return None
+    # Membership follows the source token, so a boundary can never cut a token's characters
+    # apart from the text the segment already claims. The windows are read once so a character
+    # can be handed to a segment that comes later in the same pass.
+    spans: dict[int, tuple[float, float]] = {}
+    claims: dict[int, set[int]] = {}
+    for value in entries:
+        row = record(value)
+        number = _integer(row.get("segment"))
+        offset = _integer(row.get("offsetFrame")) / rate
+        duration = _integer(row.get("frames")) / rate
+        spans[number] = (offset, offset + duration)
+        claims[number] = {
+            index for index, token in enumerate(stream) if offset <= token.start < offset + duration
+        }
+    # The segment whose audio holds this character's measured onset and also claims its token,
+    # or None when no window does (then the character stays with the token's own segment).
+    host: list[int | None] = [
+        next(
+            (
+                number
+                for number, (low, high) in spans.items()
+                if owner[index] in claims[number] and low <= start < high
+            ),
+            None,
+        )
+        for index, (_, start, _) in enumerate(refined)
+    ]
     result: dict[int, tuple[SpokenToken, ...]] = {}
     # Refined spans may overlap a segment boundary, but starts must still increase in text
     # order: a caption that begins before the one before it has no honest display slot.
@@ -194,25 +231,71 @@ def _split(
         number = _integer(row.get("segment"))
         offset = _integer(row.get("offsetFrame")) / rate
         duration = _integer(row.get("frames")) / rate
-        # Membership follows the source token, so a boundary can never cut a token's
-        # characters apart from the text the segment already claims.
-        members = {
-            index for index, token in enumerate(stream) if offset <= token.start < offset + duration
-        }
+        members = claims[number]
         # A character the aligner left with a zero-length span still has a measured onset: it
         # stays visible until the next onset, so its end comes from that onset. Merging it onto
         # the previous onset instead rebuilt the over-budget token this refinement must split.
         characters = [
-            (index, text, start, end)
-            for index, (text, start, end) in zip(owner, refined, strict=True)
+            (index, order, text, start, end)
+            for order, (index, (text, start, end)) in enumerate(zip(owner, refined, strict=True))
             if index in members
         ]
+        # A measurement that puts a token's characters past this segment's end is not a
+        # measurement of this segment's audio: the cut removed it, and clamping those characters
+        # onto the last onset rebuilt exactly the over-budget token refinement exists to split.
+        # The recognizer's own even split stays inside the token's span, so the token uses it.
+        kept_starts: dict[int, list[float]] = {}
+        for index, order, _, start, _ in characters:
+            if host[order] in (None, number):
+                kept_starts.setdefault(index, []).append(start)
+        # An aligner that loses sync puts a whole run of one token's characters on a single
+        # display frame. A run that long can never be drawn, and merging it onto one onset
+        # rebuilt the over-budget token this refinement must split, so the retry was refused
+        # for the native pass's reason. When the token's own measured span still holds a frame
+        # per character, the token takes the even split below instead of an instant no caption
+        # can be drawn at; its other characters keep their measured onsets when no run of the
+        # token collapsed, so a merely crowded token is not flattened.
+        runs: list[list[int]] = []
+        previous: tuple[int, int] | None = None
+        for index, order, _, start, _ in characters:
+            if host[order] not in (None, number):
+                continue
+            key = (index, ceil(start * rate))
+            if previous == key:
+                runs[-1][1] += 1
+            else:
+                runs.append([index, 1])
+            previous = key
+        even_split = {
+            index
+            for index, length in runs
+            if length >= COLLAPSED_RUN
+            and (stream[index].end - stream[index].start) * rate >= len(kept_starts[index])
+        } | {index for index, starts in kept_starts.items() if max(starts) - offset >= duration}
+        if even_split:
+            positions: dict[int, int] = {}
+            kept: list[tuple[int, int, str, float, float]] = []
+            for index, order, text, start, end in characters:
+                if index in even_split and host[order] in (None, number):
+                    token = stream[index]
+                    position = positions.get(index, 0)
+                    positions[index] = position + 1
+                    start = token.start + (token.end - token.start) * position / len(token.text)
+                    # Its end comes from the next character's onset, as for a zero-length span.
+                    end = start
+                kept.append((index, order, text, start, end))
+            characters = kept
         window: list[SpokenToken] = []
         prefix = ""
-        for position, (index, text, start, end) in enumerate(characters):
+        last_source: int | None = None
+        for position, (index, order, text, start, end) in enumerate(characters):
+            if host[order] is not None and host[order] != number:
+                # Another segment owns this audio and claims the token, so it captions this
+                # character; keeping it here would cram text past this segment's own clock.
+                continue
             if end <= start:
                 end = next(
-                    (later for _, _, later, _ in characters[position + 1 :] if later > start),
+                    (later for _, _, _, later, _ in characters[position + 1 :] if later > start),
                     start + 1.0 / rate,
                 )
             if not window:
@@ -229,29 +312,64 @@ def _split(
             if (
                 high > low
                 and ceil(low * rate) / rate < duration
-                and (not window or low > window[-1].start)
+                # Two characters the aligner placed on the same display frame share one onset:
+                # a raw comparison let them become separate tokens, and the pager then had to
+                # push the second page onto the next frame, which at a segment end leaves it
+                # with no frame at all.
+                and (not window or ceil(low * rate) > ceil(window[-1].start * rate))
             ):
                 # A refined character belongs to the utterance it was aligned from. A label
                 # minted per character made every caption one character wide: caption planning
                 # resets on any utterance change, so no word could ever be grouped or carried.
                 window.append(SpokenToken(prefix + text, low, high, stream[index].utterance))
                 last_start = start
+                last_source = index
                 prefix = ""
-            elif window:
+            elif window and (
+                index == last_source or high <= low or ceil(low * rate) / rate >= duration
+            ):
                 # A character the aligner left with no span, or on an onset it already gave
-                # another character (its times are frame-quantized), keeps its text on the
-                # previous onset rather than losing it or inventing a distinguishable time.
+                # another character of the same token (its times are frame-quantized), keeps
+                # its text on the previous onset rather than losing it or inventing a
+                # distinguishable time.
                 last = window[-1]
                 window[-1] = SpokenToken(
                     last.text + text, last.start, max(last.end, high), last.utterance
                 )
+            elif window:
+                # A different recognized token cannot share the previous token's onset: the
+                # caption planner refuses two lexical tokens at one instant. Merging it instead
+                # rebuilt a whole staccato run as one caption token that no page can draw, so the
+                # refined retry was refused for the native pass's reason. It takes the next
+                # display frame its own measured span can hold.
+                bumped = (ceil(window[-1].start * rate) + 1) / rate
+                if bumped < duration:
+                    window.append(
+                        SpokenToken(
+                            text,
+                            bumped,
+                            min(duration, max(high, bumped + 1.0 / rate)),
+                            stream[index].utterance,
+                        )
+                    )
+                    last_source = index
+                    last_start = offset + bumped
+                else:
+                    # The segment's last frame has no successor inside its own clock, so the text
+                    # keeps the previous onset rather than a time this segment cannot show.
+                    last = window[-1]
+                    window[-1] = SpokenToken(
+                        last.text + text, last.start, max(last.end, high), last.utterance
+                    )
             else:
                 prefix += text
         if prefix and window:
             first = window[0]
             window[0] = SpokenToken(prefix + first.text, first.start, first.end, first.utterance)
             prefix = ""
-        original = "".join(stream[index].text for index in sorted(members))
+        original = "".join(
+            text for index, order, text, _, _ in characters if host[order] in (None, number)
+        )
         if prefix or not window or "".join(token.text for token in window) != original:
             continue
         result[number] = tuple(window)

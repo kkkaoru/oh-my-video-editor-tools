@@ -29,8 +29,10 @@ def _checkout(root: Path, script: str | None = None) -> Path:
     return root
 
 
-def _prepared(root: Path, text: str = "キツアイビジモキー。") -> tuple[Path, list[object]]:
-    """One segment of 300 frames holding a single over-budget recognition token."""
+def _prepared(
+    root: Path, text: str = "キツアイビジモキー。", tokens: list[object] | None = None
+) -> tuple[Path, list[object]]:
+    """One segment of 300 frames holding recognition tokens, by default one over budget."""
     directory = root / "recognition-inputs"
     directory.mkdir()
     entries: list[object] = [
@@ -49,7 +51,8 @@ def _prepared(root: Path, text: str = "キツアイビジモキー。") -> tuple
             {
                 "version": 1,
                 "clock": "output",
-                "tokens": [{"text": text, "start": 1.0, "end": 2.5, "utterance": "asr-1"}],
+                "tokens": tokens
+                or [{"text": text, "start": 1.0, "end": 2.5, "utterance": "asr-1"}],
             },
             ensure_ascii=False,
         ),
@@ -101,6 +104,120 @@ def test_refine_splits_over_budget_token_into_measured_characters(tmp_path: Path
     # every caption was one character wide and no word could be grouped or carried.
     assert [token.start for token in window] == sorted({token.start for token in window})
     assert {token.utterance for token in window} == {"asr-1"}
+
+
+def test_refine_redistributes_a_run_the_aligner_collapsed_onto_one_instant(
+    tmp_path: Path,
+) -> None:
+    # The aligner can lose sync and report a whole token's characters inside a few
+    # milliseconds. Merging them onto one onset rebuilt the over-budget token, so the retry
+    # was refused for the native pass's reason and the segment lost its captions entirely.
+    # The token's own span has a frame per character, so its even split is the honest slot.
+    text = "キツアイビジモキー。"
+    tokens = [{"text": character, "start": 1.2, "end": 1.2} for character in text]
+    seed = tmp_path / "simulated.json"
+    seed.write_text(
+        json.dumps({"version": 1, "tokens": tokens}, ensure_ascii=False), encoding="utf-8"
+    )
+    checkout = _checkout(tmp_path / "checkout", f'cp "{seed}" "$6"')
+    directory, entries = _prepared(tmp_path, text)
+    audio = _audio(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    refined = refine(directory, entries, RATE, audio, scratch, checkout=checkout)
+
+    assert refined is not None
+    window = refined[1]
+    assert "".join(token.text for token in window) == text
+    assert len(window) == len(text)
+    # Every character keeps a display frame of its own, inside the token's measured span.
+    assert len({math.ceil(token.start * RATE) for token in window}) == len(text)
+    assert all(1.0 <= token.start <= 2.5 for token in window)
+
+
+def test_refine_redistributes_a_collapsed_run_inside_a_measured_token(tmp_path: Path) -> None:
+    # The aligner can lose sync partway through a long token: its first and last characters
+    # keep real onsets while a whole run in the middle lands on one frame. The token as a
+    # whole still spans seconds, so testing the token's extent missed this and the pager
+    # rebuilt an over-budget token from the collapsed run.
+    text = "キツアイビジモキーアイウエオ"
+    spread = [
+        {"text": character, "start": 1.0 + index * 0.1, "end": 1.1 + index * 0.1}
+        for index, character in enumerate(text)
+    ]
+    for index in range(2, 12):
+        spread[index] = {"text": text[index], "start": 2.0, "end": 2.0}
+    seed = tmp_path / "simulated.json"
+    seed.write_text(
+        json.dumps({"version": 1, "tokens": spread}, ensure_ascii=False), encoding="utf-8"
+    )
+    checkout = _checkout(tmp_path / "checkout", f'cp "{seed}" "$6"')
+    directory, entries = _prepared(tmp_path, text)
+    audio = _audio(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    refined = refine(directory, entries, RATE, audio, scratch, checkout=checkout)
+
+    assert refined is not None
+    window = refined[1]
+    assert "".join(token.text for token in window) == text
+    # No run of eight characters shares one frame any more, and every onset stays inside
+    # the token's own measured span.
+    frames = [math.ceil(token.start * RATE) for token in window]
+    assert len(set(frames)) == len(text)
+    assert all(1.0 <= token.start <= 2.5 for token in window)
+
+
+def test_refine_keeps_a_short_frame_quantized_pair_on_one_onset(tmp_path: Path) -> None:
+    # Two characters the aligner placed on one frame fit a page together; spreading them
+    # across a capped span would delay a caption that is already readable.
+    tokens = [{"text": character, "start": 1.0, "end": 1.0} for character in "アイ。"]
+    seed = tmp_path / "simulated.json"
+    seed.write_text(
+        json.dumps({"version": 1, "tokens": tokens}, ensure_ascii=False), encoding="utf-8"
+    )
+    checkout = _checkout(tmp_path / "checkout", f'cp "{seed}" "$6"')
+    directory, entries = _prepared(tmp_path, "アイ。")
+    audio = _audio(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    refined = refine(directory, entries, RATE, audio, scratch, checkout=checkout)
+
+    assert refined is not None
+    assert [token.text for token in refined[1]] == ["アイ。"]
+
+
+def test_refine_gives_each_recognized_token_its_own_display_frame(tmp_path: Path) -> None:
+    # The aligner quantizes to display frames, so two different recognized tokens can land on
+    # one onset. The planner refuses two lexical tokens at one instant, and merging them rebuilt
+    # the over-budget token refinement exists to split, so the later token takes the next frame.
+    stream: list[object] = [
+        {"text": "ちょ", "start": 1.0, "end": 1.0333, "utterance": "asr-1"},
+        {"text": "待っ", "start": 1.0333, "end": 1.0666, "utterance": "asr-1"},
+    ]
+    tokens = [{"text": character, "start": 1.0, "end": 1.0} for character in "ちょ待っ"]
+    seed = tmp_path / "simulated.json"
+    seed.write_text(
+        json.dumps({"version": 1, "tokens": tokens}, ensure_ascii=False), encoding="utf-8"
+    )
+    checkout = _checkout(tmp_path / "checkout", f'cp "{seed}" "$6"')
+    directory, entries = _prepared(tmp_path, tokens=stream)
+    audio = _audio(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    refined = refine(directory, entries, RATE, audio, scratch, checkout=checkout)
+
+    assert refined is not None
+    window = refined[1]
+    assert "".join(token.text for token in window) == "ちょ待っ"
+    # Each recognized token is its own display unit on its own frame, never one long token.
+    assert [token.text for token in window] == ["ちょ", "待っ"]
+    frames = [math.ceil(token.start * RATE) for token in window]
+    assert frames == sorted(set(frames))
 
 
 def test_refine_refuses_substituted_text(tmp_path: Path) -> None:
@@ -225,6 +342,51 @@ def test_refined_tokens_never_repeat_an_onset() -> None:
     assert [token.start for token in tokens] == [0.0, 0.5]
     # The same contract paging enforces on the refined stream, not a local convention.
     assert [word.text for word in lexical_token_sources(tokens)[0]] == ["アイ", "ウ"]
+
+
+def test_characters_on_one_display_frame_keep_one_onset() -> None:
+    """Frame-quantized onsets differ as floats but share the only frame they can be shown on."""
+    refined = caption_ctc_refine._split(
+        [("ア", 0.0, 0.5), ("イ", 0.02, 0.5), ("ウ", 0.03, 0.5), ("エ", 0.5, 1.0)],
+        [SpokenToken("アイウエ", 0.0, 1.0, "asr-1")],
+        [{"segment": 1, "offsetFrame": 0, "frames": 300}],
+        RATE,
+    )
+
+    assert refined is not None
+    tokens = refined[1]
+    assert "".join(token.text for token in tokens) == "アイウエ"
+    assert [token.start for token in tokens] == [0.0, 0.02, 0.5]
+
+
+def test_characters_past_their_segment_are_captioned_by_the_next_one() -> None:
+    """A long fallback chunk can start on one segment's last frame and speak in the next."""
+    refined = caption_ctc_refine._split(
+        [
+            ("カ", 1.0, 1.5),
+            ("ア", 9.95, 10.2),
+            ("イ", 11.0, 11.5),
+            ("ウ", 12.0, 12.5),
+            ("エ", 13.0, 13.5),
+        ],
+        [
+            SpokenToken("カ", 1.0, 1.5, "asr-1"),
+            SpokenToken("アイウエ", 9.95, 14.0, "asr-2"),
+        ],
+        [
+            {"segment": 1, "offsetFrame": 0, "frames": 300},
+            # Adjacent segment windows share a caption hold, which is why the long token is a
+            # member of both and the later segment can claim its characters.
+            {"segment": 2, "offsetFrame": 297, "frames": 300},
+        ],
+        RATE,
+    )
+
+    assert refined is not None
+    assert [token.text for token in refined[1]] == ["カ", "ア"]
+    assert [token.text for token in refined[2]] == ["イ", "ウ", "エ"]
+    # The text is captioned once: neither crammed past the first segment's clock nor lost.
+    assert "".join(token.text for number in (1, 2) for token in refined[number]) == "カアイウエ"
 
 
 def test_refined_onsets_increase_across_a_segment_boundary() -> None:
