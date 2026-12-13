@@ -103,11 +103,11 @@ def test_window_without_clock_is_rejected(tmp_path: Path) -> None:
 def test_straddles_requires_a_full_hold_gap() -> None:
     tokens = [token("a", 0.0, 1.0), token("b", 1.05, 1.5), token("c", 2.0, 2.5)]
     starts = [item.start for item in tokens]
-    assert captions._straddles(tokens, starts, 1.0) is True
-    assert captions._straddles(tokens, starts, 1.0, held=False) is False
-    assert captions._straddles(tokens, starts, 1.2) is True
-    assert captions._straddles(tokens, starts, 1.6) is False
-    assert captions._straddles(tokens, starts, 0.0) is False
+    assert captions._straddles(tokens, starts, 1.0, rate=RATE) is True
+    assert captions._straddles(tokens, starts, 1.0, rate=RATE, held=False) is False
+    assert captions._straddles(tokens, starts, 1.2, rate=RATE) is True
+    assert captions._straddles(tokens, starts, 1.6, rate=RATE) is False
+    assert captions._straddles(tokens, starts, 0.0, rate=RATE) is False
 
 
 def test_split_cut_prefers_hold_safe_gaps() -> None:
@@ -133,6 +133,53 @@ def test_split_cut_fails_without_any_boundary() -> None:
     starts = [item.start for item in tokens]
     with pytest.raises(ReplayError, match="No token-free split point"):
         captions.split_cut(captions.Cut(0, 400, 0), tokens, starts, RATE)
+
+
+def touching_tokens(count: int, step: float) -> list[captions.Token]:
+    """Unbroken speech whose tokens touch at instants that are not frame-aligned."""
+    return [
+        token(str(index), 0.1 + index * step, 0.1 + (index + 1) * step) for index in range(count)
+    ]
+
+
+def test_split_cut_splits_contiguous_speech_touching_off_a_frame_edge() -> None:
+    # A real 149.3 s cut of unbroken speech: every token touches the next, so no frame lies
+    # strictly between two tokens. The boundary frame still separates them because the
+    # display layer clamps the earlier token to it.
+    tokens = touching_tokens(40, 3.717)
+    starts = [item.start for item in tokens]
+    cut = captions.Cut(0, 4478, 0)
+    assert cut.frames > captions.MAX_JOB_SECONDS * RATE
+    pieces = captions.split_cut(cut, tokens, starts, RATE)
+    assert len(pieces) > 1
+    assert all(piece.frames <= captions.MAX_JOB_SECONDS * RATE for piece in pieces)
+    assert pieces[0].output_start == cut.output_start
+    assert pieces[-1].output_end == cut.output_end
+    assert all(
+        head.output_end == tail.output_start
+        for head, tail in zip(pieces[:-1], pieces[1:], strict=True)
+    )
+    counted = [
+        index
+        for piece in pieces
+        for index, item in enumerate(tokens)
+        if piece.output_start / RATE <= item.start < piece.output_end / RATE
+    ]
+    assert counted == list(range(len(tokens)))
+
+
+def test_native_partition_splits_a_contiguous_speech_cut_off_a_frame_edge() -> None:
+    tokens = touching_tokens(40, 3.717)
+    segments = captions.partition(
+        [captions.Cut(0, 4478, 0)],
+        tokens,
+        (),
+        rate=RATE,
+        require_foreground=False,
+        maximum_job_tokens=4096,
+    )
+    assert sum(len(job.tokens) for segment in segments for job in segment.jobs) == len(tokens)
+    assert all(segment.frames <= captions.SEGMENT_LIMIT_SECONDS * RATE for segment in segments)
 
 
 def test_split_cut_bounds_a_long_token_free_lead_in() -> None:

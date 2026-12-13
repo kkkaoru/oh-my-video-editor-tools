@@ -314,7 +314,12 @@ def _needed(cuts: Sequence[Cut], windows: Sequence[Window], rate: int) -> tuple[
 
 
 def _straddles(
-    tokens: Sequence[Token], starts: Sequence[float], boundary: float, *, held: bool = True
+    tokens: Sequence[Token],
+    starts: Sequence[float],
+    boundary: float,
+    *,
+    rate: int,
+    held: bool = True,
 ) -> bool:
     """Whether a caption would stay visible across the boundary.
 
@@ -328,7 +333,9 @@ def _straddles(
     if not earlier:
         return False
     latest = max(token.end for token in earlier)
-    if latest > boundary + EPSILON_SECONDS:
+    # A token may overhang the boundary by less than one frame: the display layer clamps it
+    # to the boundary frame, which is all a split between touching tokens can leave.
+    if latest >= boundary + 1 / rate - EPSILON_SECONDS:
         return True
     later = split < len(tokens) and tokens[split].start < latest + HOLD_SECONDS - EPSILON_SECONDS
     return held and later
@@ -351,9 +358,17 @@ def _free_frame(
 ) -> int | None:
     """Earliest frame between tokens index-1 and index where a job may end."""
     frame = max(ceil(tokens[index - 1].end * rate - CLOCK_EPSILON), cut.output_start + 1)
-    if frame > floor(tokens[index].start * rate + CLOCK_EPSILON) or frame >= cut.output_end:
+    limit = floor(tokens[index].start * rate + CLOCK_EPSILON)
+    if frame > limit:
+        # Contiguous speech touches at a sub-frame instant, so no frame lies between the two
+        # tokens; the boundary frame still separates them because the display layer clamps
+        # the earlier token to it. Only a back-to-back boundary is allowed this way.
+        if held or frame - limit > 1:
+            return None
+        frame = limit
+    if frame <= cut.output_start or frame >= cut.output_end:
         return None
-    return None if _straddles(tokens, starts, frame / rate, held=held) else frame
+    return None if _straddles(tokens, starts, frame / rate, rate=rate, held=held) else frame
 
 
 def _candidates(
@@ -414,7 +429,7 @@ def split_cut(
             # has no token boundary to split at, so the bound itself is the only split point.
             limit = current.output_start + MAX_JOB_SECONDS * rate
             if limit < current.output_end and not _straddles(
-                tokens, starts, limit / rate, held=False
+                tokens, starts, limit / rate, rate=rate, held=False
             ):
                 frame = limit
         if frame is None:
@@ -441,7 +456,7 @@ def _group(
         if (
             group
             and over([*group, unit], count + added)
-            and not _straddles(tokens, starts, unit.output_start / rate, held=held)
+            and not _straddles(tokens, starts, unit.output_start / rate, rate=rate, held=held)
         ):
             groups.append([unit])
             count = added
