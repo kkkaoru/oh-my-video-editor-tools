@@ -347,13 +347,24 @@ checked with the native Motion tools and the skeleton is re-pinned.
 
 ### Delivered voice level
 
-With `voiceLoudness` (`targetLufs`, `truePeakDbtp`; new recordings receive −18 LUFS and −1 dBTP
-from the defaults' `captions`), compose measures the tempo voice once (FFmpeg `ebur128`,
-integrated loudness and true peak) and encodes it with one static gain toward the target,
-lowered so the true peak stays at the ceiling; there is no compression or limiting. The
-measurement and gain are written to `final/audio/tempo.m4a.loudness.json` and pinned in the
-compose receipt. The CTC alignment keeps reading the unscaled tempo PCM; the viewers' BGM
-level and the excitement loudness are measured from the delivered movie, so they follow it.
+With `voiceLoudness` (`targetLufs`, `truePeakDbtp`; new recordings receive **−14 LUFS** and
+−1 dBTP from the defaults' `captions`, the delivery level broadcast and the short-video
+platforms normalise to), compose measures the tempo voice once (FFmpeg `ebur128`, integrated
+loudness and true peak) and encodes it with one static gain toward the target, then a look-ahead
+limiter run at 4× the rate so its sample peaks bound the true peak 1 dB below the ceiling. The
+limiter's delay is compensated, so the voice stays on its clock; there is no compression and no
+other dynamics. Limiting lowers a voice with loud bursts, so the gain is corrected once by the
+shortfall measured through the chain (capped at 3 dB). The measurement and both gains are
+written to `final/audio/tempo.m4a.loudness.json` and pinned in the compose receipt. The CTC
+alignment keeps reading the unscaled tempo PCM; the viewers' BGM level and the excitement
+loudness are measured from the delivered movie, so they follow it.
+
+The target was −18 LUFS until 2026-12-13. Measured on the `youtube-8H1xez9Zi9s` delivery, that
+left the finished movie at −18.55 LUFS against the source broadcast's −14.2: 4.4 dB quieter than
+what the streamer put out. At −14 the same chain reaches −14.51 LUFS with a true peak of
+−1.73 dBTP and no clipping, and the loudness range is unchanged (6.94 → 6.86 LU) along with the
+cepstral peak prominence, spectral flatness and high-frequency share, so the raise is gain, not
+compression.
 
 ### Clipped or distorted voice repair
 

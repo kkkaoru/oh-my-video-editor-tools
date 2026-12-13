@@ -619,6 +619,21 @@ def test_quiet_and_loud_voices_land_at_the_target_below_the_ceiling(
     assert "alimiter=limit=0.794328" in record["limiter"]
 
 
+def test_the_shipped_default_delivers_at_the_broadcast_level() -> None:
+    """The default target is the delivery level the platforms normalise to.
+
+    A delivery was measured at -18.55 LUFS against its source broadcast's -14.2 because the
+    default was -18: 4.4 dB quieter than what the streamer put out (user, 2026-12-13, with the
+    voice-quality report). The tests otherwise pass the level in explicitly, so the shipped
+    default is asserted here; the chain is shown to reach it by the tests above.
+    """
+    from replay import recording_caption_steps
+
+    defaults = json.loads(Path(recording_caption_steps.DEFAULTS_FILE).read_text("utf-8"))
+    level = defaults["captions"]["voiceLoudness"]
+    assert (level["targetLufs"], level["truePeakDbtp"]) == (-14, -1)
+
+
 def test_a_quiet_voice_with_peaks_above_full_scale_is_lifted_and_limited(tmp_path: Path) -> None:
     # The flaw of a gain capped by the peak: this voice would have been made quieter.
     source = voice(tmp_path / "tempo.wav", volume_db=12.0, burst=16, width=0.001, period=2.0)
@@ -649,6 +664,16 @@ def test_silence_has_no_measurable_loudness(tmp_path: Path) -> None:
     )  # fmt: skip
     with pytest.raises(ReplayError, match="No measurable voice loudness"):
         compose.encode_audio(silent, tmp_path / "a.m4a", ffmpeg="ffmpeg", loudness=POLICY)
+
+
+def test_a_failed_loudness_pass_reports_ffmpeg_reason(tmp_path: Path) -> None:
+    """A bare exit status hides why the measurement failed (12/7: compose stopped on ffmpeg 254
+    with no reason recorded), so the pass carries ffmpeg's own complaint."""
+    broken = tmp_path / "ffmpeg"
+    broken.write_text("#!/bin/sh\necho 'boom: no such filter' >&2\nexit 254\n", encoding="utf-8")
+    broken.chmod(0o755)
+    with pytest.raises(ReplayError, match=r"Loudness measurement failed \(254\): 'boom"):
+        compose.measured(tmp_path / "a.wav", ffmpeg=str(broken))
 
 
 def test_a_layout_plans_its_canvas_and_a_nameplate_under_every_group(tmp_path: Path) -> None:

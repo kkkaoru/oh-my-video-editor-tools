@@ -674,8 +674,12 @@ def measured(path: Path, *, ffmpeg: str, chain: str = "") -> tuple[float, float]
     done = subprocess.run(
         [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-i", str(path),
          "-af", f"{filters}ebur128=peak=true:framelog=quiet", "-f", "null", "-"],
-        capture_output=True, text=True, check=True, timeout=LOUDNESS_TIMEOUT,
+        capture_output=True, text=True, timeout=LOUDNESS_TIMEOUT,
     )  # fmt: skip
+    if done.returncode != 0:
+        # ffmpeg's own reason, so a failed pass is diagnosable instead of a bare exit status.
+        reason = done.stderr[-400:]
+        raise ReplayError(f"Loudness measurement failed ({done.returncode}): {reason!r}")
     integrated, peak = INTEGRATED.findall(done.stderr), TRUE_PEAK.findall(done.stderr)
     if not integrated or not peak or "-inf" in (integrated[-1], peak[-1]):
         raise ReplayError(f"No measurable voice loudness in {path}")
