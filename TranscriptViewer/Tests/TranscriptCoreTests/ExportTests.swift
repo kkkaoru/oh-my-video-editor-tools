@@ -457,6 +457,25 @@ struct LoopClipFilesTests {
         #expect(LoopClipFiles.stamp(3_661.5) == "01:01:01,500")
     }
 
+    /// A group that inserts a movie writes it into the join, so the ranges after it sit later
+    /// than the ranges' own lengths say: the captions must move with them (user, 2026-12-13).
+    @Test func theTranscriptSkipsTheSecondsAnInsertedMovieTakes() {
+        let cues = [Self.cue(0, 1, "前"), Self.cue(10, 11, "後")]
+        let ranges = [CaptionExportRange(start: 0, end: 1), CaptionExportRange(start: 10, end: 11)]
+        let text = LoopClipFiles.transcript(cues, ranges: ranges, starts: [0, 15])
+        #expect(
+            text == """
+                1
+                00:00:00,000 --> 00:00:01,000
+                前
+
+                2
+                00:00:15,000 --> 00:00:16,000
+                後
+
+                """)
+    }
+
     @Test func theSRTMergesTheCorrectionsIntoTheSourceTranscript() throws {
         let fixture = try CaptionPlanFixture()
         let plan = try CaptionPlan.decode(Data(contentsOf: fixture.plan))

@@ -940,15 +940,20 @@ enum LoopClipFiles {
     /// speech (user, 2026-11-08).
     /// shortcut: cues hold no word times, so half stands in for "speech inside"; a range well
     /// inside one long cue loses it. Read the plan's onsets if clip transcripts come to matter.
-    static func clipped(_ cues: [TranscriptCue], ranges: [CaptionExportRange])
-        -> [(start: Double, end: Double, text: String)]
-    {
+    /// `starts` is where each range begins in the written movie: a joined group's range sits
+    /// after the material inserted in front of it, which draws no captions of its own, so the
+    /// caption clock must step over those seconds instead of counting the ranges alone
+    /// (user, 2026-12-13). Empty when the export is one pass over the ranges.
+    static func clipped(
+        _ cues: [TranscriptCue], ranges: [CaptionExportRange], starts: [Double] = []
+    ) -> [(start: Double, end: Double, text: String)] {
         var blocks: [(start: Double, end: Double, text: String)] = []
         var offset = 0.0
-        for range in ranges {
+        for (index, range) in ranges.enumerated() {
+            let base = starts.indices.contains(index) ? starts[index] : offset
             for cue in cues {
-                let start = max(cue.startSeconds, range.start) - range.start + offset
-                let end = min(cue.endSeconds, range.end) - range.start + offset
+                let start = max(cue.startSeconds, range.start) - range.start + base
+                let end = min(cue.endSeconds, range.end) - range.start + base
                 guard end - start >= (cue.endSeconds - cue.startSeconds) / 2, end > start
                 else { continue }
                 blocks.append((start, end, cue.text))
@@ -959,8 +964,10 @@ enum LoopClipFiles {
     }
 
     /// `cues` as the SRT text of `ranges`.
-    static func transcript(_ cues: [TranscriptCue], ranges: [CaptionExportRange]) -> String {
-        clipped(cues, ranges: ranges).enumerated().map { index, block in
+    static func transcript(
+        _ cues: [TranscriptCue], ranges: [CaptionExportRange], starts: [Double] = []
+    ) -> String {
+        clipped(cues, ranges: ranges, starts: starts).enumerated().map { index, block in
             "\(index + 1)\n\(stamp(block.start)) --> \(stamp(block.end))\n\(block.text)\n"
         }.joined(separator: "\n")
     }
@@ -1093,15 +1100,33 @@ enum LoopClipFiles {
         return nil
     }
 
+    /// Where each of `ranges` begins in the joined movie: the pieces' own starts, so the seconds
+    /// an inserted movie takes are skipped by the caption clock. Empty unless every range is
+    /// found, in which case the ranges are counted on their own.
+    static func captionStarts(
+        pieces: [ExportJoin.Piece], movie: URL, ranges: [CaptionExportRange]
+    ) -> [Double] {
+        let begins = ExportJoin.bedStarts(pieces)
+        var starts: [Double] = []
+        for (index, piece) in pieces.enumerated() where piece.movie == movie {
+            var offset = begins[index]
+            for range in piece.ranges {
+                starts.append(offset)
+                offset += range.end - range.start
+            }
+        }
+        return starts.count == ranges.count ? starts : []
+    }
+
     /// Writes the transcript for every export; BGM-only metadata stays conditional.
-    static func write(_ job: ExportJob, cues: [TranscriptCue]) throws {
+    static func write(_ job: ExportJob, cues: [TranscriptCue], starts: [Double] = []) throws {
         let transcriptURL = DeliveryCaptions.sibling(of: job.output, ".srt")
         let markURL = bgmMark(of: job.output)
         guard !FileManager.default.fileExists(atPath: transcriptURL.path(percentEncoded: false)),
             !FileManager.default.fileExists(atPath: markURL.path(percentEncoded: false))
         else { throw CocoaError(.fileWriteFileExists) }
         // Foundation does not support combining .atomic and .withoutOverwriting.
-        try Data(transcript(cues, ranges: job.ranges).utf8).write(
+        try Data(transcript(cues, ranges: job.ranges, starts: starts).utf8).write(
             to: transcriptURL, options: .withoutOverwriting)
         guard let music = job.music else { return }
         let mark = try JSONEncoder().encode(
@@ -2361,7 +2386,9 @@ final class ExportModel {
                     try LoopClipFiles.write(
                         recorded,
                         cues: LoopClipFiles.cues(
-                            from: captions.captions?.plan, merging: cues))
+                            from: captions.captions?.plan, merging: cues),
+                        starts: LoopClipFiles.captionStarts(
+                            pieces: pieces, movie: movie, ranges: recorded.ranges))
                 } catch {
                     // The movie is the deliverable: keep it, show it, and say what was left out
                     // rather than reporting a failed export over a written file.

@@ -2225,8 +2225,13 @@ enum SelfCheck {
             print("self-check-export-srt FAIL no cues or ranges to write")
             return 4
         }
-        let expected = LoopClipFiles.transcript(cues, ranges: ranges)
-        let length = ranges.reduce(0) { $0 + $1.end - $1.start }
+        let expected = LoopClipFiles.transcript(
+            cues, ranges: ranges,
+            starts: LoopClipFiles.captionStarts(
+                pieces: model.pieces(), movie: movie, ranges: ranges))
+        // The written movie is the whole join, inserted material included, so the SRT is held to
+        // that length rather than to the ranges alone (user, 2026-12-13).
+        let length = ExportModel.joinSeconds(model.pieces())
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let output = folder.appending(
             path: movie.deletingPathExtension().lastPathComponent + "-srt-check.mp4")
@@ -2288,7 +2293,9 @@ enum SelfCheck {
         // And it has to say what the movie draws, block for block: every drawn caption in the
         // SRT's text, and no cue where the movie draws nothing (user, 2026-11-24).
         let drawnBlocks = LoopClipFiles.clipped(
-            LoopClipFiles.cues(from: plan) ?? [], ranges: ranges)
+            LoopClipFiles.cues(from: plan) ?? [], ranges: ranges,
+            starts: LoopClipFiles.captionStarts(
+                pieces: model.pieces(), movie: movie, ranges: ranges))
         if writtenCues != drawnBlocks.count {
             failures += 1
             print(
