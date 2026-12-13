@@ -35,7 +35,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from replay import face_columns_remote as remote
-from replay import gpu_lease, remote_orchestra
+from replay import gpu_lease, remote_orchestra, worker_budget
 from replay.core import ReplayError, write_private_text
 from replay.recordings import record
 
@@ -67,6 +67,15 @@ ENCODER = [
     "-tag:v", "avc1", "-pix_fmt", "yuv420p",
 ]  # fmt: skip
 STREAM = {"codec_name": "h264", "pix_fmt": "yuv420p"}
+
+
+def encoder_args(threads: int | None = None) -> list[str]:
+    """The encoder, on ``threads`` of the machine (``None`` keeps ffmpeg's own count).
+
+    A host's own count is what its load leaves (``worker_budget.plan``); a remote part keeps
+    ffmpeg's default, because this machine's free cores say nothing about that host's.
+    """
+    return list(ENCODER) if threads is None else [*ENCODER, "-threads", str(threads)]
 
 
 @dataclass(frozen=True)
@@ -184,12 +193,12 @@ def job_for(movie: Movie, part: Part, model: Path) -> dict[str, object]:
     }  # fmt: skip
 
 
-def scaled(size: tuple[int, int], rate: Fraction) -> list[str]:
+def scaled(size: tuple[int, int], rate: Fraction, threads: int | None = None) -> list[str]:
     """The encoder's arguments: the panel resampled to ``size`` at the movie's own rate."""
     return [
         "-vf", f"scale={size[0]}:{size[1]}:flags=lanczos",
         "-r", f"{rate.numerator}/{rate.denominator}",
-        *ENCODER,
+        *encoder_args(threads),
     ]  # fmt: skip
 
 
@@ -218,7 +227,7 @@ def make_local(movie: Movie, part: Part, *, model: Path, size: tuple[int, int],
         "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{movie.width * SCALE}x{movie.height * SCALE}",
         "-framerate", f"{movie.rate.numerator}/{movie.rate.denominator}",
-        "-i", "-", *scaled(size, movie.rate), str(part.movie),
+        "-i", "-", *scaled(size, movie.rate, worker_budget.threads()), str(part.movie),
     ]  # fmt: skip
     with subprocess.Popen(upscale, stdout=subprocess.PIPE, env=environment,
                           stdin=subprocess.DEVNULL) as upscaler:  # fmt: skip

@@ -35,3 +35,24 @@ def test_live_reading_has_sane_values() -> None:
     now = worker_budget.read_resources()
     assert now.cpus >= 1 and now.swap_total_mb >= 0.0
     assert worker_budget.workers(3) >= 3
+
+
+def test_plan_takes_the_threads_the_load_leaves() -> None:
+    assert worker_budget.plan(read=read(load=2.0)) == worker_budget.Plan(13, False)
+    assert worker_budget.plan(read=read(load=9.0)) == worker_budget.Plan(6, True)
+    assert worker_budget.plan(read=read(load=40.0)) == worker_budget.Plan(1, True)
+    assert worker_budget.plan(read=read(cpus=4, load=0.4)) == worker_budget.Plan(4, False)
+
+
+def test_plan_keeps_the_cpu_when_swap_is_full() -> None:
+    assert worker_budget.plan(read=read(load=9.0, used=11700.0)) == worker_budget.Plan(6, False)
+
+
+def test_threads_reads_the_load_without_a_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("replay.worker_budget.os.cpu_count", lambda: 15)
+    monkeypatch.setattr("replay.worker_budget.os.getloadavg", lambda: (9.4, 8.0, 7.0))
+    assert worker_budget.threads() == 6
+    monkeypatch.setattr("replay.worker_budget.os.getloadavg", lambda: (40.0, 8.0, 7.0))
+    assert worker_budget.threads() == 1
+    monkeypatch.setattr("replay.worker_budget.os.getloadavg", lambda: (0.0, 8.0, 7.0))
+    assert worker_budget.threads() == 15

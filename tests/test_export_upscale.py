@@ -150,6 +150,12 @@ def test_the_encoder_resamples_the_panel_to_the_target() -> None:
     assert "libx264" in arguments
 
 
+def test_the_encoder_uses_the_threads_the_load_leaves() -> None:
+    assert up.encoder_args() == up.ENCODER  # a remote host keeps ffmpeg's own count
+    assert up.encoder_args(5)[-2:] == ["-threads", "5"]
+    assert up.scaled((1080, 1890), Fraction(30), 5)[-2:] == ["-threads", "5"]
+
+
 def test_a_config_needs_its_five_fields(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"version": 1, "input": "a.mp4"}) + "\n", encoding="utf-8")

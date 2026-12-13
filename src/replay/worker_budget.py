@@ -38,6 +38,36 @@ def read_resources() -> Resources:
     return Resources(os.cpu_count() or 1, os.getloadavg()[0], total, used)
 
 
+def threads() -> int:
+    """The cores the 1-minute load leaves, at least one: no probe, so it runs per part."""
+    cpus = os.cpu_count() or 1
+    return max(1, min(cpus, cpus - int(round(os.getloadavg()[0]))))
+
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    """How one CPU-only run uses the machine now: its threads and its encode method."""
+
+    threads: int
+    hardware: bool
+
+
+def plan(read: Callable[[], Resources] = read_resources) -> Plan:
+    """Threads from the cores the load leaves, and the media engine when the CPU is taken.
+
+    A fixed thread count oversubscribes a machine that other jobs are using and leaves cores
+    idle when it is not, so the count is what this reading leaves free. With the CPU already
+    loaded, ``hardware`` says to encode or decode on the media engine instead of asking for
+    cores the other jobs are holding.
+    """
+    resources = read()
+    swap_used = resources.swap_used_mb / max(resources.swap_total_mb, 1.0)
+    return Plan(
+        threads=max(1, min(resources.cpus, resources.cpus - int(round(resources.load)))),
+        hardware=swap_used < SWAP_USED_LIMIT and resources.load >= LOAD_LIMIT * resources.cpus,
+    )
+
+
 def workers(
     base: int, *, maximum: int | None = None, read: Callable[[], Resources] = read_resources
 ) -> int:
