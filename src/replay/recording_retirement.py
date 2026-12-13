@@ -110,7 +110,7 @@ def manifest(pipeline: Pipeline) -> list[Entry]:
     repaired = outputs(pipeline, "voice-repair")
     voice = pinned(repaired.get("voice"))
     if voice is not None and (
-        repaired.get("repaired") is True or {"deesser", "restore"} & set(repaired)
+        repaired.get("repaired") is True or {"deesser", "derobot", "restore"} & set(repaired)
     ):
         entries.append(Entry("repaired-voice", voice, "voice-repair", ("paging",)))
     tempo = pipeline.work / "paging-v1" / "prepared" / "tempo" / "candidate.wav"
