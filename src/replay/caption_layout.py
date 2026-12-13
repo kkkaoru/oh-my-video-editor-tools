@@ -160,6 +160,8 @@ def captions_settings(settings: dict[str, object], edit_root: Path) -> dict[str,
         result["voiceRepair"] = True  # replay.voice_repair: declipping and compression
     if audio.get("deesser", default) is True:
         result["voiceDeesser"] = True  # replay.voice_deesser in the voice-repair step
+    if audio.get("derobot", default) is True:
+        result["voiceDerobot"] = True  # replay.voice_derobot in the voice-repair step
     if audio.get("judge", default) is True:
         result["voiceJudge"] = True  # replay.voice_judge gates; replay.voice_tempo delivers
     return result

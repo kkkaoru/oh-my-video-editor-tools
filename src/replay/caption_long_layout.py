@@ -29,6 +29,7 @@ class LongLineCaptionLayout(NativeCaptionLayout):
         height: float,
         evidence: tuple[Path, ...],
         expected_point_size: float | None = None,
+        store: Path | None = None,
         execute: Callable[[tuple[str, ...], Path, int], None] = execute_command,
     ) -> None:
         self.long_executable = long_executable.resolve(strict=True)
@@ -46,6 +47,7 @@ class LongLineCaptionLayout(NativeCaptionLayout):
             height=height,
             evidence=evidence,
             expected_point_size=expected_point_size,
+            store=store,
             execute=execute,
         )
         self._inputs.update(self.long_inputs)
@@ -53,7 +55,14 @@ class LongLineCaptionLayout(NativeCaptionLayout):
 
     def prepare_lines(self, texts: Iterable[str]) -> None:
         """Never split or estimate a long line; each uses one bounded request."""
-        pending = tuple(text for text in dict.fromkeys(texts) if text not in self._cache)
+        requested = tuple(dict.fromkeys(texts))
+        pending = tuple(
+            text
+            for text in requested
+            if text not in self._cache and text not in self._unmeasurable and not self._reuse(text)
+        )
+        if len(self._cache) + len(pending) > MAX_CACHE:
+            self._evict(requested, len(self._cache) + len(pending) - MAX_CACHE)
         if len(self._cache) + len(pending) > MAX_CACHE:
             raise ReplayError("Native caption measurement cache budget exceeded")
         sizes = tuple(len(text.encode("utf-16-le")) // 2 for text in pending)
@@ -68,7 +77,7 @@ class LongLineCaptionLayout(NativeCaptionLayout):
             if size <= ORDINARY_SINGLE_LINE_UNITS
         )
         for text, size in zip(pending, sizes, strict=True):
-            if size > ORDINARY_SINGLE_LINE_UNITS:
+            if size > ORDINARY_SINGLE_LINE_UNITS and text not in self._unmeasurable:
                 self._request_long(text)
 
     def _request_long(self, text: str) -> None:

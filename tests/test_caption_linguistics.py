@@ -667,7 +667,7 @@ def test_repetition_edges_keep_small_kana_and_long_vowels_together() -> None:
     ] == [("ギャポー", 0), ("ギャポー", 0.6)]
 
 
-def test_raw_chunk_punctuation_keeps_text_and_sentence_reset() -> None:
+def test_raw_chunk_punctuation_resets_sentence_without_displaying_it() -> None:
     words = (
         SpokenToken("今日", 0, 0.2, "/source/0001.raw.json:cut-1"),
         SpokenToken("。", 0.2, 0.21, "/source/0002.raw.json:cut-1"),
@@ -678,7 +678,7 @@ def test_raw_chunk_punctuation_keeps_text_and_sentence_reset() -> None:
         for c in make_captions(
             words, policy=CaptionPolicy(linguistic_boundaries=True, complete_phrases=True)
         )
-    ] == [("今日。", 0), ("空", 0.21)]
+    ] == [("今日", 0), ("空", 0.21)]
 
 
 def test_overlapping_recognized_long_mark_survives() -> None:

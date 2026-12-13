@@ -84,7 +84,11 @@ class IndivisibleFit:
         if self.maximum_height is not None:
             return self.layout.measure(value)
         lines = value.split("\n")
-        return max(self.layout.measure(line)[0] for line in lines), float(len(lines))
+        widths = tuple(self.layout.measure(line)[0] for line in lines)
+        # A refused line has no bounds at all; a line count is not a height for it.
+        if any(width == 0 for width in widths):
+            return 0.0, 0.0
+        return max(widths), float(len(lines))
 
     def _phrase_lines(self, text: str) -> str:
         return caption_linguistics.wrap_measured_lines(
@@ -114,20 +118,34 @@ class IndivisibleFit:
         rest, result = text.replace("\n", ""), []
         while rest:
             ends = sorted((match.end() for match in regex.finditer(r"\X", rest)), reverse=True)
-            for end in ends:
-                try:
-                    page = self._phrase_lines(rest[:end])
-                except caption_linguistics.CaptionLayoutError:
-                    try:
-                        page = self._split_word(rest[:end])
-                    except caption_linguistics.CaptionLayoutError:
-                        continue
-                result.append(page)
-                rest = rest[end:]
-                break
-            else:
+            # A shorter prefix never renders wider, so the longest fitting prefix is found by
+            # bisection. Scanning every shorter prefix instead measures a dense caption once
+            # per grapheme, which is what exhausted the measurement cache on long segments.
+            low, high, found = 0, len(ends) - 1, None
+            while low <= high:
+                middle = (low + high) // 2
+                page = self._page(rest[: ends[middle]])
+                if page is None:
+                    low = middle + 1
+                else:
+                    found = (ends[middle], page)
+                    high = middle - 1
+            if found is None:
                 raise caption_linguistics.CaptionLayoutError("No grapheme fits the caption region")
+            end, page = found
+            result.append(page)
+            rest = rest[end:]
         return tuple(result)
+
+    def _page(self, prefix: str) -> str | None:
+        """One page for a prefix, or None when the prefix cannot fit the caption region."""
+        try:
+            return self._phrase_lines(prefix)
+        except caption_linguistics.CaptionLayoutError:
+            try:
+                return self._split_word(prefix)
+            except caption_linguistics.CaptionLayoutError:
+                return None
 
     def _wrap(self, text: str, context: tuple[SpokenToken, ...] | None) -> str:
         try:

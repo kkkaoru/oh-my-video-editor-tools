@@ -85,6 +85,9 @@ def top_envelope(
 
     def envelope(text: str) -> Box:
         lines = text.split("\n")
+        unknown = [line for line in lines if line not in sizes]
+        if unknown:
+            raise ReplayError(f"No cached measurement for the caption line: {unknown[0]!r}")
         measured = [sizes[line] for line in lines]
         width = max(size[0] for size in measured)
         height = max(size[1] for size in measured) + (len(lines) - 1) * line_advance
@@ -333,13 +336,28 @@ def candidate_for(
 
 
 def line_sizes(paging: Path) -> dict[str, tuple[float, float]]:
-    """Cached single-line (width, height) from the paging run's native measurement responses."""
+    """Cached single-line (width, height) from the paging run's native measurement responses and the
+    persistent store beside it, which serves a warm line without writing a response."""
     sizes: dict[str, tuple[float, float]] = {}
     for response in sorted(paging.glob("metrics-*/batch-*.response.json")):
         for item in json.loads(response.read_text(encoding="utf-8"))["bounds"]:
             sizes[item["text"]] = (float(item["width"]), float(item["height"]))
     if not sizes:
         raise ReplayError("The paging directory holds no cached line measurements")
+    store = paging.parents[2] / "measurement-store"
+    reflow = paging / "reflow.json"
+    if store.is_dir() and reflow.is_file():
+        published = {
+            line
+            for page in json.loads(reflow.read_text(encoding="utf-8"))["captions"]
+            for line in str(page["text"]).split("\n")
+        }
+        for line in sorted(published - sizes.keys()):
+            digest = hashlib.sha256(line.encode()).hexdigest()[:32]
+            for entry in sorted(store.glob(f"*/{digest}.json")):
+                item = json.loads(entry.read_text(encoding="utf-8"))
+                sizes[str(item["text"])] = (float(item["width"]), float(item["height"]))
+                break
     return sizes
 
 

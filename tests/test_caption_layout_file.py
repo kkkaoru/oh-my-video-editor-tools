@@ -251,17 +251,57 @@ def test_cli_check_exits_1_when_a_block_leaves_a_margin(
 ) -> None:
     movie = delivery(tmp_path)
     assert caption_position.main(["check", str(movie)]) == 0
-    assert json.loads(capsys.readouterr().out) == {
+    report = json.loads(capsys.readouterr().out)
+    assert {key: report[key] for key in ("escapes", "escaped", "collisions", "overlaps")} == {
         "escapes": 0,
-        "titles": [],
+        "escaped": [],
         "collisions": 0,
         "overlaps": [],
     }
+    # A plan that stores no margin is drawn at this frame size's computed one, not a chosen value.
+    assert report["safeZone"]["matches"] is True
     plan = load("caption-plan-v1.json")
     plan["titles"] = [wide_title(plan, "あ" * 14)]
     (tmp_path / "s.captions.json").write_text(json.dumps(plan), encoding="utf-8")
     assert caption_position.main(["check", str(movie)]) == 1
     assert json.loads(capsys.readouterr().out)["escapes"] == 1
+
+
+def test_compute_re_derives_the_plan_and_proves_the_safe_zone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    movie = delivery(tmp_path)
+    plan = load("caption-plan-v1.json")
+    # One short title, so the test measures the computed margins rather than a block's width.
+    titles = records(plan["titles"])[:1]
+    plan["titles"] = titles
+    movie.with_suffix(".srt").write_text(
+        "".join(
+            f"{index}\n00:00:{index - 1:02d},000 --> 00:00:{index:02d},000\n"
+            f"{str(title['text']).replace(chr(10), '')}\n\n"
+            for index, title in enumerate(titles, 1)
+        ),
+        encoding="utf-8",
+    )
+    # Chosen by hand, not this frame size's computed margin (they come as a pair).
+    plan["safeTop"], plan["safeBottom"] = 300, 200
+    (tmp_path / "s.captions.json").write_text(json.dumps(plan), encoding="utf-8")
+    assert caption_position.main(["check", str(movie)]) == 1
+    assert json.loads(capsys.readouterr().out)["safeZone"]["matches"] is False
+
+    assert caption_position.main(["compute", str(movie), "--music-kept"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["safeZone"]["matches"] is True
+    assert report["safeZone"]["stored"] == report["safeZone"]["computed"]
+    assert report["escapes"] == 0 and report["collisions"] == 0
+    assert report["cues"] == 1
+    assert str(report["morphology"]).endswith("edits/models/vibrato/system.dic")
+
+    # Re-running reproduces the plan byte for byte: no number is left to a chosen value.
+    written = (tmp_path / "s.captions.json").read_bytes()
+    assert caption_position.main(["compute", str(movie), "--music-kept"]) == 0
+    assert json.loads(capsys.readouterr().out)["breaksChanged"] == 0
+    assert (tmp_path / "s.captions.json").read_bytes() == written
 
 
 def test_v2_absent_layout_still_stacks_unassigned_titles() -> None:

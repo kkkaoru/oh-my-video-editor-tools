@@ -132,6 +132,10 @@ def joint_fit(
     measured: list[JointCaptionFit] = []
     for candidate in candidates:
         width, height = measure(candidate)
+        if width == 0 and height == 0:
+            # The renderer refused this candidate as wider than its own bound, so it cannot
+            # be a layout here; a shorter row split may still fit.
+            continue
         if not _positive(width) or not _positive(height):
             raise ValueError("Invalid rendered joint caption dimensions")
         factor = min(1.0, available_width / width, available_height / height)
@@ -148,4 +152,6 @@ def joint_fit(
                 units,
             )
         )
+    if not measured:
+        raise CaptionLayoutError("No joint caption candidate could be measured")
     return max(measured, key=_rank)

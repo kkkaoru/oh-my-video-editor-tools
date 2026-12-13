@@ -245,17 +245,18 @@ def wrap_measured_lines(
 
     def bounds(value: str) -> tuple[float, float]:
         measured_width, measured_height = measure(value)
-        if not (
-            isfinite(measured_width)
-            and measured_width >= 0
-            and isfinite(measured_height)
-            and measured_height > 0
+        if (
+            not isfinite(measured_width)
+            or not isfinite(measured_height)
+            or measured_width < 0
+            or measured_height < 0
+            or (measured_width == 0) != (measured_height == 0)
         ):
             raise ValueError("Invalid renderer text measurement")
         return measured_width, measured_height
 
     first_width, first_height = bounds(text)
-    if first_width <= width and first_height <= height:
+    if 0 < first_width <= width and 0 < first_height <= height:
         return text
     # A coarse ASR token can contain an entire polite expression. Its internal
     # morphology may support simultaneous line wrapping, but never new times.
@@ -272,7 +273,7 @@ def wrap_measured_lines(
         for match in regex.finditer(
             r"[\p{Script=Katakana}ー]+|[\p{Script=Latin}\p{Number}_]+", text
         )
-        if bounds(match.group())[0] <= width
+        if 0 < bounds(match.group())[0] <= width
     )
     points = tuple(
         sorted(
@@ -324,7 +325,7 @@ def _fitting_layout(
         for index, lines in enumerate(layouts):
             candidate = "\n".join(lines)
             measured_width, measured_height = measure(candidate)
-            if measured_width <= width and measured_height <= height:
+            if 0 < measured_width <= width and 0 < measured_height <= height:
                 widths = [measure(line)[0] for line in lines]
                 candidates.append((max(widths) - min(widths), index, candidate))
         if candidates:
@@ -367,7 +368,7 @@ def wrap_split_word(
     for first, second in layouts:
         candidate = f"{first}\n{second}"
         measured_width, measured_height = measure(candidate)
-        if measured_width <= width and measured_height <= height:
+        if 0 < measured_width <= width and 0 < measured_height <= height:
             return candidate
     raise CaptionLayoutError("No split of the word fits measured caption region")
 

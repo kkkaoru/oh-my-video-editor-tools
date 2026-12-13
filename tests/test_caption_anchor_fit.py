@@ -125,6 +125,20 @@ def test_default_height_jointly_fits_three_measured_rows() -> None:
     assert (scale.fragments, scale.maximum_fragment_seconds) == (4, 0.4)
 
 
+def test_over_wide_single_line_still_fits_on_measured_rows() -> None:
+    """A line the renderer refuses has no bounds; the row height still comes from a glyph."""
+
+    class Refusing(Measurements):
+        def measure(self, text: str) -> tuple[float, float]:
+            return (0.0, 0.0) if "\n" not in text and len(text) > 6 else super().measure(text)
+
+    text, scale = fit_group(
+        "あいうえおあいうえお", layout=Refusing(), maximum_height=None, support=(3, 0.4)
+    )
+    assert text == "あいうえお\nあいうえお"
+    assert scale is None
+
+
 def test_group_uses_rendered_multiline_height_not_inferred_line_count() -> None:
     class WholeHeight(Measurements):
         def measure(self, text: str) -> tuple[float, float]:

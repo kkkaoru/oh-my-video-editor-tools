@@ -10,8 +10,9 @@ from test_caption_native_layout import layout as layout
 from replay import caption_long_layout
 from replay.caption_long_layout import LongLineCaptionLayout
 from replay.caption_measure_cache import CachedCaptionLayout
-from replay.caption_native_layout import NativeCaptionLayout
+from replay.caption_native_layout import UNMEASURABLE_REFUSAL, NativeCaptionLayout
 from replay.core import ReplayError
+from replay.stages import StageError
 
 
 @pytest.fixture
@@ -69,6 +70,41 @@ def test_failure_restores_normal_executable(extended: LongLineCaptionLayout) -> 
     assert extended.executable.name == "native"
 
 
+def test_line_wider_than_the_renderer_is_unmeasurable_not_fatal(
+    extended: LongLineCaptionLayout,
+) -> None:
+    """A caption line of 284 characters exceeded the native 16 384 px bound.
+
+    The renderer refuses it deterministically; that must only reject candidates that need
+    the line, never stop the stage.
+    """
+    requests: list[Path] = []
+    text = "字" * 284
+
+    def refuse(argv: tuple[str, ...], output: Path, timeout: int) -> None:
+        requests.append(output)
+        output.write_text(UNMEASURABLE_REFUSAL, encoding="utf-8")
+        raise StageError(f"Stage command failed; inspect {output}")
+
+    extended._execute = refuse
+    extended.prepare_lines((text,))
+    assert len(requests) == 1
+    assert extended.measure(text) == (0.0, 0.0)
+    extended.prepare_lines((text,))
+    assert len(requests) == 1
+    assert extended.executable.name == "native"
+
+
+def test_unexplained_measurement_failure_still_fails(extended: LongLineCaptionLayout) -> None:
+    def broken(argv: tuple[str, ...], output: Path, timeout: int) -> None:
+        output.write_text("not a measurement", encoding="utf-8")
+        raise StageError(f"Stage command failed; inspect {output}")
+
+    extended._execute = broken
+    with pytest.raises(StageError, match="Stage command failed"):
+        extended.prepare_lines(("字" * 284,))
+
+
 def test_changed_or_unbound_extension_cannot_be_adopted(extended: LongLineCaptionLayout) -> None:
     with pytest.raises(ReplayError, match="producer differs"):
         extended.verify_long_inputs({})
@@ -77,12 +113,16 @@ def test_changed_or_unbound_extension_cannot_be_adopted(extended: LongLineCaptio
         extended.prepare_lines(("字" * 151,))
 
 
-def test_cache_budget_is_preserved(
+def test_cache_budget_evicts_and_still_bounds_one_request(
     extended: LongLineCaptionLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(caption_long_layout, "MAX_CACHE", 1)
+    # A dense segment exceeds the in-memory budget; it must evict into the store rather than
+    # stop the caption plan, while one request larger than the whole budget still refuses.
+    extended.prepare_lines(("字" * 151,))
+    assert len(extended._cache) <= 1
     with pytest.raises(ReplayError, match="cache budget"):
-        extended.prepare_lines(("字" * 151, "short"))
+        extended.prepare_lines(("字" * 152, "short"))
 
 
 def test_extension_must_be_a_file(layout: NativeCaptionLayout) -> None:

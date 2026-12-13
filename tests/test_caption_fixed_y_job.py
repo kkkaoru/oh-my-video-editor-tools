@@ -1,5 +1,6 @@
 """A fixed origin per run for a time range, from verified inputs, with failures recorded."""
 
+import hashlib
 import json
 from fractions import Fraction
 from pathlib import Path
@@ -316,6 +317,33 @@ def test_line_sizes_are_read_from_every_cached_response(tmp_path: Path) -> None:
 def test_a_paging_directory_without_measurements_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ReplayError, match="holds no cached line measurements"):
         job.line_sizes(tmp_path)
+
+
+def test_a_warm_store_line_published_by_the_reflow_is_measured(tmp_path: Path) -> None:
+    """A store hit serves a line without writing a response file; placement still needs its size."""
+    paging = tmp_path / "paging-v1" / "prepared" / "paging"
+    (paging / "metrics-0000").mkdir(parents=True)
+    bounds = [{"text": "あ", "width": 10.0, "height": 20.0}]
+    (paging / "metrics-0000" / "batch-000000.response.json").write_text(
+        json.dumps({"bounds": bounds}), encoding="utf-8"
+    )
+    (paging / "reflow.json").write_text(
+        json.dumps({"captions": [{"text": "あ\nいー", "start": 0, "end": 1}]}), encoding="utf-8"
+    )
+    entry = tmp_path / "measurement-store" / "0123456789abcdef"
+    entry.mkdir(parents=True)
+    digest = hashlib.sha256("いー".encode()).hexdigest()[:32]
+    (entry / f"{digest}.json").write_text(
+        json.dumps({"version": 1, "text": "いー", "width": 196.0, "height": 150.0}),
+        encoding="utf-8",
+    )
+    assert job.line_sizes(paging) == {"あ": (10.0, 20.0), "いー": (196.0, 150.0)}
+
+
+def test_an_unmeasured_line_is_named_instead_of_crashing() -> None:
+    envelope = job.top_envelope({"あ": (10.0, 20.0)}, padding=24.0, ascent=96.0, line_advance=121.0)
+    with pytest.raises(ReplayError, match="No cached measurement for the caption line: 'いー'"):
+        envelope("あ\nいー")
 
 
 def test_the_command_line_refuses_to_overwrite_an_output(tmp_path: Path) -> None:

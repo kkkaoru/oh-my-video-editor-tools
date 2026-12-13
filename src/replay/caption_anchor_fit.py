@@ -50,7 +50,12 @@ def fit_group(
     available_height = maximum_height
     budget = JointFitBudget()
     if available_height is None:
-        available_height = layout.measure(text)[1] * MAX_CAPTION_LINES
+        line = layout.measure(text)[1]
+        if line == 0:
+            # An over-wide line has no bounds of its own, but one glyph still reports the
+            # renderer's line height, which is the budget a three-line fit needs.
+            line = layout.measure(next(character for character in text if character.strip()))[1]
+        available_height = line * MAX_CAPTION_LINES
         budget = JointFitBudget(
             maximum_measurements=DEFAULT_MEASUREMENT_BUDGET - BASELINE_MEASUREMENT_UNITS
         )

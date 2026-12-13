@@ -40,6 +40,20 @@ class Measurements:
         return max(map(len, text.split("\n"))) * 20.0, len(text.split("\n")) * 20.0
 
 
+class RefusingMeasurements(Measurements):
+    """A layout that refuses one line, as the native renderer does beyond its budget."""
+
+    def measure(self, text: str) -> tuple[float, float]:
+        return (0.0, 0.0) if "wide" in text else super().measure(text)
+
+
+def test_refused_line_leaves_the_candidate_unmeasurable() -> None:
+    """A refused line must not borrow the line count as a height."""
+    fit = IndivisibleFit((), layout=RefusingMeasurements(), maximum_height=None)
+    assert fit._bounds("wide\nあ") == (0.0, 0.0)
+    assert fit._bounds("あ\nい") == (20.0, 2.0)
+
+
 def test_repeated_outer_space_words_keep_each_occurrence_evidence() -> None:
     tokens = (
         SpokenToken(" こ", 0, 0.2, "same"),
@@ -329,3 +343,20 @@ def test_the_finest_alignment_wraps_a_merged_text_no_alignment_can_split() -> No
     assert all(layout.measure(line)[0] <= layout.width for line in wrapped.split("\n"))
     exhausted = IndivisibleFit(tokens, layout=layout, maximum_height=None, wrap_whole=True)
     assert exhausted.wrap(merged) == wrapped
+
+
+def test_pages_bisect_instead_of_measuring_every_shorter_prefix() -> None:
+    calls: list[str] = []
+
+    class Counting(Measurements):
+        def measure(self, text: str) -> tuple[float, float]:
+            calls.append(text)
+            return super().measure(text)
+
+    text = "あ" * 40
+    fit = IndivisibleFit((SpokenToken(text, 0, 1, "u"),), layout=Counting(), maximum_height=20)
+    pages = fit.pages(text)
+    assert "".join(pages) == text
+    # Scanning every shorter prefix measured over 9000 texts for this input; bisection stays
+    # an order of magnitude below that, so this bound still catches a return to the scan.
+    assert len(calls) < 2000
