@@ -19,6 +19,90 @@ struct CaptionOverlayTests {
       canvasHeight: 320)
   }
 
+  @Test func aPresetFaceOfAnotherSizeRebreaksTheLineAndKeepsEveryOnset() throws {
+    // A subtitle preset states a face size of its own, so the breaks the plan measured at its
+    // own size no longer fit. The plan here fits "あいう" in one 320 px line at 60 pt.
+    let json = """
+      {"version": 1, "clock": "delivery", "movie": "a.mp4", "burned": false,
+       "width": 320, "height": 240, "rate": 30, "frames": 30, "style": \(CaptionPlanTests.style),
+       "titles": [{"text": "あいう", "startFrame": 0, "endFrame": 30, "x": 0, "y": 0,
+                   "graphemeFrames": [0, 5, 10]}], "nameplate": null}
+      """
+    let plan = try CaptionPlan.decode(Data(json.utf8))
+    let drawn = try #require(CaptionOverlay(plan: plan).titles.first)
+    #expect(drawn.text == "あいう")
+    // Twice the face no longer fits the line, so it is broken again — every character kept,
+    // each still carrying the onset the ASR gave it.
+    let larger = try #require(CaptionOverlay(plan: plan, style: plan.style.scaled(by: 2)).titles.first)
+    #expect(larger.text.contains("\n"))
+    #expect(larger.text.filter { $0 != "\n" } == "あいう")
+    // One onset per character, the break included, and each character keeps its own frame.
+    #expect(larger.graphemeFrames.count == larger.text.count)
+    #expect(
+      zip(larger.text, larger.graphemeFrames).filter { $0.0 != "\n" }.map(\.1) == [0, 5, 10])
+  }
+
+  @Test func aPresetFaceOfThePlansOwnSizeKeepsThePlansBreaks() throws {
+    let json = """
+      {"version": 1, "clock": "delivery", "movie": "a.mp4", "burned": false,
+       "width": 320, "height": 240, "rate": 30, "frames": 30, "style": \(CaptionPlanTests.style),
+       "titles": [{"text": "あいう", "startFrame": 0, "endFrame": 30, "x": 0, "y": 0,
+                   "graphemeFrames": [0, 5, 10]}], "nameplate": null}
+      """
+    let plan = try CaptionPlan.decode(Data(json.utf8))
+    let same = try #require(CaptionOverlay(plan: plan, style: plan.style).titles.first)
+    #expect(same == plan.titles.first)
+  }
+
+  @Test func aPresetFaceKeepsAPlannedLineThatStillFits() throws {
+    // 12:03.431 of youtube-Admr9GwV4ks: the plan breaks "ポストカードね" / "もともとは" on a
+    // 1080x1920 canvas with 54 px side margins. Style 20's preset face is 88 pt against the
+    // plan's 82.96, so the re-break ran even though both planned lines fit the safe width
+    // (user, 2026-12-14: "`ね` is displayed in a line that is automatically inserted").
+    let json = """
+      {"version": 1, "clock": "delivery", "movie": "a.mp4", "burned": false,
+       "width": 1080, "height": 1920, "rate": 30, "frames": 30,
+       "safeLeft": 54, "safeRight": 54, "safeTop": 192, "safeBottom": 192,
+       "style": {"fontName": "HiraginoSans-W6", "fontSize": 82.95580110497238,
+                 "faceGrow": 0.3, "keyline": 1.443, "whiteBorder": 10.08, "rim": 13,
+                 "shadowOpacity": 0.7, "shadowOffsetY": 6, "shadowSigma": 2,
+                 "gradientTop": "#97D8F7", "gradientBottom": "#2FB0EE",
+                 "topLocation": 0.27, "bottomLocation": 0.39, "outputGamma": 1.961},
+       "titles": [{"text": "ポストカードね\\nもともとは", "startFrame": 0, "endFrame": 30,
+                   "x": 0, "y": 0,
+                   "graphemeFrames": [0, 1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 11]}],
+       "nameplate": null}
+      """
+    let plan = try CaptionPlan.decode(Data(json.utf8))
+    let preset = plan.style.scaled(by: 88 / plan.style.fontSize)
+    let drawn = try #require(CaptionOverlay(plan: plan, style: preset).titles.first)
+    #expect(drawn.text == "ポストカードね\nもともとは")
+  }
+
+  @Test func anIndicatedBreakInsideTheSafeZoneIsKept() throws {
+    // 36:41.055 of youtube-Admr9GwV4ks: the plan puts "め切り時間は14時、" / "抽選発表". Both
+    // lines fit the 972 px safe width even at the preset's 88 pt face (880 and 352 px), so the
+    // indicated break is inside the safe zone and must be drawn as indicated (user, 2026-12-14).
+    let json = """
+      {"version": 1, "clock": "delivery", "movie": "a.mp4", "burned": false,
+       "width": 1080, "height": 1920, "rate": 30, "frames": 30,
+       "safeLeft": 54, "safeRight": 54, "safeTop": 192, "safeBottom": 192,
+       "style": {"fontName": "HiraginoSans-W6", "fontSize": 82.95580110497238,
+                 "faceGrow": 0.3, "keyline": 1.443, "whiteBorder": 10.08, "rim": 13,
+                 "shadowOpacity": 0.7, "shadowOffsetY": 6, "shadowSigma": 2,
+                 "gradientTop": "#97D8F7", "gradientBottom": "#2FB0EE",
+                 "topLocation": 0.27, "bottomLocation": 0.39, "outputGamma": 1.961},
+       "titles": [{"text": "め切り時間は14時、\\n抽選発表", "startFrame": 0, "endFrame": 30,
+                   "x": 0, "y": 0,
+                   "graphemeFrames": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 11, 12, 13]}],
+       "nameplate": null}
+      """
+    let plan = try CaptionPlan.decode(Data(json.utf8))
+    let preset = plan.style.scaled(by: 88 / plan.style.fontSize)
+    let drawn = try #require(CaptionOverlay(plan: plan, style: preset).titles.first)
+    #expect(drawn.text == "め切り時間は14時、\n抽選発表")
+  }
+
   @Test func singleFillUsesTheTopColour() throws {
     let single = try Self.style.applying(
       CaptionFill(top: "#FF0000", bottom: "#0000FF", gradient: false))

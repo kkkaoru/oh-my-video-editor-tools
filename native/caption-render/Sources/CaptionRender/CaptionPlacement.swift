@@ -564,17 +564,20 @@ public enum CaptionPlacement {
     return high - low <= 2 * half ? (low + high) / 2 : max(low + half, min(x, high - half))
   }
 
-  /// The widest line at 0.6 em per ASCII character, 0.5 em per half-width form and 1 em per other
-  /// character, with the rim on both sides.
+  /// One character's width in ems at the calibration: 0.6 per ASCII character, 0.5 per
+  /// half-width form and 1 per other character.
+  static func em(_ character: Character) -> Double {
+    character.unicodeScalars.reduce(0.0) { total, scalar in
+      total + (scalar.isASCII ? 0.6 : (0xFF61...0xFFDC).contains(scalar.value) ? 0.5 : 1.0)
+    }
+  }
+
+  /// The widest line at `em` per character, with the rim on both sides.
   static func estimatedBlockWidth(_ title: MotionCaptionTitle, style: MotionCaptionStyle) -> Double
   {
     let widest =
       title.text.split(separator: "\n", omittingEmptySubsequences: false)
-      .map { line in
-        line.unicodeScalars.reduce(0.0) { total, scalar in
-          total + (scalar.isASCII ? 0.6 : (0xFF61...0xFFDC).contains(scalar.value) ? 0.5 : 1.0)
-        }
-      }
+      .map { line in line.reduce(0.0) { $0 + em($1) } }
       .max() ?? 0
     return widest * style.fontSize + 2 * (style.rim + rimAntialias)
   }

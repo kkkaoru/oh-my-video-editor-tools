@@ -68,6 +68,59 @@ public struct CaptionOverlay {
     self.canvasHeight = canvasHeight
   }
 
+  /// The plan's titles re-broken for the style that draws them.
+  ///
+  /// A subtitle preset states a face size of its own, so the breaks measured at the plan's size
+  /// no longer fit: a larger face runs past the safe width, a smaller one wraps short (user,
+  /// 2026-12-11). A title drawn at the size it was wrapped at is kept as it is, so a title with
+  /// its own style is untouched by a preset that only changes the plan's. Every character keeps
+  /// its own onset frame; a break the plan did not have takes the frame of the character before
+  /// it. A title's place and alignment are unchanged, so a caption stays where it was while its
+  /// lines re-fit.
+  static func rewrapped(
+    _ titles: [MotionCaptionTitle], plan: CaptionPlan, style: MotionCaptionStyle
+  ) -> [MotionCaptionTitle] {
+    titles.map { title in
+      let drawn = title.style ?? style
+      guard drawn.fontSize != (title.style ?? plan.style).fontSize else { return title }
+      let spoken = Array(title.text).enumerated().filter { $0.element != "\n" }
+        .map { (character: $0.element, frame: title.graphemeFrames[$0.offset]) }
+      // `iconColumn` already carries the left margin, so an icon's room is not cut twice.
+      let room =
+        if let icon = CaptionPlacement.iconBox(of: title, plan: plan) {
+          Double(plan.width) - Double(plan.safeRight ?? 0)
+            - (CaptionPlacement.iconColumn(plan) + Double(icon[2]) + CaptionPlacement.iconGap)
+        } else {
+          Double(plan.width) - Double(plan.safeLeft ?? 0) - Double(plan.safeRight ?? 0)
+        }
+      let fits = { (line: [Character]) in
+        line.reduce(0.0) { $0 + CaptionPlacement.em($1) } * drawn.fontSize <= room
+      }
+      // A planned line that still fits the drawn face keeps the plan's break: re-flowing the
+      // whole title put `ね` alone on a second line (user, 2026-12-14). Only a line the face no
+      // longer fits is broken again.
+      let lines = title.text.split(separator: "\n", omittingEmptySubsequences: false).flatMap {
+        planned in
+        let characters = Array(planned)
+        return fits(characters) ? [characters] : CaptionEdits.broken(characters, fits: fits)
+      }
+      let text = lines.map { String($0) }.joined(separator: "\n")
+      guard text != title.text else { return title }
+      // One onset per character, the breaks included: a break takes the frame of the character
+      // it follows, so the type-on reveal never waits on a line it cannot show.
+      var frames: [Int] = []
+      var next = spoken.makeIterator()
+      for (index, line) in lines.enumerated() {
+        for _ in line { frames.append(next.next()?.frame ?? title.startFrame) }
+        if index < lines.count - 1 { frames.append(frames.last ?? title.startFrame) }
+      }
+      return MotionCaptionTitle(
+        text: text, startFrame: title.startFrame, endFrame: title.endFrame, x: title.x,
+        y: title.y, graphemeFrames: frames, style: title.style, alignment: title.alignment,
+        speaker: title.speaker)
+    }
+  }
+
   /// The plan's titles on its canvas, placed by `layout` (`faces` is needed by `aboveFace`).
   /// nil keeps the titles where they are: pass it only for a plan already resolved
   /// (`CaptionPlacement.resolve`); a version-2 plan as written needs at least `.plan` for its
@@ -83,8 +136,10 @@ public struct CaptionOverlay {
       try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
     }
     let plan = placed ?? plan
+    let drawn = style ?? plan.style
     try self.init(
-      titles: plan.titles, style: style ?? plan.style, fill: fill, shadow: shadow,
+      titles: Self.rewrapped(plan.titles, plan: plan, style: drawn), style: drawn,
+      fill: fill, shadow: shadow,
       speakerFills: plan.speakerFills().merging(speakerFills) { $1 }, underlay: underlay,
       canvasWidth: plan.width,
       canvasHeight: plan.height)
