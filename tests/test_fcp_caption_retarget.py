@@ -421,6 +421,35 @@ def test_reflow_replaces_geometry_without_changing_recognition_clock(
         retarget.read_reflow(path, spans, source=Path("/source.mp4"), source_sha256="source-sha")
 
 
+def test_reflow_accepts_a_stricter_measured_line_cap(
+    tmp_path: Path, reflow_document: dict[str, object]
+) -> None:
+    """A pager may measure fewer lines than the display maximum; rows still bound themselves."""
+    layout = reflow_document["layout"]
+    assert isinstance(layout, dict)
+    layout["maximumLines"] = 2
+    reflow_document["captions"] = [{"start": 0, "end": 2, "text": "ありがとう\n終わり"}]
+    path = tmp_path / "reflow.json"
+    path.write_text(json.dumps(reflow_document), encoding="utf-8")
+    spans = (retarget.RetainedSpan(Fraction(0), Fraction(0), Fraction(0), Fraction(2)),)
+    cues = retarget.read_reflow(path, spans, source=Path("/source.mp4"), source_sha256="source-sha")
+    assert cues == (retarget.Cue(Fraction(0), Fraction(2), "ありがとう\n終わり"),)
+
+
+@pytest.mark.parametrize("maximum_lines", [0, 4])
+def test_reflow_rejects_a_line_cap_outside_the_display_maximum(
+    tmp_path: Path, reflow_document: dict[str, object], maximum_lines: int
+) -> None:
+    layout = reflow_document["layout"]
+    assert isinstance(layout, dict)
+    layout["maximumLines"] = maximum_lines
+    path = tmp_path / "reflow.json"
+    path.write_text(json.dumps(reflow_document), encoding="utf-8")
+    spans = (retarget.RetainedSpan(Fraction(0), Fraction(0), Fraction(0), Fraction(2)),)
+    with pytest.raises(ReplayError, match="Unsupported measured reflow contract"):
+        retarget.read_reflow(path, spans, source=Path("/source.mp4"), source_sha256="source-sha")
+
+
 def test_empty_recognition_span_preserves_full_output_clock(
     tmp_path: Path, reflow_document: dict[str, object]
 ) -> None:

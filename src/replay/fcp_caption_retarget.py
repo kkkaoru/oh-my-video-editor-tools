@@ -471,6 +471,9 @@ def read_reflow(
     """Consume verified horizontal layout only, never inherited caption origins."""
     raw = record(json.loads(_bound_bytes(path, file_digest(path), MAX_JSON_BYTES)))
     layout = record(raw.get("layout"))
+    # A pager may measure a stricter line cap than the display maximum; each row is still
+    # checked against MAX_CAPTION_LINES below, so a lower cap is a valid artifact.
+    maximum_lines = layout.get("maximumLines")
     if (
         raw.get("version") != 1
         or raw.get("candidateOnly") is not True
@@ -478,7 +481,8 @@ def read_reflow(
         or layout.get("scope") != "horizontal-phrase-layout-only"
         or layout.get("recognitionClocksChanged") is not False
         or layout.get("originsRequireRetargeting") is not True
-        or layout.get("maximumLines") != MAX_CAPTION_LINES
+        or type(maximum_lines) is not int
+        or not 1 <= maximum_lines <= MAX_CAPTION_LINES
         or layout.get("widthMeasurement")
         != "native-point-size-checked-glyph-bounds-including-border-rim"
         or layout.get("boundaries") != "pinned-vibrato-ipadic-phrase-boundaries"
