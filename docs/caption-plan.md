@@ -16,6 +16,70 @@ mode 0600. An identical plan is kept, and one with other content is refused. A n
 copied beside the plan as `<movie stem>.nameplate.png` and checked against its SHA-256.
 `tests/fixtures/caption-plan-v1.json` is the shared synthetic fixture for consumers.
 
+## Finding and fixing a page a viewer sees as a flash
+
+A page is a flash when its graphemes arrive faster than a viewer can read them. `audit` finds
+every one of them from the plan alone — no render, no decoding of the movie:
+
+```sh
+.venv/bin/python -m replay.caption_plan audit DELIVERY.captions.json
+```
+
+It prints `rate`, `titles`, `endingMarks` and `crammed`: each crammed page with its `index`, `text`,
+`startFrame`, `seconds`, `graphemesPerSecond`, `graphemes`, `pageFrames`, `burstRun` and `fixable`.
+A page holding fewer frames than graphemes has no room to spread and is not reported. The command
+exits non-zero while any page is fixable or any title ends on a terminal mark, so it gates a delivery
+without a human watching it.
+
+`fix` applies the shared fixer in place — terminal marks stripped, each crammed page re-spaced into
+the room beside it, not one word changed:
+
+```sh
+.venv/bin/python -m replay.caption_plan fix --dry-run DELIVERY.captions.json
+.venv/bin/python -m replay.caption_plan fix DELIVERY.captions.json
+```
+
+It prints `written` and the `remaining` findings and exits non-zero while any remain. With `burned`
+false nothing re-renders: the fixed plan and its restated SRT are the new revision. `strip-full-stops`
+removes the terminal marks alone.
+
+## Listing every caption defect a delivery's own files show
+
+A delivery's captions come from three files that can disagree: the plan, the edits saved beside it
+and the SRT written with the movie. `caption_defects` reads all three and names every defect class
+it can see, so one command keeps them all checkable at once:
+
+```sh
+.venv/bin/python -m replay.caption_defects DELIVERY.mp4
+.venv/bin/python -m replay.caption_defects DELIVERY.mp4 --json
+```
+
+| Kind | What it is |
+| --- | --- |
+| `edit-hole` | Frames the plan captioned that the saved edits no longer caption: speech a merge dropped. |
+| `overlap` | Two captions on screen at once. |
+| `stale-srt` | A cue whose words the captions no longer say: an SRT older than the edits. |
+| `line-break` | A line opening on `、`/`。`/a closing bracket, or a block of more lines than the style pages into. |
+
+It exits non-zero while any finding remains. Reading speed is not restated here: `caption_plan
+ audit` owns the flash definition, because a page too short to spread its graphemes is dense by
+ necessity rather than a defect. A merged caption that stops where the next removed
+title starts takes that title's time when drawn, so a saved edit made before that rule cannot hide
+its hole from this audit: the saved data is what is read.
+
+These read the files. Whether the Viewer draws *all* of them, in the delivery's own style, is a
+separate measurement of the app itself:
+
+```sh
+TranscriptViewer/dist/TranscriptViewer.app/Contents/MacOS/TranscriptViewer \
+  --self-check-caption-all DELIVERY.mp4
+```
+
+It places the plan through `CaptionsModel`, compares the titles the player is given with the plan
+the saved edits produce (count, text and both frames, title by title), checks the drawn style and
+colours are the movie's stored preset's, and draws every title at its middle frame. Each failure is
+printed with the time and text it belongs to.
+
 ## Fields
 
 | Field | Meaning |
@@ -128,6 +192,20 @@ opacity, drawn behind the black rim. A colour other than black tints that layer;
 opacity 0 draws none. The plan's `shadowOffsetY`, `shadowSigma` and
 `shadowOpacity` are the defaults, and the viewer's or `caption-burn`'s values
 replace them for that output only: the plan file is not rewritten.
+
+The 切り抜き tab's スペクトラム button opens a window over the same movie, and
+its two strips are read as values, not as decoration. The waveform is a filled
+mean level rising from the strip's floor with the loudest band as a line above
+it, against seven dBFS rows from `0 dBFS` down to `-60 dBFS` in 10 dB steps. The
+spectrogram uses eight octave rows (`7k Hz` … `60 Hz`). Each row's label and the
+value drawn at that row come from one mapping (`SpectrumWindow.waveformPosition`),
+so a guide line across the strip is where its label says, and the plot and the
+ruler cannot drift apart. The movie's own audio is measured at 200 columns per
+second with 128 bands (`<stem>.spectrum.bin`, `replay.audio_spectrum`), and the
+zoom only changes how much of that stored detail is shown, never how much exists.
+The waveform strip spans the tab's whole width: it sits in its own header row, not
+beside a button, which once took 115 points off its right edge (user,
+2026-12-13, reported twice).
 
 ## Burning captions on demand
 
@@ -346,6 +424,29 @@ The patch applies to the current working tree with `git apply --check`. It chang
   writes `<stem>.captions.json` (`burned: false`), the nameplate icon and `<stem>.faces.json`
   beside the published delivery, once. `summarize` (the completion gate) and `youtube-master`
   wait for it.
+- **The spectrum artifact is measured here too.** The same step writes `<stem>.spectrum.bin`
+  (`src/replay/audio_spectrum.py`): 16 kHz mono, a 1024-sample Hann frame every 1/200 s, 128
+  log-spaced bands from 60 Hz to 7 kHz, one int8 dBFS per band, header `RSPS3`. The
+  TranscriptViewer's spectrum window reads it instead of decoding the delivery's audio every
+  time it opens; a delivery without the artifact (or with an older `RSPS1`/`RSPS2` one) is
+  measured in the window, which writes the artifact back beside the movie so the next open reads
+  it (user, 2026-12-13: the resolution and detail were too low, twice: 100 columns and 64 bands
+  were not enough).
+  `AudioSpectrogram` in `TranscriptViewer/Sources/TranscriptCore` parses the same layout, and
+  `python -m replay.audio_spectrum MOVIE...` backfills an artifact for an older delivery. A
+  2 h 49 m delivery's artifact is 260 MB, so backfill only the deliveries that will be opened
+  rather than every one: the window measures what it needs and writes it back.
+  The window's Y axes are scales, not just units. The waveform strip draws `-60...0 dBFS` and
+  is labelled every 10 dB (`0 dBFS`, `-10` ... `-60`); the labels are derived from the strip's
+  own `waveformRange` through one mapping, so a label cannot name a value the strip does not
+  draw. The spectrum is labelled at the octaves of its 60 Hz...7 kHz range (`7k Hz`, `4k`, `2k`,
+  `1k`, `500`, `250`, `125`, `60 Hz`), placed where the log-spaced bands put each frequency. A
+  faint guide line crosses each strip at every labelled row, so a value is read off the picture.
+  The time axis names `秒` once in the gutter. The waveform is drawn as two readings, the way an
+  audio editor shows one: the mean level as a filled body and the loudest band as its outline, so
+  a transient stands above the body. Measured on a 2 h 49 m delivery, speech sits at -20...-8 dBFS
+  and silence at the artifact's -79 dBFS floor, which is why the rows are ten decibels apart. The
+  zoom's top is 200 columns a second.
 - **Retirement:** the `.moti` parts are kept until `caption-plan` passes, because they are its
   input.
 - **`dynamic_captions` gate (`pipeline_completion.caption_failure`):**
@@ -533,11 +634,21 @@ rounded to whole pixels.
 .venv/bin/python -m replay.caption_position set MOVIE --mode bottom --margin 160
 .venv/bin/python -m replay.caption_position resolve MOVIE [--titles]     # basis counts
 .venv/bin/python -m replay.caption_position check MOVIE                  # exits 1 on an escape
+.venv/bin/python -m replay.caption_position compute MOVIE                # re-derive, write, check
 ```
 
 `check` lists the resolved titles whose block still leaves the plan's side margins (a title with
-its own `alignment` keeps its x) and prints `{"escapes": 0, "titles": []}` when every block
-fits. Run it on a delivery whose captions were reported inside a safe zone.
+its own `alignment` keeps its x), prints `{"escapes": 0, "titles": []}` when every block fits, and
+reports the plan's margins beside this frame size's computed ones (`caption_plan.margins`): a
+stored pair that differs was chosen by hand and fails. Run it on a delivery whose captions were
+reported inside a safe zone.
+
+`compute` re-derives every title from the SRT, the delivered audio (`caption_revision.voice_map`)
+and the pinned morphology at the style size actually drawn, writes the plan and the layout beside
+the movie, then decides the placement the same way as `check`. Its report names the inputs
+(`morphology`, `fontSize`, `cues`, `silences`) and counts what changed (`breaksChanged`,
+`advancesChanged`). It reads only the SRT, the audio and the existing plan's canvas and style, so
+re-running reproduces the plan byte for byte.
 
 `set` keeps every option it is not given. Each new or changed sibling is a web-viewer data
 change on the next sync.
