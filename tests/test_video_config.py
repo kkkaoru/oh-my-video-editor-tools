@@ -79,7 +79,7 @@ def test_the_config_reaches_captions_json_and_keeps_the_voice_by_default(tmp_pat
     assert caption_layout.captions_settings({"version": 1}, root) == {
         "version": 1, "layout": {"version": 1, **LAYOUT},
         "voiceLoudness": {"targetLufs": -16, "truePeakDbtp": -2},
-        "voiceRepair": True, "voiceDeesser": True, "voiceJudge": True,
+        "voiceRepair": True, "voiceDeesser": True, "voiceDerobot": True, "voiceJudge": True,
     }  # fmt: skip
     assert (
         source_vertical.intent(write(tmp_path / "e2", {"version": 1, "orientation": "source"}))
@@ -321,10 +321,14 @@ def test_the_judge_reaches_captions_json_only_when_enabled(tmp_path: Path) -> No
     on = write(tmp_path / "on", {"version": 1, "audio": {"judge": True}})
     off = write(
         tmp_path / "off",
-        {"version": 1, "audio": {"judge": False, "deesser": False, "repair": False}},
+        {
+            "version": 1,
+            "audio": {"judge": False, "deesser": False, "derobot": False, "repair": False},
+        },
     )
     assert caption_layout.captions_settings({"version": 1}, on) == {
-        "version": 1, "voiceJudge": True, "voiceDeesser": True, "voiceRepair": True,
+        "version": 1, "voiceJudge": True, "voiceDeesser": True, "voiceDerobot": True,
+        "voiceRepair": True,
     }  # fmt: skip
     assert caption_layout.captions_settings({"version": 1}, off) == {"version": 1}
 
@@ -332,7 +336,8 @@ def test_the_judge_reaches_captions_json_only_when_enabled(tmp_path: Path) -> No
 def test_computation_only_voice_correction_is_the_config_default(tmp_path: Path) -> None:
     plain = write(tmp_path / "plain", {"version": 1})
     assert caption_layout.captions_settings({"version": 1}, plain) == {
-        "version": 1, "voiceRepair": True, "voiceDeesser": True, "voiceJudge": True,
+        "version": 1, "voiceRepair": True, "voiceDeesser": True, "voiceDerobot": True,
+        "voiceJudge": True,
     }  # fmt: skip
 
 
@@ -340,10 +345,14 @@ def test_the_deesser_reaches_captions_json_only_when_enabled(tmp_path: Path) -> 
     on = write(tmp_path / "on", {"version": 1, "audio": {"deesser": True}})
     off = write(
         tmp_path / "off",
-        {"version": 1, "audio": {"deesser": False, "judge": False, "repair": False}},
+        {
+            "version": 1,
+            "audio": {"deesser": False, "derobot": False, "judge": False, "repair": False},
+        },
     )
     assert caption_layout.captions_settings({"version": 1}, on) == {
-        "version": 1, "voiceDeesser": True, "voiceJudge": True, "voiceRepair": True,
+        "version": 1, "voiceDeesser": True, "voiceDerobot": True, "voiceJudge": True,
+        "voiceRepair": True,
     }  # fmt: skip
     assert caption_layout.captions_settings({"version": 1}, off) == {"version": 1}
 

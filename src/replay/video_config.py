@@ -26,7 +26,7 @@ files, never both for the same setting. Schema (version 1)::
                                  "nameSize": 36}}
       },
       "audio": {"delivery": "vocals" | "original-mix", "intent": "why the music is kept",
-                "loudness": {"targetLufs": -18, "truePeakDbtp": -1}, "repair": true,
+                "loudness": {"targetLufs": -14, "truePeakDbtp": -1}, "repair": true,
                 "deesser": true,
                 "judge": true},
       "cut": {"nonSpeech": true, "speakerOnly": true},
@@ -89,7 +89,7 @@ KEYS = frozenset(
 )  # fmt: skip
 SPEAKER_KEYS = frozenset({"count", "name", "icon", "iconSha256", "roster"})
 CAPTION_KEYS = frozenset({"palette", "layout", "fill"})
-AUDIO_KEYS = frozenset({"delivery", "intent", "loudness", "repair", "deesser", "judge"})
+AUDIO_KEYS = frozenset({"delivery", "intent", "loudness", "repair", "deesser", "derobot", "judge"})
 LOUDNESS_KEYS = frozenset({"targetLufs", "truePeakDbtp"})
 NAMEPLATE_KEYS = frozenset({"font", "fontSha256", "iconX", "iconY", "iconSize", "nameSize"})
 # The portrait framing choices the intake offers: a fixed crop of the source, one that follows the
@@ -221,7 +221,7 @@ def validated(value: object) -> dict[str, object]:
             for level in loudness.values()
         ):
             raise ReplayError(f"{NAME}: audio.loudness needs numeric targetLufs and truePeakDbtp")
-    for key in ("repair", "deesser", "judge"):
+    for key in ("repair", "deesser", "derobot", "judge"):
         if key in audio:
             flag(audio[key], f"audio.{key}")
     cut = section(data, "cut", frozenset({"nonSpeech", "speakerOnly"}))
