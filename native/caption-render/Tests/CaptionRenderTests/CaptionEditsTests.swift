@@ -650,4 +650,26 @@ struct CaptionSafeBandsTests {
         nameplate: nil, icons: nil, width: 1000, height: plan.height, extra: bands))
     #expect(layer.width == 1000)
   }
+
+  @Test func aPieceThatStopsWhereARemovedTitleStartsTakesItsTime() throws {
+    let plan = try CaptionPlan.decode(try Data(contentsOf: CaptionPlanTests.fixture))
+    let merged = try CaptionEdits(
+      titles: [
+        .init(startFrame: 40, speaker: nil, text: "なんかミスってないかなぁ", removed: true),
+        .init(startFrame: 120, speaker: nil, text: "来てくれてありがとうございます", removed: true),
+      ],
+      added: [.init(text: "なんかミスってないかなぁ", speaker: nil, startFrame: 40, endFrame: 120)]
+    ).applied(to: plan)
+    let piece = try #require(merged.titles.first { $0.startFrame == 40 })
+    // The words the two lines said stay on screen to the end of the second one.
+    #expect(piece.endFrame == 157)
+    // A piece that stops nowhere near a removed title keeps the time it was given.
+    let own = try CaptionEdits(
+      titles: [
+        .init(startFrame: 120, speaker: nil, text: "来てくれてありがとうございます", removed: true)
+      ],
+      added: [.init(text: "ふぅ", speaker: nil, startFrame: 14, endFrame: 34)]
+    ).applied(to: plan)
+    #expect(try #require(own.titles.first { $0.startFrame == 14 }).endFrame == 34)
+  }
 }

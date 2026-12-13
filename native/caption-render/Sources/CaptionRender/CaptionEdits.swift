@@ -560,8 +560,21 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
       let placed = place(text, x, y, frames, title.startFrame, title.endFrame, title, speaker)
       keyed.append(([title.startFrame, index, 0], placed))
     }
+    // A piece that ends exactly where a removed title starts takes that title's time: merging
+    // two captions into one otherwise leaves the speech it replaced uncaptioned (2026-12-13,
+    // youtube-FDBz5R8uqpk at 2:02:06 drew `見て！かわいい！` for 0.7 s of a 2.1 s line).
+    let removedSpans = plan.titles.compactMap { title -> (start: Int, end: Int)? in
+      guard titles.first(where: { $0.matches(title) })?.removed == true else { return nil }
+      return (title.startFrame, title.endFrame)
+    }
     for (number, item) in (added ?? []).enumerated() {
-      let placed = try piece(item, nil)
+      var end = item.endFrame
+      while let span = removedSpans.first(where: { $0.start == end }), span.end > end {
+        end = span.end
+      }
+      var taken = item
+      taken.endFrame = end
+      let placed = try piece(taken, nil)
       keyed.append(([item.startFrame, plan.titles.count, number], placed))
     }
     let retitled = Self.yieldSameSpeaker(
