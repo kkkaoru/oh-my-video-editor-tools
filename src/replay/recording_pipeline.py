@@ -419,13 +419,18 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     if panels is not None:
         framed = stacked.prepared(readable, directory, panels, **tools)
     elif bust is not None:
+        fitted = busted.fits(edit_root)
         framed = busted.prepared(
             readable,
             config.storage_root.parent / busted.DIRECTORY / edit_root.name,
             bust,
             **tools,
             native=str(defaults["native"]),
-            fitted=busted.fits(edit_root),
+            fitted=fitted,
+            remote=busted.chosen_host(),
+            layers=False,
+            local_model=busted.chosen_local_model(),
+            sr_runtime=busted.chosen_sr_runtime() if fitted else None,
         )
     elif aspect is not None:
         framed = vertical.prepared(

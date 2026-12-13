@@ -813,6 +813,9 @@ def test_a_bust_orientation_is_cut_out_between_the_decodable_and_lead_in_copies(
         ffprobe: str,
         native: str,
         fitted: bool,
+        remote: object = None,
+        layers: bool = True,
+        local_model: object = None,
     ) -> Path:
         calls.append((source, directory, inset, native, fitted))
         return directory / source.name
