@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
+from replay import caption_style_defaults
 from replay.caption_display import unretained_frame_prefixes
 from replay.caption_linguistics import wrap_measured_lines
 from replay.caption_timing import (
@@ -110,10 +111,14 @@ def measured_plan(
             width=width,
             height=height,
             prepare_lines=prepare_lines,
-            maximum_lines=3,
+            maximum_lines=caption_style_defaults.MAX_CAPTION_LINES,
         )
 
-    selected = replace(policy, measured_layout=wrap, maximum_lines=3)
+    # The style's limit, not a literal: paging lowers it to the renderer's line count, and a
+    # page built past that limit is one the plan's own verifier then rejects.
+    selected = replace(
+        policy, measured_layout=wrap, maximum_lines=caption_style_defaults.MAX_CAPTION_LINES
+    )
     cues = make_captions(tokens, policy=selected)
     if not cues or unretained_frame_prefixes(tokens, policy=selected):
         raise ValueError("Measured captions contain absent or unretained output-frame prefixes")

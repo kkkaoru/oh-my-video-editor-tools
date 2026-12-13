@@ -63,6 +63,38 @@ def test_real_measured_route_grows_one_two_three_then_resets() -> None:
     ]
 
 
+def test_the_plan_takes_its_line_limit_from_the_configured_style(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def baseline_envelope(text: str) -> Box:
+        lines = text.split("\n")
+        half_width = max(map(len, lines)) * 5
+        return Box(-half_width, -10, half_width, 2 + 14 * (len(lines) - 1))
+
+    def texts() -> tuple[str, ...]:
+        return tuple(
+            item.cue.text
+            for item in measured_plan(
+                (
+                    SpokenToken("ab", 0, 0.5, "one"),
+                    SpokenToken("cd", 0.5, 1, "one"),
+                    SpokenToken("ef", 1, 1.5, "one"),
+                    SpokenToken("gh", 1.5, 2, "two"),
+                ),
+                policy=CaptionPolicy(frame_rate=30, linguistic_boundaries=True, hold_seconds=0),
+                region=Box(0, 0, 20, 100),
+                center_x=10,
+                clearance=4,
+                output_support_top=lambda start, end: 80,
+                envelope=baseline_envelope,
+            )
+        )
+
+    assert "ab\ncd\nef" in texts()  # the style's default allows three lines
+    monkeypatch.setattr("replay.caption_measured_plan.caption_style_defaults.MAX_CAPTION_LINES", 2)
+    assert max(len(text.split("\n")) for text in texts()) == 2
+
+
 def test_plan_prepares_phrase_candidates_without_changing_result() -> None:
     prepared: list[tuple[str, ...]] = []
     words = (SpokenToken("abcdefghijkl", 0, 1, "one"),)
