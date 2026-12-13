@@ -134,6 +134,8 @@ def render_srt(cues: tuple[SpeakerCue, ...], *, serial: bool = False) -> str:
         events = _serial_events(events)
     blocks: list[str] = []
     for number, (first, last, text) in enumerate(events, 1):
+        # SRT cannot carry a blank line inside a cue: it would split the block in two.
+        text = "\n".join(line for line in text.splitlines() if line.strip())
         start = ass_clock(first).replace(".", ",") + "0"
         end = ass_clock(last).replace(".", ",") + "0"
         if start.index(":") == 1:

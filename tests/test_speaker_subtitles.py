@@ -145,6 +145,12 @@ def test_srt_keeps_concurrent_speakers_for_transcript_viewer() -> None:
     )
 
 
+def test_srt_drops_a_blank_line_inside_a_cue() -> None:
+    # A blank line inside a cue's text splits the block in two, so no reader can parse it.
+    result = render_srt((SpeakerCue(1, 2, "unassigned", "るだけね。か\n\nしすみるくの"),))
+    assert result == "1\n00:00:01,000 --> 00:00:02,000\nるだけね。か\nしすみるくの\n"
+
+
 def test_serial_srt_preserves_concurrent_display_at_native_boundaries() -> None:
     result = render_srt(
         (SpeakerCue(1, 3, "right", "右"), SpeakerCue(1, 2, "left", "左")),
