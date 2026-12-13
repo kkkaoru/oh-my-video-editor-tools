@@ -172,6 +172,13 @@ struct TranscriptViewerApp: App {
                 exit(status)
             }
         }
+        // `--self-check-group-add MOVIE`: a group made through the 切り抜き panel's own addGroup is
+        // saved beside the movie (2026-12-12).
+        if let movie = SelfCheck.groupAddRequest(arguments) {
+            Task { @MainActor in
+                exit(await SelfCheck.groupAddCheck(movie: movie))
+            }
+        }
         // `--self-check-group-bgm-audio WORK`: a synthetic movie's group, written through the
         // panel's export, keeps its bed in every segment (user, 2026-12-02).
         if let work = SelfCheck.groupBGMAudioRequest(arguments) {

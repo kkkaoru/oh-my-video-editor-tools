@@ -1224,6 +1224,71 @@ enum SelfCheck {
         return 0
     }
 
+    /// The movie `--self-check-group-add` asks to check.
+    static func groupAddRequest(_ arguments: [String]) -> URL? {
+        guard let flag = arguments.firstIndex(of: "--self-check-group-add"),
+            arguments.indices.contains(flag + 1), !arguments[flag + 1].isEmpty
+        else { return nil }
+        return URL(fileURLWithPath: arguments[flag + 1])
+    }
+
+    /// `--self-check-group-add MOVIE`: a group made through the 切り抜き panel's own `addGroup` is
+    /// saved beside the movie, so the group a person makes is still there when the panel opens it
+    /// again. A delivery the viewer could not open had no group at all, which looked exactly like
+    /// a button that never saved (2026-12-12).
+    @MainActor
+    static func groupAddCheck(movie: URL) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let model = ExportModel()
+        model.open(movie)
+        guard model.movie == movie else {
+            print("self-check-group-add FAIL the panel did not open the movie")
+            return 2
+        }
+        let wanted = "\(model.groups.count + 1)"
+        model.addGroup()
+        let saved = LoopClipFiles.savedGroups(of: movie)
+        let file = LoopClipFiles.groupsURL(of: movie)
+        print(
+            "self-check-group-add file=\(file.lastPathComponent) saved=\(saved.count)"
+                + " panel=\(model.groups.count) name=\(saved.last?.name ?? "none")")
+        guard FileManager.default.fileExists(atPath: file.path(percentEncoded: false)),
+            saved.count == model.groups.count, saved.last?.name == wanted
+        else {
+            print("self-check-group-add FAIL the new group was not saved beside the movie")
+            return 3
+        }
+        // A range marked on the delivery's own first caption must save at exactly that caption's
+        // boundaries: a start or end a fraction off is the offset the viewer reported as a group
+        // whose clips drifted from the captions (2026-12-12).
+        let captions = CaptionsModel()
+        captions.open(movie)
+        for _ in 0..<120 where captions.captions == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard let plan = captions.captions?.plan, let title = plan.titles.first else {
+            print(
+                "self-check-group-add FAIL the delivery's captions never loaded:"
+                    + " \(captions.issue ?? captions.placementIssue ?? "no plan")")
+            return 4
+        }
+        let rate = Double(max(plan.rate, 1))
+        let start = Double(title.startFrame) / rate
+        let end = Double(title.endFrame) / rate
+        model.markStart(at: start)
+        model.markEnd(at: end)
+        let ranges = LoopClipFiles.savedGroups(of: movie).last?.ranges ?? []
+        print(
+            "self-check-group-add range wanted=\(start)..\(end)"
+                + " saved=\(ranges.map { "\($0.start)..\($0.end)" }.joined(separator: ","))")
+        guard ranges.count == 1, ranges[0].start == start, ranges[0].end == end else {
+            print("self-check-group-add FAIL the marked range does not match the caption")
+            return 5
+        }
+        print("self-check-group-add PASS \(wanted) \(file.path(percentEncoded: false))")
+        return 0
+    }
+
     /// `--self-check-group-bgm-audio WORK`: a synthetic movie with a tone bed in a three-range
     /// group, written through the panel's own export, must keep the bed through every segment.
     /// The pre-fix export faded it out and back in at every join, so every other segment read as
@@ -2443,6 +2508,23 @@ enum SelfCheck {
         return failures == 0 ? 0 : 1
     }
 
+    /// Whether the source transcript's own text survived into `written`: every cue inside
+    /// `ranges` that no drawn title matches word for word has to appear as the source wrote it.
+    /// Vacuously true when every cue in range is a drawn caption — a group over speech that is
+    /// all captioned has no source-only cue to compare (user, 2026-12-12: such a group's export
+    /// was reported as the plan's display text replacing the source).
+    static func sourceTextKept(
+        _ source: [TranscriptCue], drawn: Set<String>, ranges: [(start: Double, end: Double)],
+        written: String
+    ) -> Bool {
+        let inRange = source.filter { cue in
+            let middle = (cue.startSeconds + cue.endSeconds) / 2
+            return ranges.contains { middle >= $0.start && middle < $0.end }
+        }
+        let sourceOnly = inRange.filter { !drawn.contains($0.text) }
+        return sourceOnly.isEmpty || sourceOnly.contains { written.contains($0.text) }
+    }
+
     /// The movie, group, folder and optional delivery `arguments` ask to SRT-check.
     static func srtExportRequest(_ arguments: [String])
         -> (movie: URL, group: String, folder: URL, delivery: URL?)?
@@ -2551,11 +2633,8 @@ enum SelfCheck {
         // no title draws word for word has to be there, text and timing as the source wrote it
         // (user, 2026-11-24).
         let drawn = Set(plan.titles.map(\.text))
-        let kept = source.contains { cue in
-            let middle = (cue.startSeconds + cue.endSeconds) / 2
-            return ranges.contains { middle >= $0.start && middle < $0.end }
-                && !drawn.contains(cue.text) && text.contains(cue.text)
-        }
+        let kept = Self.sourceTextKept(
+            source, drawn: drawn, ranges: ranges.map { ($0.start, $0.end) }, written: text)
         if !kept {
             failures += 1
             print(
