@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from replay import youtube_original
 from replay.core import ReplayError
+from replay.youtube_delivery import DECODABLE_FORMAT
 from replay.youtube_original import (
     audio_formats,
     check_durations,
@@ -61,7 +63,7 @@ def _fake(
                 args, 0, packets if "-select_streams" in args else probe
             )
         target = Path(args[-2].replace("%(ext)s", "mp4"))
-        if refused and args[args.index("-f") + 1] == f"bv*+{refused}":
+        if refused and f"+{refused}/" in args[args.index("-f") + 1]:
             # Each refused attempt keeps one more fragment, until the stated number of attempts.
             kept = len(list(target.parent.glob(f"{STEM}.f{refused}.m4a.part-Frag*")))
             if kept < progress:
@@ -111,9 +113,9 @@ def test_post_live_is_kept_provisionally_with_the_audio_that_downloads(
         "audio_format": "139",
     }
     assert json.loads((directory / "channel.json").read_text(encoding="utf-8")) == CHANNEL
-    assert calls[1][calls[1].index("-f") + 1] == "bv*+140"
-    assert calls[2][calls[2].index("-f") + 1] == "bv*+140"
-    assert calls[3][calls[3].index("-f") + 1] == "bv*+139"
+    assert calls[1][calls[1].index("-f") + 1] == DECODABLE_FORMAT.format(audio="140")
+    assert calls[2][calls[2].index("-f") + 1] == DECODABLE_FORMAT.format(audio="140")
+    assert calls[3][calls[3].index("-f") + 1] == DECODABLE_FORMAT.format(audio="139")
     assert "--abort-on-unavailable-fragments" in calls[3]
     assert "--keep-fragments" in calls[3]
     assert calls[3][calls[3].index("--concurrent-fragments") + 1] == "8"
@@ -141,10 +143,10 @@ def test_a_format_is_resumed_while_attempts_make_progress(
     )
     download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg"))
     assert [call[call.index("-f") + 1] for call in calls[1:5]] == [
-        "bv*+140",
-        "bv*+140",
-        "bv*+140",
-        "bv*+140",
+        DECODABLE_FORMAT.format(audio="140"),
+        DECODABLE_FORMAT.format(audio="140"),
+        DECODABLE_FORMAT.format(audio="140"),
+        DECODABLE_FORMAT.format(audio="140"),
     ]
     assert (
         json.loads((tmp_path / STEM / "publication.json").read_text(encoding="utf-8"))[
@@ -216,7 +218,7 @@ def test_the_processed_archive_replaces_the_provisional_original(
     (original / "publication.json").write_text('{"provisional": true}', encoding="utf-8")
     calls = _fake(monkeypatch, status="was_live", probe=_probe("5553.033", "5552.600"))
     assert download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg")) == original
-    assert calls[1][calls[1].index("-f") + 1] == "bv*+ba/b"
+    assert calls[1][calls[1].index("-f") + 1] == DECODABLE_FORMAT.format(audio="ba")
     assert (original / f"{STEM}.mp4").read_bytes() == b"media"
     assert json.loads((original / "publication.json").read_text(encoding="utf-8")) == {
         "id": "abcdefghijk",
@@ -296,6 +298,38 @@ def test_a_failed_attempt_is_resumed_per_status(
         ".youtube-abcdefghijk.lock",
         "2024-01-01_09-00-00_JST_youtube-abcdefghijk",
     ]
+
+
+def test_a_refused_finished_archive_accumulates_fragments_across_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake(monkeypatch, status="was_live", probe=_probe("5553.0", "5553.0"))
+    real_fetch = youtube_original.fetch
+    calls: list[tuple[str, str | None, bool]] = []
+
+    def fetch(
+        common: list[str],
+        ffmpeg_directory: Path,
+        target: str,
+        url: str,
+        fmt: str,
+        *,
+        sort: str | None = None,
+        keep_fragments: bool = False,
+    ) -> None:
+        calls.append((fmt, sort, keep_fragments))
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, "yt-dlp")
+        real_fetch(
+            common, ffmpeg_directory, target, url, fmt, sort=sort, keep_fragments=keep_fragments
+        )
+
+    monkeypatch.setattr(youtube_original, "fetch", fetch)
+    assert download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg")) == (
+        tmp_path / STEM
+    )
+    assert calls[0][1:] == (None, False)
+    assert calls[1][1:] == (youtube_original.PROVISIONAL_SORT, True)
 
 
 def test_leftover_files_block_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

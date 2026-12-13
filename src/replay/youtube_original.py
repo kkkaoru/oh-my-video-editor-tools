@@ -25,7 +25,14 @@ from pathlib import Path
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.volume_resume import require_mounted
-from replay.youtube_delivery import _metadata, _yt_dlp, channel_record, source_stem, write_channel
+from replay.youtube_delivery import (
+    DECODABLE_FORMAT,
+    _metadata,
+    _yt_dlp,
+    channel_record,
+    source_stem,
+    write_channel,
+)
 
 FINISHED = frozenset({"not_live", "was_live", "post_live"})
 PROCESSING = "post_live"
@@ -36,9 +43,7 @@ FRAGMENT_WORKERS = 8
 STREAM_KINDS = ("video", "audio")
 EVIDENCE = frozenset({"publication.json", "channel.json"})
 REPLACED = ".provisional.replaced"
-# While an archive is processed YouTube's VP9 runs far below its H.264 at the same size, and yt-dlp
-# prefers VP9 by codec: format 247 at 1.18 Mbps smeared on motion where format 136 at 1.88 Mbps did
-# not (4I9Uv3UJiaM, 2026-11-06). The largest picture at the highest bitrate is chosen instead.
+# The largest picture at the highest bitrate within the codec the video offers.
 PROVISIONAL_SORT = "res,vbr"
 # An AAC packet lasts about 23 ms: a longer one is a gap the join left (TD1muDoK2Tg, 2026-11-09: one
 # packet of 391 s where fragments 716-1104 had been left out of the joined audio).
@@ -232,7 +237,8 @@ def fetch_provisional(
             before = partial_bytes(staging, format_id)
             try:
                 fetch(
-                    common, ffmpeg_directory, target, url, f"bv*+{format_id}",
+                    common, ffmpeg_directory, target, url,
+                    DECODABLE_FORMAT.format(audio=format_id),
                     sort=PROVISIONAL_SORT, keep_fragments=True,
                 )  # fmt: skip
             except subprocess.CalledProcessError as error:
@@ -336,13 +342,32 @@ def download_verified(
                 common, ffmpeg_directory, target, url, audio_formats(metadata)
             )
         else:
-            fetch(common, ffmpeg_directory, target, url, "bv*+ba/b")
+            try:
+                fetch(common, ffmpeg_directory, target, url, DECODABLE_FORMAT.format(audio="ba"))
+            except subprocess.CalledProcessError:
+                # The archive refuses a growing run of fragments per attempt (HTTP 401), so one
+                # finished-archive fetch cannot join a long audio stream; keep its fragments and
+                # accumulate them across attempts with the processing-archive strategy instead
+                # (2026-12-09, -SGfcEcwM3E: video whole, audio refused after ~880 of 4485).
+                if not staging.is_dir():
+                    raise
+                fetch_provisional(common, ffmpeg_directory, target, url, audio_formats(metadata))
             audio = None
         media = staging / f"{stem}.mp4"
         if {p.name for p in staging.iterdir()} - EVIDENCE != {media.name}:
             raise ReplayError(f"Unexpected files beside the download in {staging}")
         durations = stream_durations(ffmpeg_directory / "ffprobe", media)
-        check_durations(durations, duration, provisional=provisional)
+        try:
+            check_durations(durations, duration, provisional=provisional)
+        except ReplayError:
+            # A short stream left beside the media is reused by --no-overwrites on every later
+            # attempt, so the refusal repeats forever; fetch both streams again while keeping the
+            # fragments a retry accumulates (2026-12-09, -SGfcEcwM3E: 4484.9 s of 4501 s kept).
+            for stream in media.parent.glob(f"{media.stem}.*.f*"):
+                if "-Frag" not in stream.name:
+                    stream.unlink()
+            media.unlink(missing_ok=True)
+            raise
         holes = audio_holes(ffmpeg_directory / "ffprobe", media)
         if holes:
             media.unlink()  # the next attempt downloads and joins it again
