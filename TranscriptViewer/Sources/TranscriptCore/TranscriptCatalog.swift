@@ -166,8 +166,10 @@ public enum TranscriptCatalog {
                 .compactMap { movie in
                     guard let recording = originalReplayRecording(movie) else { return nil }
                     let stamp = String(movie.lastPathComponent.prefix(19))
+                    let plan = DeliveryCaptions.stamp(movie: movie) != nil
                     return VideoTranscript(
-                        title: "\(recording) [未編集・字幕なし]", movieURL: movie,
+                        title: "\(recording) [未編集\(plan ? "・字幕あり" : "・字幕なし")]",
+                        movieURL: movie,
                         transcriptURL: URL(fileURLWithPath: "/dev/null"), cues: [],
                         broadcastStartJST: jstLabel(stamp: stamp), isOriginalOnly: true)
                 }

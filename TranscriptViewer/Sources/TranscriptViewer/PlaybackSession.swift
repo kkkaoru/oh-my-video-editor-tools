@@ -887,7 +887,10 @@ final class PlaybackSession {
             captions.open(nil)
             return
         }
-        captions.open(video.isOriginalOnly ? nil : video.movieURL)
+        // An unedited original draws the plan beside it; without one it stays caption-free.
+        captions.open(
+            video.isOriginalOnly && DeliveryCaptions.stamp(movie: video.movieURL) == nil
+                ? nil : video.movieURL)
         // The export panel keeps the selected movie's groups while a join plays other footage.
         if playing == nil { export.open(video.movieURL) }
         // An explicit start (search hit, join piece) wins over the saved position. Both are

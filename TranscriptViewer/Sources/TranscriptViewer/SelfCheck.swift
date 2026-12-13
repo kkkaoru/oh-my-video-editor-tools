@@ -113,7 +113,7 @@ enum SelfCheck {
         session.videos = [
             VideoTranscript(
                 title: movie.deletingPathExtension().lastPathComponent, movieURL: movie,
-                transcriptURL: movie, cues: [])
+                transcriptURL: movie, cues: [], isOriginalOnly: true)
         ]
         session.selectedVideoID = movie
         session.openSelection()
