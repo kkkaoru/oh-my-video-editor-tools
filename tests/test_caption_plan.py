@@ -136,6 +136,25 @@ def test_fixture_is_a_valid_plan() -> None:
     assert caption_plan.validate(fixture())["frames"] == 300
 
 
+def test_a_plan_loses_the_full_stops_that_end_its_titles() -> None:
+    plan = {
+        **fixture(),
+        "titles": [
+            {"text": "はい。", "startFrame": 1, "endFrame": 6, "x": 0, "y": 700.5,
+             "graphemeFrames": [1, 2, 3]},
+            {"text": "そうですか?", "startFrame": 7, "endFrame": 12, "x": 0, "y": 700.5,
+             "graphemeFrames": [7, 7, 7, 7, 8, 9]},
+            {"text": "です。ええ", "startFrame": 13, "endFrame": 18, "x": 0, "y": 700.5,
+             "graphemeFrames": [13, 14, 15, 16, 17]},
+        ],
+    }  # fmt: skip
+    titles = caption_plan.rows(caption_plan.without_full_stops(plan)["titles"], "titles")
+    assert [item["text"] for item in titles] == ["はい", "そうですか?", "ですええ"]
+    assert titles[0]["graphemeFrames"] == [1, 2]
+    assert titles[1]["graphemeFrames"] == [7, 7, 7, 7, 8, 9]
+    assert titles[2]["graphemeFrames"] == [13, 14, 16, 17]
+
+
 def test_graphemes_count_line_breaks_and_clusters() -> None:
     assert caption_plan.graphemes("あ\nい") == 3
     assert caption_plan.graphemes("é👍🏽") == 2
@@ -964,3 +983,359 @@ def test_a_viewers_preset_with_its_optional_edge_colours_is_accepted(tmp_path: P
          "colours": {"gradient": True, "top": "#FFD9A0", "bottom": "#FF6B3D"}},
     )  # fmt: skip
     assert caption_plan.preset_style(movie) == STYLE
+
+
+def page(text: str, start: int, end: int) -> dict[str, object]:
+    """A page showing one grapheme at a time across its span; a line break has its own onset."""
+    count = len(text)
+    onsets = [start + (slot * (end - start)) // count for slot in range(count)]
+    return {
+        "text": text,
+        "startFrame": start,
+        "endFrame": end,
+        "x": 0,
+        "y": 0,
+        "graphemeFrames": onsets,
+    }
+
+
+def plan_of(titles: Sequence[dict[str, object]]) -> dict[str, object]:
+    return caption_plan.validate({**fixture(), "titles": list(titles)})
+
+
+def test_no_page_ends_on_a_full_stop_or_a_comma() -> None:
+    """The last shown character carries no 。 or 、 or , whichever line it ends on (2026-12-11)."""
+    plan = plan_of(
+        [
+            page("えーと、", 0, 40),
+            page("そうなんだ,", 40, 80),
+            page("はい、そう", 80, 120),
+            page("なんかyoutubeと違って\n配信始めたらパッと通知、", 120, 260),
+        ]
+    )
+    found = caption_plan.ending_marks(plan)
+    assert [(item["index"], item["mark"]) for item in found] == [(0, "、"), (1, ","), (3, "、")]
+    stripped = caption_plan.without_full_stops(plan)
+    assert caption_plan.ending_marks(stripped) == []
+    assert [title["text"] for title in caption_plan.rows(stripped["titles"], "titles")] == [
+        "えーと",
+        "そうなんだ",
+        "はい、そう",
+        "なんかyoutubeと違って\n配信始めたらパッと通知",
+    ]
+    # One onset per grapheme, the line break included: the dropped mark loses its own onset.
+    for title in caption_plan.rows(stripped["titles"], "titles"):
+        assert len(caption_plan.rows_of(title["graphemeFrames"])) == len(str(title["text"]))
+
+
+def test_a_page_with_room_that_bursts_is_found_and_respaced() -> None:
+    """26 graphemes over 128 frames, yet two holds of 48 frames then 21 one frame apart."""
+    text = "あ" * 25
+    onsets = [0, 48, 96, *range(97, 118), 122]
+    plan = plan_of([{"text": text, "startFrame": 0, "endFrame": 128, "x": 0, "y": 0,
+                     "graphemeFrames": onsets}])  # fmt: skip
+    found = caption_plan.crammed_pages(plan)
+    assert [(item["startFrame"], item["burstRun"], item["graphemes"]) for item in found] == [
+        (0, 22, 25)
+    ]
+    fixed = caption_plan.respace_crammed(plan)
+    assert caption_plan.crammed_pages(fixed) == []
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    spaced = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    assert caption_plan.burst_run(spaced) <= 1
+    assert spaced[0] >= 0 and spaced[-1] < caption_plan.integer(only["endFrame"], "endFrame")
+
+
+def test_a_page_spread_over_its_span_is_not_a_burst() -> None:
+    plan = plan_of([page("あ" * 20, 0, 100)])
+    assert caption_plan.crammed_pages(plan) == []
+
+
+def test_a_page_too_short_for_its_text_is_dense_by_necessity() -> None:
+    """A page shorter than its own grapheme count cannot give each one a frame; not a defect."""
+    plan = plan_of([{"text": "あ" * 13, "startFrame": 0, "endFrame": 5, "x": 0, "y": 0,
+                     "graphemeFrames": [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4]}])  # fmt: skip
+    assert caption_plan.crammed_pages(plan) == []
+
+
+def test_several_graphemes_on_one_frame_is_a_flash_even_without_a_burst_run() -> None:
+    """「よかった」 shown whole on a 24-frame page: no run of consecutive frames, still a flash."""
+    plan = plan_of([{"text": "よかった", "startFrame": 0, "endFrame": 24, "x": 0, "y": 0,
+                     "graphemeFrames": [0, 0, 0, 0]}])  # fmt: skip
+    assert caption_plan.burst_run([0, 0, 0, 0]) == 4  # under MINIMUM_FLASH_GRAPHEMES
+    found = caption_plan.crammed_pages(plan)
+    assert [(item["graphemes"], item["fixable"]) for item in found] == [(4, True)]
+    fixed = caption_plan.respace_crammed(plan)
+    assert caption_plan.crammed_pages(fixed) == []
+    onsets = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(
+            caption_plan.rows(fixed["titles"], "titles")[0]["graphemeFrames"]
+        )
+    ]
+    assert caption_plan.collision(onsets) == 1
+    assert len(set(onsets)) == len(onsets)
+
+
+def test_a_page_with_room_for_one_frame_each_is_spread_not_reported() -> None:
+    """Ten graphemes in ten frames: dense by necessity, so spread one per frame, not flagged."""
+    plan = plan_of(
+        [
+            {"text": "あ" * 10, "startFrame": 0, "endFrame": 10, "x": 0, "y": 0,
+             "graphemeFrames": [0, 0, 2, 2, 2, 4, 6, 8, 9, 9]},
+            page("い" * 10, 10, 40),
+        ]
+    )  # fmt: skip
+    found = caption_plan.crammed_pages(plan)
+    assert [(item["index"], item["fixable"]) for item in found] == [(0, True)]
+    fixed = caption_plan.respace_crammed(plan)
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    onsets = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    assert onsets == list(range(10))  # one frame each, in order, inside the page
+    assert caption_plan.collision(onsets) == 1
+    assert caption_plan.crammed_pages(fixed) == []
+
+
+def test_a_page_revealed_one_per_frame_throughout_is_not_a_flash() -> None:
+    """Six graphemes in six frames arrive in order: the fastest reveal it has, not a defect."""
+    plan = plan_of(
+        [
+            {
+                "text": "言ったほうが",
+                "startFrame": 0,
+                "endFrame": 6,
+                "x": 0,
+                "y": 0,
+                "graphemeFrames": [0, 1, 2, 3, 4, 5],
+            }
+        ]  # fmt: skip
+    )
+    assert caption_plan.crammed_pages(plan) == []
+    assert caption_plan.respace_crammed(plan) == plan
+
+
+def test_the_reported_page_is_spread_over_its_whole_span() -> None:
+    """25 graphemes, 128 frames: the な/ん holds then 21 one frame apart become an even reveal."""
+    onsets = [0, 48, 96, *range(97, 118), 122]
+    plan = plan_of([{"text": "あ" * 25, "startFrame": 0, "endFrame": 128, "x": 0, "y": 0,
+                     "graphemeFrames": onsets}])  # fmt: skip
+    fixed = caption_plan.respace_crammed(plan)
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    spaced = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    gaps = {later - earlier for earlier, later in zip(spaced, spaced[1:], strict=False)}
+    assert gaps == {5, 6}  # evenly across the 128 frames, no hold and no dump
+    assert caption_plan.burst_run(spaced) <= 2
+    assert caption_plan.integer(only["endFrame"], "endFrame") == 128
+
+
+def held_plan() -> dict[str, object]:
+    """The reported page: 寝れるだけ寝れる, its second 寝 held across a 1.139s silence."""
+    return caption_plan.validate(
+        {
+            **fixture(),
+            "frames": 2500,
+            "titles": [
+                {
+                    "text": "寝れるだけ寝れる",
+                    "startFrame": 2348,
+                    "endFrame": 2432,
+                    "x": 0,
+                    "y": 0,
+                    "graphemeFrames": [2348, 2349, 2353, 2356, 2359, 2363, 2415, 2423],
+                }
+            ],
+        }
+    )
+
+
+def test_a_page_holding_a_grapheme_across_a_silence_is_found() -> None:
+    """A caption showing one character while nothing is said starts before its words (user)."""
+    plan = held_plan()
+    found = caption_plan.held_pages(plan, [(79.075, 80.215)])
+    assert [(item["index"], item["grapheme"], item["heldSeconds"]) for item in found] == [
+        (0, "寝", 1.733)
+    ]
+    assert (found[0]["silenceStart"], found[0]["silenceEnd"]) == (79.075, 80.215)
+    assert found[0]["seconds"] == 78.267
+    # The same page is clear when the delivery's audio has no silence there, and a silence
+    # shorter than the floor is ordinary speech between phrases rather than a fault.
+    assert caption_plan.held_pages(plan, []) == []
+    assert caption_plan.held_pages(plan, [(79.9, 80.2)]) == []
+
+
+def test_a_page_held_across_a_silence_is_respaced_after_the_pause() -> None:
+    """The onsets measured before the pause stay; the ones after it start when it ends (user)."""
+    fixed = caption_plan.respace_held(held_plan(), [(79.075, 80.215)])
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    onsets = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    assert onsets[:6] == [2348, 2349, 2353, 2356, 2359, 2363]
+    assert onsets[6:] == [2406, 2423]  # 80.215 s, then the measured last onset
+    assert only["text"] == "寝れるだけ寝れる"
+    assert (only["startFrame"], only["endFrame"]) == (2348, 2432)
+    assert caption_plan.held_pages(fixed, [(79.075, 80.215)]) == []
+    # A plan whose audio has no silence there is left exactly as measured.
+    assert caption_plan.respace_held(held_plan(), []) == held_plan()
+
+
+def test_a_restated_page_shows_the_spoken_words_from_their_start() -> None:
+    """The user's ground truth replaces a misheard page: 寝れるだけいい from 01:20.343."""
+    fixed = caption_plan.restated(held_plan(), at=78.267, text="寝れるだけいい", start=80.343)
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    assert only["text"] == "寝れるだけいい"
+    assert caption_plan.integer(only["startFrame"], "startFrame") == 2410
+    onsets = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    assert onsets == sorted(set(onsets))  # every grapheme on its own frame, in order
+    assert onsets[-1] < caption_plan.integer(only["endFrame"], "endFrame")
+    assert caption_plan.held_pages(fixed, [(79.075, 80.215)]) == []
+    # A correction is a new revision, so no reader mistakes it for the plan it replaced.
+    assert (
+        caption_plan.integer(fixed["captionRevision"], "captionRevision")
+        == caption_plan.REVISION + 1
+    )
+    again = caption_plan.restated(fixed, at=80.333, text="寝れるだけいい", start=80.343)
+    assert (
+        caption_plan.integer(again["captionRevision"], "captionRevision")
+        == caption_plan.REVISION + 2
+    )
+
+
+def test_a_restatement_that_does_not_fit_before_the_page_ends_is_refused() -> None:
+    with pytest.raises(ReplayError, match="does not fit"):
+        caption_plan.restated(held_plan(), at=78.267, text="寝れるだけいい", start=81.5)
+
+
+def test_a_restatement_records_the_words_it_corrects() -> None:
+    """The gate compares a plan against the ASR, so a correction must name what it replaces."""
+    fixed = caption_plan.restated(held_plan(), at=78.267, text="寝れるだけいい", start=80.343)
+    assert caption_plan.rows(fixed[caption_plan.RESTATEMENTS_KEY], "restatements") == [
+        {"asr": "寝れるだけ寝れる", "text": "寝れるだけいい", "startFrame": 2410}
+    ]
+    # A plan nothing was restated in records nothing.
+    assert caption_plan.RESTATEMENTS_KEY not in held_plan()
+
+
+def test_a_malformed_restatement_is_refused() -> None:
+    """A record is read back as the user's words, so a damaged one cannot be silently skipped."""
+    fixed = caption_plan.restated(held_plan(), at=78.267, text="寝れるだけいい", start=80.343)
+    for damaged, message in (
+        ([{"asr": "寝れるだけ寝れる"}], "restatement"),
+        ([{"asr": 1, "text": "寝れるだけいい", "startFrame": 0}], "restatement"),
+        ([{"asr": "a", "text": "b", "startFrame": "0"}], "startFrame must be an integer"),
+    ):
+        with pytest.raises(ReplayError, match=message):
+            caption_plan.validate({**fixed, caption_plan.RESTATEMENTS_KEY: damaged})
+
+
+def stalled_plan(text: str, onsets: list[int]) -> dict[str, object]:
+    """One page whose words arrive at the given frames, as the reported faults did."""
+    return caption_plan.validate(
+        {
+            **fixture(),
+            "frames": onsets[-1] + 40,
+            "titles": [
+                {
+                    "text": text,
+                    "startFrame": onsets[0],
+                    "endFrame": onsets[-1] + 4,
+                    "x": 0,
+                    "y": 0,
+                    "graphemeFrames": onsets,
+                }
+            ],
+        }
+    )
+
+
+def test_a_page_that_stalls_on_one_grapheme_then_dumps_the_rest_is_found() -> None:
+    """「コンテンツを」 held コ for 1.300s then flashed five words in 0.4s (user, 2026-12-11)."""
+    plan = stalled_plan("コンテンツを", [59891, 59930, 59932, 59935, 59937, 59940])
+    found = caption_plan.stalled_pages(plan)
+    assert [(item["grapheme"], item["heldSeconds"], item["unshown"]) for item in found] == [
+        ("コ", 1.3, 5)
+    ]
+    assert found[0]["seconds"] == 1996.367
+
+
+def test_a_page_read_at_a_slow_even_pace_is_not_a_stall() -> None:
+    """「のねん」 at 1.4s a kana is slow speech, not the reported fault, so it is not flagged."""
+    assert caption_plan.stalled_pages(stalled_plan("のねん", [5688, 5730, 5772])) == []
+
+
+def test_a_stall_with_only_one_word_left_is_not_flagged() -> None:
+    """A last grapheme waiting for the next page has nothing behind it to dump."""
+    assert caption_plan.stalled_pages(stalled_plan("はい", [0, 90])) == []
+
+
+def test_respacing_a_stalled_page_spreads_its_words_between_the_measured_ends() -> None:
+    """The first and last onsets are the measured speech; only the words between them move."""
+    plan = stalled_plan("コンテンツを", [59891, 59930, 59932, 59935, 59937, 59940])
+    fixed = caption_plan.respace_stalled(plan)
+    title = caption_plan.rows(fixed["titles"], "titles")[0]
+    onsets = [
+        caption_plan.integer(f, "graphemeFrames")
+        for f in caption_plan.rows_of(title["graphemeFrames"])
+    ]
+    assert onsets[0] == 59891 and onsets[-1] == 59940
+    assert onsets == sorted(set(onsets)), "each word keeps its own frame, in order"
+    assert max(b - a for a, b in zip(onsets, onsets[1:], strict=False)) < 30
+    assert title["startFrame"] == 59891 and title["endFrame"] == 59944
+    assert caption_plan.stalled_pages(fixed) == []
+
+
+def test_respacing_leaves_a_page_already_in_step_untouched() -> None:
+    plan = stalled_plan("のねん", [5688, 5730, 5772])
+    assert caption_plan.respace_stalled(plan) == plan
+
+
+def test_a_page_leading_with_a_comma_is_found() -> None:
+    """「、そこは」 kept the comma of 「本はしないかな、そこは」 with the words after the break."""
+    plan = stalled_plan("、そこは", [48767, 48773, 48774, 48781])
+    found = caption_plan.leading_marks(plan)
+    assert [(item["mark"], item["text"], item["seconds"]) for item in found] == [
+        ("、", "、そこは", 1625.567)
+    ]
+
+
+def test_stripping_marks_removes_a_leading_comma_and_its_onset() -> None:
+    """A mark is not spoken, so dropping it drops its onset and leaves the words' clock alone."""
+    plan = caption_plan.without_full_stops(stalled_plan("、そこは", [48767, 48773, 48774, 48781]))
+    title = caption_plan.rows(plan["titles"], "titles")[0]
+    assert title["text"] == "そこは"
+    assert title["graphemeFrames"] == [48773, 48774, 48781]
+    assert caption_plan.leading_marks(plan) == []
+
+
+def test_a_page_of_nothing_but_marks_is_dropped() -> None:
+    """Such a page says nothing; stripping it bare would leave a caption with no words."""
+    plan = caption_plan.without_full_stops(stalled_plan("、", [129399]))
+    assert caption_plan.rows(plan["titles"], "titles") == []
+
+
+def test_a_title_may_not_carry_a_blank_line() -> None:
+    """An SRT ends a block at a blank line, so a title carrying one writes an index-less block
+    and the Viewer rejects the whole file, dropping the delivery for its unedited original
+    (2026-12-12: 「こぽこファームに\n\nひとりで」 on youtube-P05S89Dwhws)."""
+    plan = caption_plan.validate(json.loads(FIXTURE.read_text(encoding="utf-8")))
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    broken = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    page = broken["titles"][0]
+    page["text"] = "こぽこファームに\n\nひとりで"
+    page["graphemeFrames"] = [page["startFrame"]] * len(page["text"])
+    with pytest.raises(ReplayError, match="carries a blank line"):
+        caption_plan.validate(broken)

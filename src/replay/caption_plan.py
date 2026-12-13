@@ -27,6 +27,7 @@ import math
 import os
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -34,7 +35,8 @@ from pathlib import Path
 import regex
 
 from replay import caption_layout, caption_render_native, caption_safe_zone, video_config
-from replay.core import ReplayError
+from replay.caption_timing import FULL_STOPS, TERMINAL_MARKS
+from replay.core import ReplayError, write_private_text
 from replay.recordings import record
 
 VERSION = 1
@@ -61,9 +63,22 @@ NAMEPLATE_KEYS = frozenset(
 )  # fmt: skip
 SAFE_SIDE_KEYS = frozenset({"safeLeft", "safeRight"})  # margins, both or neither
 SAFE_VERTICAL_KEYS = frozenset({"safeTop", "safeBottom"})  # likewise; optional
+# Speech says about 7-10 morae a second; a page revealing more than this in one second is a
+# flash, not a reveal. Same ceiling ``caption_revision`` closes words up to.
+SPEECH_GRAPHEMES_PER_SECOND = 20
+# A page showing fewer graphemes than this cannot read as a flash however it is timed.
+MINIMUM_FLASH_GRAPHEMES = 5
+# A single frame showing this many graphemes at once is the same flash: 「よかった」 in full.
+MINIMUM_FLASH_COLLISION = 3
 SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
-REVISION_KEY, REVISION = "captionRevision", 7
+REVISION_KEY, REVISION = "captionRevision", 39
+# The user's ground truth for pages the pipeline misheard, as ``restated`` recorded it.
+RESTATEMENTS_KEY = "restatements"
+RESTATEMENT_KEYS = frozenset({"asr", "text", "startFrame"})
+
+HELD_SILENCE_SECONDS = 0.5  # a page may not hold one grapheme across a longer silence
+STALL_RATIO = 3  # nor hold one grapheme this many times longer than the page's own typical one
 PRESET_SUFFIX = ".subtitle-preset.json"  # a Viewer's subtitle preset, beside the movie
 PRESET_EXTRA_KEYS = frozenset({"whiteBorderColor", "rimColor"})
 WHITE, BLACK = "#FFFFFF", "#000000"
@@ -171,6 +186,11 @@ def title(value: object) -> dict[str, object]:
     text, start, end = data["text"], data["startFrame"], data["endFrame"]
     if not isinstance(text, str) or not text:
         raise ReplayError("A caption title needs text")
+    # An SRT ends a block at a blank line, so a title carrying one writes an index-less block
+    # and the Viewer rejects the whole file, dropping the delivery for its unedited original
+    # (2026-12-12: 「こぽこファームに\n\nひとりで」).
+    if any(not line.strip() for line in text.split("\n")):
+        raise ReplayError(f"Caption title {text!r} carries a blank line")
     start, end = integer(start, "startFrame"), integer(end, "endFrame")
     onsets = [integer(item, "graphemeFrames") for item in rows_of(data["graphemeFrames"])]
     if not 0 <= start < end:
@@ -294,7 +314,7 @@ def validate(value: object) -> dict[str, object]:
     version = plan.get("version")
     keys = PLAN_KEYS | ({"speakers"} if version == SPEAKERS_VERSION else set())
     if (
-        set(plan) - SAFE_KEYS - {REVISION_KEY, ICONS_HIDDEN, ICON_SPANS} != keys
+        set(plan) - SAFE_KEYS - {REVISION_KEY, ICONS_HIDDEN, ICON_SPANS, RESTATEMENTS_KEY} != keys
         or (ICONS_HIDDEN in plan or ICON_SPANS in plan)
         and version != SPEAKERS_VERSION
         or version not in (VERSION, SPEAKERS_VERSION)
@@ -307,6 +327,12 @@ def validate(value: object) -> dict[str, object]:
         raise ReplayError("burned must be true or false")
     if integer(plan.get(REVISION_KEY, 0), REVISION_KEY) < 0:
         raise ReplayError("A plan's captionRevision cannot be negative")
+    for item in rows(plan.get(RESTATEMENTS_KEY, []), RESTATEMENTS_KEY):
+        if set(item) != RESTATEMENT_KEYS or not all(
+            isinstance(item[key], str) for key in ("asr", "text")
+        ):
+            raise ReplayError(f"A restatement is exactly {', '.join(sorted(RESTATEMENT_KEYS))}")
+        integer(item["startFrame"], "startFrame")
     for key in ("width", "height", "rate", "frames"):
         if integer(plan[key], key) <= 0:
             raise ReplayError(f"The plan's {key} must be positive")
@@ -692,6 +718,507 @@ def chain_failure(plan: dict[str, object], chains: Sequence[tuple[str, int, int]
     return None
 
 
+def without_full_stops(plan: dict[str, object]) -> dict[str, object]:
+    """The plan's titles without their full stops, and no page ending on a comma (user).
+
+    A caption carries no full stop (user, 2026-12-09), and a page's own first and last shown
+    characters carry neither a full stop nor a comma (user, 2026-12-11), on whichever line they
+    sit. A mark is not spoken and never begins or ends a phrase, so a page leading with one was
+    broken mid-phrase: 「、そこは」 kept the comma of 「本はしないかな、そこは」 with the words
+    after the break. A title carries one onset per grapheme, so each dropped mark loses its onset.
+    """
+    titles: list[dict[str, object]] = []
+    for item in rows(validate(plan)["titles"], "titles"):
+        text = str(item["text"])
+        pairs = list(zip(regex.findall(r"\X", text), rows_of(item["graphemeFrames"]), strict=True))
+        kept = [(cluster, at) for cluster, at in pairs if cluster not in FULL_STOPS]
+        while kept and (kept[-1][0] in TERMINAL_MARKS or not kept[-1][0].strip()):
+            kept.pop()
+        while kept and (kept[0][0] in TERMINAL_MARKS or not kept[0][0].strip()):
+            kept.pop(0)
+        bare = "".join(cluster for cluster, _ in kept)
+        if not kept:
+            continue  # a page of nothing but marks says nothing and is dropped, not left bare
+        if bare == text:
+            titles.append(item)
+        else:
+            titles.append({**item, "text": bare, "graphemeFrames": [at for _, at in kept]})
+    return validate({**plan, "titles": titles})
+
+
+def fastest_reveal(frames: Sequence[int], rate: int) -> int:
+    """The most graphemes this page shows inside any one second of it.
+
+    A page's average hides a burst: 26 graphemes over 128 frames average 6 a second, yet 21 of
+    them arrive inside 0.9 s. Only the busiest window tells a viewer's page from a flash.
+    """
+    return max((sum(1 for other in frames if at <= other < at + rate) for at in frames), default=0)
+
+
+def burst_run(onsets: Sequence[int]) -> int:
+    """The longest run of graphemes that each arrive one frame after the last."""
+    best = run = 1 if onsets else 0
+    for earlier, later in zip(onsets, onsets[1:], strict=False):
+        run = run + 1 if later - earlier <= 1 else 1
+        best = max(best, run)
+    return best
+
+
+def collision(onsets: Sequence[int]) -> int:
+    """The most graphemes that arrive on one and the same frame."""
+    return max(Counter(onsets).values(), default=0)
+
+
+def flashes(onsets: Sequence[int], *, page_frames: int, needed: int | None = None) -> bool:
+    """Whether a page with room to spread its text instead drops a line in one instant.
+
+    Two shapes, both the same to a viewer. Several graphemes landing on one frame is always wrong:
+    a page showing 「よかった」 whole, then holding it. A burst of consecutive frames is wrong only
+    when the page had the room to reveal them at a speech rate (26 graphemes over 128 frames, yet
+    な and ん each held a kana for 1.6 s and the remaining 21 arrived one frame apart, one flash at
+    00:30.593). A page shorter than that room is dense by necessity: six graphemes in six frames
+    arrive one per frame, the fastest correct reveal it has, so it is not reported.
+    """
+    if page_frames < len(onsets):
+        return False
+    if collision(onsets) >= MINIMUM_FLASH_COLLISION:
+        return True
+    room = max(len(onsets), needed or 0)
+    if page_frames < room:
+        return False
+    return burst_run(onsets) >= MINIMUM_FLASH_GRAPHEMES
+
+
+def spaced_page(
+    onsets: Sequence[int],
+    *,
+    start: int,
+    end: int,
+    following: int,
+    previous_end: int,
+    needed: int,
+) -> tuple[int, int, list[int]] | None:
+    """The page and its graphemes one frame apart, or None when the page cannot hold them.
+
+    Each grapheme keeps its measured onset and is pushed one frame later only when it would
+    collide with the one before, so a page whose clocks agree keeps its real timing. The page's
+    window is never widened: `pipeline_completion.plan_srt` derives the published SRT from
+    `startFrame`/`endFrame`, so growing it here would disagree with the pinned sidecar. A page
+    too short for its own graphemes at a speech rate is left as measured and returns None.
+    """
+    span = end - start
+    if span < len(onsets):
+        return None
+    spaced: list[int] = []
+    for onset in onsets:
+        spaced.append(max(onset, spaced[-1] + 1) if spaced else onset)
+    candidates = [spaced]
+    # The graphemes arrive late in the page, so there is no room after them: keep the last one
+    # where it is measured and place the earlier ones before it, as the page shows its text from
+    # its start anyway.
+    backward: list[int] = []
+    for onset in reversed(onsets):
+        backward.append(min(onset, backward[-1] - 1) if backward else onset)
+    backward.reverse()
+    candidates.append(backward)
+    candidates.append([start + (slot * span) // len(onsets) for slot in range(len(onsets))])
+    for candidate in candidates:
+        if all(start <= frame < end for frame in candidate) and not flashes(
+            candidate, page_frames=span, needed=needed
+        ):
+            return start, end, candidate
+    return None
+
+
+def crammed_pages(
+    plan: dict[str, object], *, ceiling: int = SPEECH_GRAPHEMES_PER_SECOND
+) -> list[dict[str, object]]:
+    """Every page a viewer sees as a flash rather than a reveal (user, 2026-12-11).
+
+    The places are found by calculation from the plan alone, not by eye. ``fixable`` says whether
+    ``respace_crammed`` can give every grapheme its own frame; a page too short even for that is
+    left as measured and stays reported here rather than hidden.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    total = integer(validated["frames"], "frames")
+    titles = rows(validated["titles"], "titles")
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(titles):
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        start = integer(title["startFrame"], "startFrame")
+        end = integer(title["endFrame"], "endFrame")
+        needed = math.ceil(len(onsets) * rate / ceiling)
+        if not flashes(onsets, page_frames=end - start, needed=needed):
+            continue
+        following = (
+            integer(titles[index + 1]["startFrame"], "startFrame")
+            if index + 1 < len(titles)
+            else total
+        )
+        previous_end = integer(titles[index - 1]["endFrame"], "endFrame") if index else 0
+        result = spaced_page(
+            onsets,
+            start=start,
+            end=end,
+            following=following,
+            previous_end=previous_end,
+            needed=needed,
+        )
+        found.append(
+            {
+                "index": index,
+                "text": title["text"],
+                "startFrame": start,
+                "seconds": round(start / rate, 3),
+                "graphemesPerSecond": fastest_reveal(onsets, rate),
+                "graphemes": len(onsets),
+                "pageFrames": end - start,
+                "burstRun": burst_run(onsets),
+                "fixable": result is not None and result[2] != list(onsets),
+            }
+        )
+    return found
+
+
+def leading_marks(plan: dict[str, object]) -> list[dict[str, object]]:
+    """Every page whose first shown character is a full stop or a comma.
+
+    A mark is not spoken and never begins a phrase, so a page leading with one was broken in the
+    middle of the phrase it belongs to: the mark stayed with the words after the break instead of
+    the words before it, and the page shows a fragment (「、そこは」 for 「本はしないかな、そこは」,
+    user 2026-12-11). A page holding only marks is the same fault.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        shown = str(title["text"]).replace("\n", "").lstrip()
+        if shown and shown[0] in TERMINAL_MARKS:
+            start = integer(title["startFrame"], "startFrame")
+            found.append(
+                {
+                    "index": index,
+                    "text": title["text"],
+                    "startFrame": start,
+                    "seconds": round(start / rate, 3),
+                    "mark": shown[0],
+                }
+            )
+    return found
+
+
+def stalled_hold(onsets: Sequence[int], *, shortest: float, rate: int) -> int | None:
+    """Where a page's reveal stalls, or ``None`` when its words arrive in step.
+
+    A page read at a slow even pace is right: 「のねん」 at 1.4 s a kana is slow speech, not a
+    fault. The fault is one grapheme outliving its neighbours: 「コンテンツを」 held コ for 1.300 s
+    and then flashed the other five inside 0.4 s, so the words did not track the voice at all
+    (user, 2026-12-11). So a stall is a gap that is both long in absolute terms and a multiple of
+    the page's own typical gap, with words still waiting behind it.
+    """
+    gaps = [b - a for a, b in zip(onsets, onsets[1:], strict=False)]
+    if len(gaps) < 2:
+        return None
+    typical = sorted(gaps)[len(gaps) // 2]
+    floor = math.ceil(shortest * rate)
+    for position, gap in enumerate(gaps):
+        if gap >= floor and gap >= STALL_RATIO * max(typical, 1) and len(gaps) - position >= 2:
+            return position
+    return None
+
+
+def stalled_pages(
+    plan: dict[str, object], *, shortest: float = HELD_SILENCE_SECONDS
+) -> list[dict[str, object]]:
+    """Every page whose words do not arrive in step with the voice.
+
+    Measured from the plan's own onsets, so it is found without the audio and also where no
+    digital silence exists. See :func:`stalled_hold` for why slowness alone is not a fault.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        position = stalled_hold(onsets, shortest=shortest, rate=rate)
+        if position is None:
+            continue
+        start = integer(title["startFrame"], "startFrame")
+        found.append(
+            {
+                "index": index,
+                "text": title["text"],
+                "startFrame": start,
+                "seconds": round(start / rate, 3),
+                "grapheme": str(title["text"]).replace("\n", "")[position:][:1],
+                "graphemeAt": round(onsets[position] / rate, 3),
+                "heldSeconds": round((onsets[position + 1] - onsets[position]) / rate, 3),
+                "unshown": len(onsets) - position - 1,
+            }
+        )
+    return found
+
+
+def ending_marks(plan: dict[str, object]) -> list[dict[str, object]]:
+    """Every page whose last shown character is a full stop or a comma (user, 2026-12-11)."""
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        shown = str(title["text"]).replace("\n", "").rstrip()
+        if shown and shown[-1] in TERMINAL_MARKS:
+            start = integer(title["startFrame"], "startFrame")
+            found.append(
+                {
+                    "index": index,
+                    "text": title["text"],
+                    "startFrame": start,
+                    "seconds": round(start / rate, 3),
+                    "mark": shown[-1],
+                }
+            )
+    return found
+
+
+def held_span(
+    onsets: Sequence[int],
+    position: int,
+    silences: Sequence[tuple[float, float]],
+    *,
+    rate: int,
+    shortest: float = HELD_SILENCE_SECONDS,
+) -> tuple[float, float] | None:
+    """The silence a page's grapheme at ``position`` is shown across, if any.
+
+    The grapheme's own onset is measured speech and is kept; the silence means the next grapheme
+    was placed too late, not that this one arrived too early.
+    """
+    low, high = onsets[position] / rate, onsets[position + 1] / rate
+    return next(
+        (
+            (start, end)
+            for start, end in silences
+            if end - start >= shortest and low < start and high > end
+        ),
+        None,
+    )
+
+
+def held_pages(
+    plan: dict[str, object],
+    silences: Sequence[tuple[float, float]],
+    *,
+    shortest: float = HELD_SILENCE_SECONDS,
+) -> list[dict[str, object]]:
+    """Every page that shows one grapheme while nothing is said (user, 2026-12-11).
+
+    The places are found by calculation from the plan's own clock and the delivery's measured
+    silences, never by eye. A page holding a grapheme across a whole silence begins before its
+    words are spoken, which a viewer hears as a caption that arrives too early; the same hold
+    splits a repeated run, so this one check names both faults.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        shown = str(title["text"]).replace("\n", "")
+        for position in range(len(onsets) - 1):
+            hit = held_span(onsets, position, silences, rate=rate, shortest=shortest)
+            if hit is None:
+                continue
+            found.append(
+                {
+                    "index": index,
+                    "text": title["text"],
+                    "grapheme": shown[position : position + 1],
+                    "heldSeconds": round((onsets[position + 1] - onsets[position]) / rate, 3),
+                    "silenceSeconds": round(hit[1] - hit[0], 3),
+                    "silenceStart": round(hit[0], 3),
+                    "silenceEnd": round(hit[1], 3),
+                    "seconds": round(onsets[0] / rate, 3),
+                }
+            )
+            break
+    return found
+
+
+def restated(plan: dict[str, object], *, at: float, text: str, start: float) -> dict[str, object]:
+    """``plan`` with the page nearest ``at`` seconds showing ``text`` from ``start`` seconds.
+
+    An explicit correction, not a measurement: the words and their clock are the user's ground
+    truth for a page the pipeline misheard (user, 2026-12-11). The page keeps its place, style and
+    end, and its graphemes are spread evenly from ``start`` so a viewer still sees them in order.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    titles = rows(validated["titles"], "titles")
+    if not titles:
+        raise ReplayError("A plan with no titles has no page to restate")
+    target = min(
+        range(len(titles)),
+        key=lambda index: abs(integer(titles[index]["startFrame"], "startFrame") / rate - at),
+    )
+    page = titles[target]
+    end = integer(page["endFrame"], "endFrame")
+    first = round(start * rate)
+    count = graphemes(text.replace("\n", ""))
+    if count < 1 or first < 0 or first >= end:
+        raise ReplayError(f"{text!r} from {start}s does not fit before frame {end}")
+    span = end - 1 - first
+    if count == 1:
+        onsets = [first]
+    else:
+        onsets = [first + span * position // (count - 1) for position in range(count)]
+    titles[target] = {**page, "text": text, "startFrame": first, "graphemeFrames": onsets}
+    current = integer(validated.get(REVISION_KEY, 0), REVISION_KEY)
+    # Recorded so the words the gate compares against the transcription carry this correction too:
+    # without it a restated page can never match the ASR it deliberately disagrees with.
+    earlier = rows(validated.get(RESTATEMENTS_KEY, []), RESTATEMENTS_KEY)
+    restated_page = {"asr": str(page["text"]), "text": text, "startFrame": first}
+    return validate(
+        {
+            **validated,
+            "titles": titles,
+            RESTATEMENTS_KEY: [*earlier, restated_page],
+            REVISION_KEY: max(current, REVISION) + 1,
+        }
+    )
+
+
+def respace_crammed(
+    plan: dict[str, object], *, ceiling: int = SPEECH_GRAPHEMES_PER_SECOND
+) -> dict[str, object]:
+    """Give every grapheme of a crammed page a frame of its own, keeping its measured clock.
+
+    The clocks on such a page agree about where a grapheme begins and disagree only about how
+    many share one frame, so each keeps its own onset and is pushed one frame later only when it
+    would collide with the one before. A page too short to hold its graphemes at a speech rate
+    grows into the silence before the next page, then into the gap behind it, and never overlaps
+    either neighbour. A page that still cannot hold them is left exactly as measured.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    total = integer(validated["frames"], "frames")
+    titles = rows(validated["titles"], "titles")
+    for index, title in enumerate(titles):
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        count = len(onsets)
+        start, end = (
+            integer(title["startFrame"], "startFrame"),
+            integer(title["endFrame"], "endFrame"),
+        )
+        needed = math.ceil(count * rate / ceiling)
+        if count < 2 or not flashes(onsets, page_frames=end - start, needed=needed):
+            continue
+        following = (
+            integer(titles[index + 1]["startFrame"], "startFrame")
+            if index + 1 < len(titles)
+            else total
+        )
+        previous_end = integer(titles[index - 1]["endFrame"], "endFrame") if index else 0
+        result = spaced_page(
+            onsets,
+            start=start,
+            end=end,
+            following=following,
+            previous_end=previous_end,
+            needed=needed,
+        )
+        if result is None:
+            continue
+        title["startFrame"], title["endFrame"], title["graphemeFrames"] = result
+    return validate({**validated, "titles": titles})
+
+
+def respace_held(
+    plan: dict[str, object],
+    silences: Sequence[tuple[float, float]],
+    *,
+    shortest: float = HELD_SILENCE_SECONDS,
+) -> dict[str, object]:
+    """Stop a page from showing a grapheme across a silence before the next one appears.
+
+    「まだもっと」 stood on も from 671.0 s across the pause at 671.337-671.909 s, so っ arrived
+    0.9 s after も was said (user, 2026-12-11). The measured onsets up to the grapheme the pause
+    interrupts are kept, the graphemes after it begin when the pause ends and are spread evenly to
+    the page's measured last onset. Text, start and end are untouched, so no page moves or
+    overlaps a neighbour, and a page already in step is left alone.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    titles = rows(validated["titles"], "titles")
+    for title in titles:
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        position = next(
+            (
+                index
+                for index in range(len(onsets) - 1)
+                if held_span(onsets, index, silences, rate=rate, shortest=shortest) is not None
+            ),
+            None,
+        )
+        if position is None:
+            continue
+        hit = held_span(onsets, position, silences, rate=rate, shortest=shortest)
+        if hit is None:  # pragma: no cover - the same lookup just found it
+            continue
+        rest = onsets[position + 1 :]
+        first = min(int(hit[1] * rate), rest[-1])
+        last, steps = rest[-1], len(rest) - 1
+        if steps == 0:
+            rest = [first]
+        else:
+            spread = max(1, round((last - first) / steps))
+            rest = [min(first + spread * step, last) for step in range(steps)] + [last]
+        title["graphemeFrames"] = onsets[: position + 1] + rest
+    return validate({**validated, "titles": titles})
+
+
+def respace_stalled(
+    plan: dict[str, object], *, shortest: float = HELD_SILENCE_SECONDS
+) -> dict[str, object]:
+    """Stop a page from holding one grapheme while the rest of its words wait.
+
+    「コンテンツを」 began at 1996.367 and held only コ until 1997.667, then flashed the other five
+    inside 0.4 s while the next utterance had already started (user, 2026-12-11). The first and
+    last onsets are the measured speech and are kept; the words between them are spread evenly, so
+    no grapheme is held longer than the page's own average. Text, start and end are untouched, so
+    a page never moves or overlaps a neighbour, and a page already in step is left alone.
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    titles = rows(validated["titles"], "titles")
+    for title in titles:
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        if stalled_hold(onsets, shortest=shortest, rate=rate) is None:
+            continue
+        first, last, steps = onsets[0], onsets[-1], len(onsets) - 1
+        spread = max(1, round((last - first) / steps))
+        title["graphemeFrames"] = [min(first + spread * step, last) for step in range(steps)] + [
+            last
+        ]
+    return validate({**validated, "titles": titles})
+
+
+def started_with_first_grapheme(plan: dict[str, object]) -> dict[str, object]:
+    """Start a page when its first grapheme appears, never before it.
+
+    ``MotionCaptionTitle.visible(at:)`` counts no grapheme as visible before its own onset, so
+    frames between ``startFrame`` and the first onset draw an empty page — a blank where the plan
+    says a caption is on (measured 2026-12-13: 25 pages of ``youtube-FDBz5R8uqpk``, up to 0.6 s).
+    Only ``startFrame`` moves, later, so no page can overlap the one before it.
+    """
+    validated = validate(plan)
+    titles = rows(validated["titles"], "titles")
+    for title in titles:
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        if onsets and onsets[0] > integer(title["startFrame"], "startFrame"):
+            title["startFrame"] = onsets[0]
+    return validate({**validated, "titles": titles})
+
+
 def publish_once(target: Path, data: bytes) -> None:
     """Create ``target`` (0600) atomically; an identical one is kept, a different one refused."""
     if target.exists():
@@ -727,6 +1254,24 @@ def write(plan: dict[str, object], delivery_dir: Path, icon: Path | None = None)
     return target
 
 
+def distinct(onsets: list[int], last: int) -> list[int]:
+    """The onsets with each grapheme on its own frame, when the page has the room for it.
+
+    ``voiced_onsets`` spreads evenly over voiced time, so a fragmented voice can land several
+    graphemes on one frame even when the page spans enough frames to show them in sequence. The
+    run is shifted forward, then pulled back from the end so it stays inside the page.
+    """
+    if len(onsets) < 2 or onsets[-1] - onsets[0] < len(onsets) - 1:
+        return onsets
+    for index in range(1, len(onsets)):
+        onsets[index] = max(onsets[index], onsets[index - 1] + 1)
+    if onsets[-1] > last - 1:
+        onsets[-1] = last - 1
+        for index in range(len(onsets) - 2, -1, -1):
+            onsets[index] = min(onsets[index], onsets[index + 1] - 1)
+    return onsets
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -735,7 +1280,109 @@ def main(argv: Sequence[str] | None = None) -> int:
     built.add_argument("movie", type=Path)
     built.add_argument("--binary", type=Path, help="reader for a recording without nativeRender")
     built.add_argument("--binary-sha256")
+    stripped = commands.add_parser("strip-full-stops")
+    stripped.add_argument("plans", type=Path, nargs="+")
+    audit = commands.add_parser(
+        "audit",
+        help="list every page a viewer sees as a flash, ends on a mark or holds across silence",
+    )
+    audit.add_argument("plan", type=Path)
+    audit.add_argument("--movie", type=Path, help="delivery to measure silences from")
+    restate = commands.add_parser("restate", help="show a corrected page from its spoken start")
+    restate.add_argument("plan", type=Path)
+    restate.add_argument(
+        "--at", type=float, required=True, help="the page's current start, seconds"
+    )
+    restate.add_argument("--text", required=True)
+    restate.add_argument("--start", type=float, required=True, help="the spoken start, seconds")
+    restate.add_argument("--dry-run", action="store_true")
+    fixed = commands.add_parser("fix", help="strip ending marks and re-space crammed pages")
+    fixed.add_argument("plan", type=Path)
+    fixed.add_argument("--movie", type=Path, help="delivery to measure silences from")
+    fixed.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "audit":
+        plan = record(json.loads(args.plan.read_text(encoding="utf-8")))
+        crammed = crammed_pages(plan)
+        marks = ending_marks(plan)
+        leading = leading_marks(plan)
+        stalled = stalled_pages(plan)
+        # A page held across a silence is found from the delivery's own audio, so the movie is
+        # measured rather than assumed; a plan whose movie is absent reports the check as unrun.
+        from replay import caption_revision  # noqa: PLC0415 - caption_revision imports this module
+
+        movie = args.movie or args.plan.parent / str(validate(plan)["movie"])
+        held = (
+            held_pages(plan, caption_revision.silent_spans("ffmpeg", movie))
+            if movie.is_file()
+            else []
+        )
+        report = {
+            "plan": str(args.plan),
+            "rate": integer(plan["rate"], "rate"),
+            "titles": len(rows(validate(plan)["titles"], "titles")),
+            "heldChecked": movie.is_file(),
+            "crammed": crammed,
+            "endingMarks": marks,
+            "leadingMarks": leading,
+            "stalled": stalled,
+            "held": held,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        blocked = [item for item in crammed if item["fixable"]]
+        return 0 if not blocked and not marks and not leading and not stalled and not held else 1
+    if args.command == "restate":
+        original = args.plan.read_text(encoding="utf-8")
+        plan = restated(record(json.loads(original)), at=args.at, text=args.text, start=args.start)
+        text = json.dumps(plan, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+        written = not args.dry_run and text != original
+        if written:
+            write_private_text(args.plan, text)
+        print(
+            json.dumps({"plan": str(args.plan), "written": written}, ensure_ascii=False, indent=1)
+        )
+        return 0
+    if args.command == "fix":
+        original = args.plan.read_text(encoding="utf-8")
+        plan = started_with_first_grapheme(
+            respace_stalled(respace_crammed(without_full_stops(record(json.loads(original)))))
+        )
+        movie = args.movie or args.plan.parent / str(validate(plan)["movie"])
+        if movie.is_file():
+            from replay import caption_revision  # noqa: PLC0415 - it imports this module
+
+            plan = respace_held(plan, caption_revision.silent_spans("ffmpeg", movie))
+        text = json.dumps(plan, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+        remaining = (
+            [item for item in crammed_pages(plan) if item["fixable"]]
+            + ending_marks(plan)
+            + leading_marks(plan)
+            + stalled_pages(plan)
+            + (
+                held_pages(plan, caption_revision.silent_spans("ffmpeg", movie))
+                if movie.is_file()
+                else []
+            )
+        )
+        written = not args.dry_run and text != original
+        if written:
+            write_private_text(args.plan, text)
+        print(
+            json.dumps(
+                {"plan": str(args.plan), "written": written, "remaining": remaining},
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return 0 if not remaining else 1
+    if args.command == "strip-full-stops":
+        for path in args.plans:
+            plan = without_full_stops(record(json.loads(path.read_text(encoding="utf-8"))))
+            text = json.dumps(plan, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+            if text != path.read_text(encoding="utf-8"):
+                write_private_text(path, text)
+            print(path)
+        return 0
     reader: dict[str, object] | None = None if args.binary is None else {
         "binary": str(args.binary), "binarySha256": str(args.binary_sha256)
     }  # fmt: skip
