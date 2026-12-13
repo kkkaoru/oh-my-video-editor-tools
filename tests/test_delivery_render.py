@@ -557,6 +557,14 @@ def test_caption_cues_and_srt_use_global_clock(tmp_path: Path) -> None:
     assert render.render_srt(cues) == "1\n00:00:03,500 --> 00:00:04,250\nあ\nい\n"
 
 
+def test_a_blank_line_inside_a_cue_never_reaches_the_srt() -> None:
+    """An SRT ends a block at a blank line, so one inside a cue's text splits it into an
+    index-less block and the reader rejects the whole file (2026-12-11: it cost a recording its
+    catalog entry and `summarize` failed with "No matching loaded videos")."""
+    cues = [(Fraction(7, 2), Fraction(17, 4), "あ\n\nい")]
+    assert render.render_srt(cues) == "1\n00:00:03,500 --> 00:00:04,250\nあ\nい\n"
+
+
 def test_caption_cues_reject_missing_clock(tmp_path: Path) -> None:
     path = configured(tmp_path)
     captions = Path(json.loads(path.read_text(encoding="utf-8"))["captions"])

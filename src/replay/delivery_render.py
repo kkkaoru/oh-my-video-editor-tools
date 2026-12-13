@@ -972,8 +972,12 @@ def _srt_time(value: Fraction) -> str:
 
 
 def render_srt(cues: list[tuple[Fraction, Fraction, str]]) -> str:
+    # An SRT ends a block at a blank line, so one inside a cue's text would split it into an
+    # index-less block and the reader rejects the whole file (2026-12-11).
     blocks = [
-        f"{index}\n{_srt_time(start)} --> {_srt_time(end)}\n{text}\n"
+        f"{index}\n{_srt_time(start)} --> {_srt_time(end)}\n"
+        + "\n".join(line for line in text.split("\n") if line.strip())
+        + "\n"
         for index, (start, end, text) in enumerate(cues, start=1)
     ]
     return "\n".join(blocks)
