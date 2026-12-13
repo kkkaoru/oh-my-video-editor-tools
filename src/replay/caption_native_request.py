@@ -91,7 +91,7 @@ def titles(plan: object, reveal: object) -> list[dict[str, object]]:
     if not isinstance(entries, list):
         raise ReplayError("Motion placements must be an array")
     recorded = record(reveal).get("titles")
-    grouped = chains(stages_of(entries))
+    grouped = chains(stages_of(entries), rate=rate)
     if not isinstance(recorded, list) or len(recorded) != len(grouped):
         raise ReplayError("The reveal record does not match the plan's titles")
     # The record holds each title's held out point (caption_display_hold), as the part does.
@@ -111,7 +111,7 @@ def titles(plan: object, reveal: object) -> list[dict[str, object]]:
             raise ReplayError("The reveal record does not match the plan's titles")
         anchor = _placement(
             {"text": last.text, "startFrame": first.start, "endFrame": end,
-             "x": first.x, "y": first.y},
+             "x": last.x, "y": last.y},
             rate, coordinate_space=space, source_width=width, source_height=height,
             output_width=width, output_height=height,
         )  # fmt: skip

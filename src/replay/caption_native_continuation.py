@@ -211,6 +211,9 @@ def prepare(config: Path, output: Path) -> Path:
         ffmpeg=paths["ffmpeg"],
     )
     paging = output / "paging"
+    # Glyph bounds depend only on text, font and region, so one store serves every attempt
+    # and every segment; a retry then measures only text it has never seen.
+    measurement_store = output.parent.parent / "measurement-store"
     command = (
         python
         + [
@@ -225,6 +228,8 @@ def prepare(config: Path, output: Path) -> Path:
             "--collect-layout-failures",
             # The recording pipeline's Motion captions are never scaled: page instead.
             "--split-wide",
+            "--measurement-store",
+            str(measurement_store),
         ]
         + options
     )
