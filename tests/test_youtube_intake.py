@@ -415,14 +415,17 @@ def test_keeping_the_music_leaves_the_movie_voice_only(
     video_config.validated(settings)
 
 
-def test_a_wide_source_needs_a_display_choice_and_a_portrait_one_refuses_it(
+def test_a_wide_source_follows_the_character_and_a_portrait_one_refuses_a_display(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     movie = original(tmp_path, provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
     wide = json.dumps({"streams": [{"width": 1920, "height": 1080}]})
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=wide))
-    with pytest.raises(ReplayError, match="needs a display choice"):
-        youtube_intake.measured_config(movie)
+    # No display choice follows the character, the same default the pipeline's own crop takes.
+    settings = youtube_intake.measured_config(movie)
+    assert settings["orientation"] == {"aspect": [9, 16], "follow": "character", "upscale": True}
+    video_config.validated(settings)
     tall = json.dumps({"streams": [{"width": 1080, "height": 1920}]})
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=tall))
     with pytest.raises(ReplayError, match="display choice does not apply"):

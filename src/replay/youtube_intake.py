@@ -140,8 +140,9 @@ def measured_config(
     """The per-video settings for this original's frame and the intake's choices.
 
     A portrait source keeps its own frame and the display choice does not apply; a wide one is
-    cropped to 9:16 either at a fixed framing or around the tracked character, and the tracked
-    crop is upscaled to the canvas. ``display`` bust keeps the source's centre and places the
+    cropped to 9:16 either at a fixed framing or around the tracked character (the default when
+    no display is given, as in ``recording_pipeline.portrait_crop``), and the tracked crop is
+    upscaled to the canvas. ``display`` bust keeps the source's centre and places the
     character's bust over its bottom: its window comes from ``inset``, which is called only for a
     wide source (measuring it is a detection pass over the video). The output canvas is portrait
     in every case.
@@ -165,7 +166,7 @@ def measured_config(
     if resolved == "auto":
         resolved = "portrait" if portrait else "landscape"
     if resolved == "landscape" and display is None:
-        raise ReplayError("a wide source needs a display choice: fixed or character")
+        display = "character"
     orientation: object = "source"
     if resolved == "landscape":
         orientation = {"aspect": [9, 16], "follow": display}
