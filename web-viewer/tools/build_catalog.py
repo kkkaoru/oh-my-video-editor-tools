@@ -67,7 +67,12 @@ def parse_srt(text):
     for block in blocks:
         lines = [row for row in block.strip("\n").split("\n") if row.strip()]
         if len(lines) < 3 or not lines[0].strip().isdigit() or "-->" not in lines[1]:
-            if block.strip():
+            # A blank line inside a cue's text splits the rest of it off with no index or
+            # timing: those are that cue's words, never a cue of their own.
+            continuation = cues and lines and "-->" not in block and not lines[0].strip().isdigit()
+            if continuation:
+                cues[-1]["text"] += "\n" + "\n".join(lines)
+            elif block.strip():
                 raise ValueError(f"malformed SRT block: {block[:40]!r}")
             continue
         start_raw, end_raw = lines[1].split("-->", 1)
@@ -449,6 +454,21 @@ def published_duration(keep, vid):
     return next((v.get("duration") for v in videos if v["id"] == vid), None)
 
 
+def published_movie(keep, name, choices):
+    """The candidate the published catalog already points at: a retired revision left beside a
+    live one must not make the recording look ambiguous."""
+    catalog = os.path.join(keep or "", "catalog.json")
+    if not keep or not os.path.isfile(catalog):
+        return None
+    videos = json.loads(Path(catalog).read_text(encoding="utf-8"))["videos"]
+    live = {
+        os.path.realpath(v["localPath"])
+        for v in videos
+        if v.get("localPath") and v["title"].split(" ")[0] == name
+    }
+    return next((c for c in choices if c[0] and os.path.realpath(c[0]) in live), None)
+
+
 def find_original(folder, name, youtube_originals, roots=()):
     """Pre-edit source: edit-config.json `source` (size-validated), else the
     YouTube originals layout `<stamp>_youtube-<id>/<same>.{mp4,mkv}`.
@@ -545,8 +565,11 @@ def main():
                     if len(with_sum) == 1:
                         choices = with_sum
                     else:
-                        issues.append(f"ambiguous: {name} ({len(choices)} deliveries)")
-                        continue
+                        chosen = published_movie(a.keep, name, choices)
+                        if chosen is None:
+                            issues.append(f"ambiguous: {name} ({len(choices)} deliveries)")
+                            continue
+                        choices = [chosen]
                 movie, transcript = choices[0]
                 base = (
                     os.path.basename(movie) if movie else os.path.basename(transcript)[:-4] + ".mp4"
