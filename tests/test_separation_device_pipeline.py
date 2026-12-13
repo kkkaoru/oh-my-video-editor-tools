@@ -592,7 +592,9 @@ def test_lazy_gate_verifier_source_is_in_fresh_closure() -> None:
     # committed tree (186), so the bound is re-based with a small margin rather than removed.
     # 200 on 2026-10-28 (repository.py and the PCM extent helpers joined the closure).
     # 210 on 2026-11-08 (the completion gate reads caption_revision for plans drawn live).
-    assert len(inventory) < 215
+    # 220 on 2026-12-14 (the gate reads the caption plan, layout, safe zone and edit modules
+    # now that live captions are drawn from a plan instead of burned alpha).
+    assert len(inventory) < 220
 
 
 @pytest.mark.parametrize(
