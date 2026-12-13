@@ -362,10 +362,14 @@ extension SelfCheck {
     /// 2026-12-03). A window belongs to the segment its centre falls in, and the group's own first
     /// and last `edge` seconds are not judged. The margin is the fade's own fall: a faded edge
     /// measured -34 dB against its segment's -24 dB median while the break read -63 dB, so a
-    /// 20 dB margin names the hole and leaves the music's quieter bars at a join alone.
+    /// 20 dB margin names the hole and leaves the music's quieter bars at a join alone. A dip is
+    /// only a hole when it is near silence as well: a bed mixed 28 dB down under a cut's own
+    /// silence reads -38 dB against the segment's -12 dB median, which is the bed still playing
+    /// (user, 2026-12-13).
     nonisolated static func bedDips(
         _ windows: [Double], starts: [Double], lengths: [Double], window: Double = 0.25,
-        margin: Double = 20, edge: Double = 1, pieces: [ExportJoin.Piece] = []
+        margin: Double = 20, edge: Double = 1, pieces: [ExportJoin.Piece] = [],
+        floor: Double = -50
     ) -> [(segment: Int, at: Double, level: Double)] {
         var dips: [(segment: Int, at: Double, level: Double)] = []
         for (index, start) in starts.enumerated() where lengths.indices.contains(index) {
@@ -386,7 +390,7 @@ extension SelfCheck {
             guard let median = sorted.dropFirst(sorted.count / 2).first, median > -50 else {
                 continue
             }
-            for (centre, level) in inside where level < median - margin {
+            for (centre, level) in inside where level < median - margin && level < floor {
                 let atJoin =
                     (centre < start + edge && centre >= start + lead)
                     || (centre >= end - edge && centre < end - trail)

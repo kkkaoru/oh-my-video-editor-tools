@@ -335,6 +335,11 @@ struct PerCutImageRequirementsTests {
         #expect(
             SelfCheck.bedDips(fadedIn, starts: [0, 6, 12], lengths: [6, 6, 6])
                 .map(\.segment) == [1, 1, 1, 1])
+        // A bed mixed far down under a cut's own silence is still the bed playing: -38 dB against
+        // a -12 dB segment is not a hole (user, 2026-12-13).
+        var quietBed = Array(repeating: -12.0, count: 72)
+        for window in 22..<24 { quietBed[window] = -38 }
+        #expect(SelfCheck.bedDips(quietBed, starts: [0, 6, 12], lengths: [6, 6, 6]).isEmpty)
     }
 
     /// A bed that never reached the write is silent in every segment, which the dip check cannot
