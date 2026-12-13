@@ -265,6 +265,17 @@ struct CaptionEditsTests {
       ])
   }
 
+  @Test func aBlankLineIsNotDrawnAsAWholeLine() {
+    // 36:41.055 of youtube-Admr9GwV4ks: the saved edit read "締切り時間は14時\n\n抽選発表". A line
+    // with no grapheme still takes a line height, so the two lines were drawn 238 px apart where
+    // the same two lines sit 118 px apart (measured 2026-12-14). The blank line carries nothing.
+    #expect(CaptionEdits.unblanked("締切り時間は14時\n\n抽選発表") == "締切り時間は14時\n抽選発表")
+    // The indicated break is kept: only the lines that carry no text are dropped.
+    #expect(CaptionEdits.unblanked("ポストカードね\nもともとは") == "ポストカードね\nもともとは")
+    #expect(CaptionEdits.unblanked("\n\nあ\n\n") == "あ")
+    #expect(CaptionEdits.unblanked("") == "")
+  }
+
   @Test func editedTextKeepsTheTitlesOwnOnsets() {
     let title = MotionCaptionTitle(
       text: "すかあります", startFrame: 100, endFrame: 200, x: 0, y: 0,

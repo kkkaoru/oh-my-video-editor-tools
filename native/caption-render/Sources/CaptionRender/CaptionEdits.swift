@@ -655,7 +655,20 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
   /// lines with one string, and drawn as it is that line runs past the safe edge (user,
   /// 2026-12-01). Em advances are counted like `CaptionPlacement.estimatedBlockWidth`, so the
   /// break agrees with the placement arithmetic; a title without an icon keeps its text.
+  /// `text` without blank lines, the lines that carry nothing.
+  ///
+  /// A caption line with no grapheme is still a line: the layout gives it a line height, so the
+  /// lines around it are drawn a whole line apart (measured 2026-12-14: a saved edit
+  /// `締切り時間は14時\n\n抽選発表` drew its two lines 238 px apart where the same two lines sit
+  /// 118 px apart). Nothing is lost by dropping them, so no line is drawn that carries no text.
+  public static func unblanked(_ text: String) -> String {
+    guard text.contains("\n\n") else { return text }
+    return text.split(separator: "\n", omittingEmptySubsequences: true)
+      .joined(separator: "\n")
+  }
+
   static func wrapped(_ text: String, title: MotionCaptionTitle, plan: CaptionPlan) -> String {
+    let text = unblanked(text)
     guard !text.contains("\n"), let icon = CaptionPlacement.iconBox(of: title, plan: plan)
     else { return text }
     let size = (title.style ?? plan.style).fontSize
