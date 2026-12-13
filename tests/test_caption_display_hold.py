@@ -61,3 +61,20 @@ def test_held_frames_never_end_earlier() -> None:
 
 def test_spaces_and_line_breaks_are_not_read() -> None:
     assert hold.characters("あい\nう え") == 4
+
+
+def test_a_kanji_is_read_in_its_morae_not_its_characters() -> None:
+    # 明日 is あした, three morae for two characters; kana is one mora a character.
+    assert hold.beats("明日") == 3
+    assert hold.beats("ああ") == 2
+    assert hold.characters("明日") == 2
+
+
+def test_a_kanji_dense_page_is_held_longer_than_the_same_kana() -> None:
+    # The same ten characters: きょうは あしたの かいぎ しりょう is fourteen morae, so spoken in
+    # half a second it still needs 14 / 12.8 s, while ten morae need only 10 / 12.8 s and so end
+    # with the half-second linger instead.
+    kanji = hold.held_end("今日は明日の会議資料", F(0), F("0.5"), following=FAR, rate=30)
+    kana = hold.held_end("あ" * 10, F(0), F("0.5"), following=FAR, rate=30)
+    assert kana == F("0.5") + hold.LINGER
+    assert kanji > kana

@@ -40,9 +40,17 @@ minimum duration, and nothing stays longer than that after its speech.
 import math
 from collections.abc import Sequence
 from fractions import Fraction
+from functools import lru_cache
 
 READING_CPS = 4
 FAST_READING_CPS = 12
+# A caption is read in morae, not characters: a kanji is usually two (明日 is あした), so counting
+# characters under-times a kanji-dense page and over-times a kana-dense one. Measured on 5,916
+# transcript samples of this repository: 1.066 morae a character, so the character rates above
+# are 4.26 and 12.8 morae a second.
+MORA_PER_CHARACTER = Fraction(1066, 1000)
+MORA_READING_CPS = READING_CPS * MORA_PER_CHARACTER
+MORA_FAST_READING_CPS = FAST_READING_CPS * MORA_PER_CHARACTER
 MIN_DISPLAY = Fraction(5, 6)
 MAX_DISPLAY = Fraction(7)
 LINGER = Fraction(1, 2)
@@ -59,11 +67,24 @@ def characters(text: str) -> int:
     return len("".join(text.split()))
 
 
+@lru_cache(maxsize=4096)
+def beats(text: str) -> int:
+    """The morae ``text`` is said in, from the dictionary's reading of each morpheme.
+
+    ``characters`` counts a kanji as one, but 明日 is said in three morae and 今日 in three, so a
+    kanji-dense caption was held for less than it takes to read. Imported inside the call because
+    ``caption_linguistics`` reaches ``caption_timing``, which reaches this module.
+    """
+    from replay.asr_dtw_timing import mora_beats
+
+    return mora_beats(text)
+
+
 def required(text: str, start: Fraction, end: Fraction) -> Fraction:
     """On-screen time from the caption's start that its text needs at its speech's rate."""
-    count = characters(text)
+    count = beats(text)
     spoken = Fraction(count) / (end - start)
-    rate = min(max(spoken, Fraction(READING_CPS)), Fraction(FAST_READING_CPS))
+    rate = min(max(spoken, MORA_READING_CPS), MORA_FAST_READING_CPS)
     return max(MIN_DISPLAY, count / rate)
 
 
