@@ -860,9 +860,9 @@ def read(
                     frame_p = np.asarray(
                         cv2.resize(raw_frame, post_size, interpolation=cv2.INTER_AREA), np.uint8
                     )
-                    prob_p = cv2.resize(
-                        raw_prob, post_size, interpolation=cv2.INTER_LINEAR
-                    ).astype(np.float32)
+                    prob_p = cv2.resize(raw_prob, post_size, interpolation=cv2.INTER_LINEAR).astype(
+                        np.float32
+                    )
                 else:
                     frame_p, prob_p = raw_frame, raw_prob
                 cleaned = suppress_background(frame_p, prob_p, background)
