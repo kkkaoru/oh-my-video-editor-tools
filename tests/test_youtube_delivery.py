@@ -7,6 +7,7 @@ import pytest
 
 from replay.core import ReplayError
 from replay.youtube_delivery import (
+    DECODABLE_FORMAT,
     _yt_dlp,
     backfill_channel,
     download_original,
@@ -94,7 +95,7 @@ def test_download_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert json.loads((directory / "channel.json").read_text(encoding="utf-8")) == CHANNEL
     assert calls[1][calls[1].index("--merge-output-format") + 1] == "mp4"
     assert calls[1][calls[1].index("--remux-video") + 1] == "mp4"
-    assert calls[1][calls[1].index("-f") + 1] == ("bv*+ba/b")
+    assert calls[1][calls[1].index("-f") + 1] == DECODABLE_FORMAT.format(audio="ba")
     assert "mkv" not in calls[1]
     assert json.loads((directory / "publication.json").read_text()) == {
         "id": "abcdefghijk",

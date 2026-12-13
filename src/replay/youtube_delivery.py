@@ -19,6 +19,12 @@ BROWSERS = frozenset({"brave", "chrome", "chromium", "edge", "firefox", "safari"
 # BROWSER:PROFILE names a profile, never a path. Without one yt-dlp reads whichever profile wrote
 # cookies last, and only one may hold the membership (2026-11-07).
 BROWSER_PROFILE = re.compile(r"[A-Za-z0-9 _-]+")
+# The Viewer plays originals with AVPlayer, which decodes H.264 and HEVC only, and yt-dlp prefers
+# VP9 by codec: an original downloaded in VP9 opened as 「再生できない形式」 (iN-Xss5bM7Y,
+# 2026-12-08). While an archive is processed YouTube's VP9 also runs far below its H.264 at the same
+# size: format 247 at 1.18 Mbps smeared on motion where format 136 at 1.88 Mbps did not
+# (4I9Uv3UJiaM, 2026-11-06). H.264 is asked for first, then HEVC, then whatever the video offers.
+DECODABLE_FORMAT = "bv*[vcodec^=avc1]+{audio}/bv*[vcodec^=hvc1]+{audio}/bv*+{audio}/b"
 
 
 def source_stem(video_id: str, metadata: object, *, suffix: str = "") -> str:
@@ -173,7 +179,7 @@ def download_original(
                 "--match-filter",
                 "!is_live",
                 "-f",
-                "bv*+ba/b",
+                DECODABLE_FORMAT.format(audio="ba"),
                 "--merge-output-format",
                 "mp4",
                 "--remux-video",
