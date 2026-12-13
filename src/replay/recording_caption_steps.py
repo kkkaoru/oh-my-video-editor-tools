@@ -58,6 +58,7 @@ from pathlib import Path
 import numpy as np
 
 from replay import (
+    audio_spectrum,
     caption_faces,
     caption_layout,
     caption_palette,
@@ -139,7 +140,7 @@ VOICE_LOUDNESS_KEYS = frozenset({"targetLufs", "truePeakDbtp"})
 # shortcut: plainFill is unread and only in youtube-n9aJ72etN0Q's file, drop it with that recording
 OPTIONAL = frozenset(
     {"palette", "nativeRender", "voiceLoudness", "layout", "deliveryAudio", "voiceRepair",
-     "voiceDeesser", "voiceJudge", "voiceOnset", "plainFill"}
+     "voiceDeesser", "voiceDerobot", "voiceJudge", "voiceOnset", "plainFill"}
 )  # fmt: skip
 # Settings the pipeline defaults may carry for every new recording (the intents are per recording).
 UNCAPTIONED_PARTS = "uncaptioned-parts.json"  # compose's empty part list
@@ -170,6 +171,8 @@ SPEAKER_MODEL = front.SPEAKER_MODEL
 VOICE_REPAIR = "voice-repair-v1"
 VOICE_DEESSER = "voice-deesser-v1"
 DEESSER_DEPTHS_DB = (8.0, 4.0, 2.0)  # the first is voice_deesser.MAX_REDUCTION_DB
+VOICE_DEROBOT = "voice-derobot-v1"
+DEROBOT_DEPTHS_DB = (8.0, 6.0, 4.0, 2.0)  # the first is voice_derobot.MAX_REDUCTION_DB
 VOICE_REMUX = "voice-remux-v1"
 YOUTUBE_ENCODE = "youtube-encode-v1"
 SPEECH_EDIT = "speech-edit-v1"
@@ -238,7 +241,7 @@ def load_captions(pipeline: Pipeline) -> Captions:
         raise ReplayError("Incomplete nativeRender settings")
     if "voiceOnset" in data and set(record(data["voiceOnset"])) != VOICE_ONSET_KEYS:
         raise ReplayError("Incomplete voiceOnset settings")
-    for key in ("voiceRepair", "voiceDeesser", "voiceJudge"):
+    for key in ("voiceRepair", "voiceDeesser", "voiceDerobot", "voiceJudge"):
         if data.get(key, True) is not True:
             raise ReplayError(f"{key} takes only true (absent keeps the separated voice)")
     if "voiceLoudness" in data:
@@ -709,11 +712,47 @@ def aligner_environment(scratch: Path) -> list[str]:
     return [front.ENV, *(f"{key}={value}" for key, value in settings.items())]
 
 
+def _apply_judged_depth_stage(
+    pipeline: Pipeline,
+    run: Runner,
+    voice: Path,
+    outputs: dict[str, object],
+    *,
+    module_name: str,
+    work_prefix: str,
+    output_key: str,
+    refused_key: str,
+    judge_prefix: str,
+    depths: Sequence[float],
+    judge_enabled: bool,
+) -> Path:
+    """Run an optional depth-bounded voice stage, falling back to shallower depths if judged out."""
+    for depth in depths:
+        suffix = "" if depth == depths[0] else f"-{depth:g}db"
+        directory = pipeline.work / f"{work_prefix}{suffix}"
+        receipt = directory / "receipt.json"
+        if not receipt.exists():
+            command = module(pipeline, module_name, str(voice), str(directory),
+                             "--max-reduction-db", f"{depth:g}")  # fmt: skip
+            run(command, pipeline.logs / "voice-repair.log")
+        candidate = Path(str(record(read_json(receipt)["voice"])["path"]))
+        outputs[output_key] = pin(receipt)
+        if not judge_enabled:
+            return candidate
+        report = judged(pipeline, run, candidate, f"{judge_prefix}{suffix}.json")
+        if report is not None:
+            outputs["judge"] = pin(report)
+            return candidate
+    outputs[refused_key] = True
+    return voice
+
+
 def voice_repair(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     """The delivered voice: with ``voiceRepair``, the separated voice with its clipped and
     distorted segments repaired (``replay.voice_repair``; its receipt names the voice, the input
-    when nothing was kept); with ``voiceDeesser``, that voice's harsh sibilants turned down
-    (``replay.voice_deesser``); with neither, the separated voice unchanged."""
+    when nothing was kept); with ``voiceDeesser``, harsh sibilants turned down
+    (``replay.voice_deesser``); with ``voiceDerobot``, robotic metallic voiced spans softened
+    (``replay.voice_derobot``); with none, the separated voice unchanged."""
     captions = load_captions(pipeline).data
     voice = separated_voice(pipeline)
     outputs: dict[str, object] = {"repaired": False}
@@ -733,35 +772,44 @@ def voice_repair(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         voice = Path(str(record(data["voice"])["path"]))
         outputs = {"receipt": pin(receipt), "repaired": data["repaired"] is True}
     separated = separated_voice(pipeline)
-    if "voiceDeesser" not in captions:
-        if "voiceJudge" in captions and voice != separated:
-            report = judged(pipeline, run, voice, "judge.json")
-            if report is None:
-                raise ReplayError("The repaired voice fails the voice judge")
-            outputs["judge"] = pin(report)
-        return {"voice": pin(voice), **outputs}
-    # A voice whose sibilants the full depth re-colours past the judge is de-essed less deeply
-    # (eWgX9jkjNpA, 2026-11-03: 1.16-1.21 dB timbre shift at 8 dB); the limits never move.
-    for depth in DEESSER_DEPTHS_DB:
-        suffix = "" if depth == DEESSER_DEPTHS_DB[0] else f"-{depth:g}db"
-        directory = pipeline.work / f"{VOICE_DEESSER}{suffix}"
-        receipt = directory / "receipt.json"
-        if not receipt.exists():
-            command = module(pipeline, "voice_deesser", str(voice), str(directory),
-                             "--max-reduction-db", f"{depth:g}")  # fmt: skip
-            run(command, pipeline.logs / "voice-repair.log")
-        deessed = Path(str(record(read_json(receipt)["voice"])["path"]))
-        outputs["deesser"] = pin(receipt)
-        if "voiceJudge" not in captions:
-            return {"voice": pin(deessed), **outputs}
-        report = judged(pipeline, run, deessed, f"judge{suffix}.json")
-        if report is not None:
-            return {"voice": pin(deessed), **outputs, "judge": pin(report)}
-    # No depth keeps the voice's colour (n9aJ72etN0Q, 2026-11-08: one of 24 windows, 1.06 dB at
-    # 2 dB): harsh sibilants are the lesser fault, and an optional correction stops no recording.
-    if voice != separated and judged(pipeline, run, voice, "judge-undeessed.json") is None:
-        raise ReplayError("The repaired voice fails the voice judge")
-    return {"voice": pin(voice), **outputs, "deesserRefused": True}
+    judge_enabled = "voiceJudge" in captions
+    if "voiceDeesser" in captions:
+        # A voice whose sibilants the full depth re-colours past the judge is de-essed less deeply
+        # (eWgX9jkjNpA, 2026-11-03: 1.16-1.21 dB timbre shift at 8 dB); the limits never move.
+        voice = _apply_judged_depth_stage(
+            pipeline,
+            run,
+            voice,
+            outputs,
+            module_name="voice_deesser",
+            work_prefix=VOICE_DEESSER,
+            output_key="deesser",
+            refused_key="deesserRefused",
+            judge_prefix="judge",
+            depths=DEESSER_DEPTHS_DB,
+            judge_enabled=judge_enabled,
+        )
+    if "voiceDerobot" in captions:
+        voice = _apply_judged_depth_stage(
+            pipeline,
+            run,
+            voice,
+            outputs,
+            module_name="voice_derobot",
+            work_prefix=VOICE_DEROBOT,
+            output_key="derobot",
+            refused_key="derobotRefused",
+            judge_prefix="judge-derobot",
+            depths=DEROBOT_DEPTHS_DB,
+            judge_enabled=judge_enabled,
+        )
+    if judge_enabled and "judge" not in outputs and voice != separated:
+        report_name = "judge-undeessed.json" if outputs.get("deesserRefused") else "judge.json"
+        report = judged(pipeline, run, voice, report_name)
+        if report is None:
+            raise ReplayError("The repaired voice fails the voice judge")
+        outputs["judge"] = pin(report)
+    return {"voice": pin(voice), **outputs}
 
 
 def judged(pipeline: Pipeline, run: Runner, voice: Path, name: str) -> Path | None:
@@ -781,8 +829,9 @@ def judged(pipeline: Pipeline, run: Runner, voice: Path, name: str) -> Path | No
 
 def voice_pcm(pipeline: Pipeline, captions: Captions) -> Path:
     """The voice paging (and so the delivery) uses: the voice-repair step's with
-    ``voiceRepair``, ``voiceDeesser`` or ``voiceJudge``, else the separated voice."""
-    if not {"voiceRepair", "voiceDeesser", "voiceJudge"} & set(captions.data):
+    ``voiceRepair``, ``voiceDeesser``, ``voiceDerobot`` or ``voiceJudge``, else the separated
+    voice."""
+    if not {"voiceRepair", "voiceDeesser", "voiceDerobot", "voiceJudge"} & set(captions.data):
         return separated_voice(pipeline)
     if not (pipeline.steps / "voice-repair.json").is_file():
         raise ReplayError("A voice-repair setting is set, but voice-repair has not passed")
@@ -1266,6 +1315,11 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     if plan.get("version") == caption_plan.SPEAKERS_VERSION:
         written = speaker_caption_plan.write(plan, movie, {})
     else:
+        # A caption carries no trailing mark, and a page with room never drops a line on one
+        # instant (user, 2026-12-11); both are properties of the plan, so every plan gets them.
+        # A movie with no captions has nothing to strip or respace.
+        if plan.get("titles"):
+            plan = caption_plan.respace_crammed(caption_plan.without_full_stops(plan))
         written = [caption_plan.write(plan, movie.parent, icon)]
     if kept:  # TranscriptViewer plays no default BGM over a movie with this mark beside it
         movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
@@ -1275,7 +1329,12 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     drawn = read_json(written[0])
     edits = completion.carried_edits(movie, drawn)
     sidecar = completion.write_sidecar(movie, drawn, edits)
+    # The spectrum the Viewer draws is measured here, once, rather than in every window that opens
+    # it (user, 2026-12-13).
+    measured = audio_spectrum.read_audio(pipeline.text("ffmpeg"), movie)
+    spectrum = audio_spectrum.write(movie, measured)
     return {"plan": pin(written[0]), "faces": pin(faces), "srt": pin(sidecar),
+            "spectrum": None if spectrum is None else pin(spectrum),
             "preset": None if preset is None else pin(preset),
             "bgm": None if bed is None else pin(bed),
             "titles": len(record_list(plan["titles"])), "burned": plan["burned"]}  # fmt: skip
@@ -1521,7 +1580,9 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "finish": ("compose",),
     "voice-audio": ("paging",),
     "voice-remux": ("finish", "voice-audio"),
-    "publish": ("finish", "voice-remux"),
+    # publish reads placement-v1.json as its completion candidate, so a placement that re-runs
+    # late must finish before the delivery is published.
+    "publish": ("finish", "voice-remux", "placement"),
     "youtube-encode": ("publish",),
     "caption-plan": ("publish", "caption-parts", "yolo-track"),
     "youtube-master": ("youtube-encode", "caption-plan"),

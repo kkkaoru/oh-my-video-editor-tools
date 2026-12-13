@@ -1746,13 +1746,25 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
     (tmp_path / "steps/publish.json").write_text(
         json.dumps({"outputs": {"delivery": str(delivery)}}), encoding="utf-8"
     )
-    plan = {
-        "titles": [
-            {"text": "a", "startFrame": 0, "endFrame": 30},
-            {"text": "b", "startFrame": 30, "endFrame": 60},
-        ],
-        "burned": False,
-    }
+    # A plan as ``caption_plan.build`` returns one: validated, one onset per grapheme.
+    base = json.loads(
+        (Path(__file__).parent / "fixtures" / "caption-plan-v1.json").read_text(encoding="utf-8")
+    )
+    plan = caption_plan.validate(
+        {
+            **base,
+            "titles": [
+                {
+                    "text": "a", "startFrame": 0, "endFrame": 30,
+                    "x": 0, "y": 0, "graphemeFrames": [0],
+                },
+                {
+                    "text": "b", "startFrame": 30, "endFrame": 60,
+                    "x": 0, "y": 0, "graphemeFrames": [30],
+                },
+            ],
+        }
+    )  # fmt: skip
     built: list[tuple[Path, Path]] = []
 
     def build(work: Path, movie: Path, **_options: object) -> tuple[dict[str, object], None]:
@@ -1804,6 +1816,7 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
         "plan": steps.pin(delivery.with_name("d-review.captions.json")),
         "faces": steps.pin(delivery.with_name("d-review.faces.json")),
         "srt": steps.pin(delivery.with_name("d-review.srt")),
+        "spectrum": None,
         "preset": None,
         "bgm": None,
         "titles": 2, "burned": False,
@@ -2147,6 +2160,12 @@ def test_a_caption_layout_change_never_re_renders_the_movie() -> None:
     """compose draws the movie from the cut plan and the clean source; no caption part is laid
     over the picture, so a paging change must not invalidate a multi-GB render."""
     assert "caption-parts" not in captions.DEPENDENCIES["compose"]
+
+
+def test_a_published_delivery_waits_for_the_placement_it_reads() -> None:
+    """publish hands placement-v1.json to the completion gate, so a placement that re-runs late
+    must finish first; otherwise the candidate is absent and the delivery is never published."""
+    assert "placement" in captions.DEPENDENCIES["publish"]
 
 
 def test_a_chosen_subtitle_combination_is_put_beside_the_delivery_before_the_plan(
