@@ -239,6 +239,30 @@ def test_a_stale_state_refusal_is_relaunched_once_at_once(
     ]
 
 
+def test_a_scratch_path_a_previous_attempt_left_behind_is_relaunched_once_at_once(
+    tmp_path: Path, no_failure_notices: list[tuple[object, ...]]
+) -> None:
+    vanished = (
+        "WINDOW_PIPELINE_ERROR [Errno 2] No such file or directory: "
+        "'/repo/edits/work/x/separation-v1/pipeline/chunks/chunk-000001/parallel/"
+        "worker-01/tmp/tmp8r9wgzet/probe-link'\n"
+    )
+    step = Step(tmp_path, [vanished, "ok\n"], failures=1)
+    waits: list[float] = []
+    run(step, waits)
+    assert step.runs == ["render-1.run.log", "render-2.run.log"]
+    assert waits == []
+    outside = Step(
+        tmp_path / "outside",
+        ["WINDOW_PIPELINE_ERROR [Errno 2] No such file or directory: '/Volumes/x/input.wav'\n"],
+        failures=1,
+    )
+    (tmp_path / "outside").mkdir()
+    with pytest.raises(StageError):
+        run(outside, [])
+    assert outside.runs == ["render-1.run.log"]
+
+
 def test_an_edit_mid_run_is_deterministic_and_relaunchable_at_once(
     tmp_path: Path, no_failure_notices: list[tuple[object, ...]]
 ) -> None:

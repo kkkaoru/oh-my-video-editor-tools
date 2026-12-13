@@ -22,7 +22,9 @@ the failure survey (bottleneck-survey REPORT5, 153 attempts) to a class:
   ran ``SLEEP_GAP_SECONDS`` or more ahead of monotonic time, which stops while the Mac sleeps),
   such as a client's request timing out against a server that slept with it. Rerun once.
 - ``stale``: a preflight refusal of partial or interrupted state that ``clear_interrupted`` and
-  ``clear_partial_chunks`` remove when the step starts again: rerun once at once (logged).
+  ``clear_partial_chunks`` remove when the step starts again, or a scratch path under a step's
+  own ``tmp``/``scratch`` directory that a previous attempt left behind and the rerun rebuilds
+  (a worker's reserved attempt whose temp probe vanished): rerun once at once (logged).
 - ``deterministic``: audits and gates, changed or missing inputs, stale state, bugs; never rerun.
   ``edited-mid-run`` (a pinned code or input file changed under the running step; see
   ``closure_guard``) belongs here and may be relaunched at once by hand.
@@ -54,6 +56,8 @@ SIGNATURES: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
          r"Partial outputs require a read-only provenance verifier"
          r"|Unregistered outputs require explicit verified adoption"
          r"|interrupted attempt cannot resume"),
+        ("stale", "scratch path vanished under a worker",
+         r"\[Errno 2\] No such file or directory: '[^']*/(?:tmp|scratch)/"),
         ("transient", "Compressor job controller down",
          r"ジョブコントローラがダウンしています|job controller is down"),
         ("transient", "Compressor submit or empty output",
