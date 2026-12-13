@@ -318,6 +318,20 @@ public struct SubtitlePresetSelection: Codable, Equatable, Sendable {
 
     /// The registered preset this selection names, nil when the catalog no longer has it.
     public var resolved: SubtitlePreset? { SubtitlePresets.preset(preset) }
+
+    /// The style drawn for a plan whose own face is `planFace`.
+    ///
+    /// The preset brings the look; the face is the plan's, unless the user picked another size. The
+    /// plan wraps its lines at its own face, so drawing the catalog's face instead re-broke lines
+    /// that already fitted the safe zone (`ポストカードね` lost `ね`, user 2026-12-14). One rule,
+    /// used by the player and by the self-check, so neither can disagree with the other.
+    public func drawn(atPlanFace planFace: Double?) -> MotionCaptionStyle {
+        guard let catalogFace = resolved?.style.fontSize,
+            style.fontSize == catalogFace,
+            let planFace, planFace > 0, planFace != catalogFace
+        else { return style }
+        return style.scaled(by: planFace / catalogFace)
+    }
 }
 
 /// Reads and writes a movie's `<stem>.subtitle-preset.json`.

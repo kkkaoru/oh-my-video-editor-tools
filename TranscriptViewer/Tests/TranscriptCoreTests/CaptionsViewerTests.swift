@@ -469,6 +469,21 @@ struct CaptionsModelTests {
         #expect(model.shadowOffsetY == (model.captions?.plan.style.shadowOffsetY ?? 0))
     }
 
+    @Test func aPresetsFontSizeReachesTheOverlayThatDrawsIt() async throws {
+        // The subtitle settings are acquired, not fixed: the preset states the size, the overlay
+        // is handed it, and CaptionOverlay re-breaks the plan's titles at that size.
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = try await Self.opened(fixture.movie)
+        #expect(model.overlaySettings.style == nil)
+        var draft = SubtitlePresetDraft()
+        draft.name = "おおきめ"
+        draft.fontSize = 132
+        model.apply(preset: draft.preset(id: "custom-ookime"))
+        #expect(model.presetStyle?.fontSize == 132)
+        #expect(model.overlaySettings.style?.fontSize == 132)
+    }
+
     @Test func positionEditsAreSavedBesideTheMovieAndFailuresReported() async throws {
         let fixture = try CaptionPlanFixture(siblings: ["caption-faces-v1.json": ".faces.json"])
         defer { #expect(throws: Never.self) { try fixture.remove() } }

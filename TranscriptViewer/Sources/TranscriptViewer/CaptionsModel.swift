@@ -328,7 +328,11 @@ final class CaptionsModel {
     }
 
     /// The preset's style, drawn and exported instead of the plan's own; nil is the plan's.
-    var presetStyle: MotionCaptionStyle? { preset?.style }
+    /// The preset brings its look and the plan keeps its face, so the plan stays the single source
+    /// of line breaks (`SubtitlePresetSelection.drawn(atPlanFace:)`).
+    var presetStyle: MotionCaptionStyle? {
+        preset?.drawn(atPlanFace: captions?.plan.style.fontSize)
+    }
 
     /// Reads `movie`'s stored preset; a file the catalog no longer has is reported, not drawn.
     private func loadPreset(_ movie: URL?) {
