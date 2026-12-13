@@ -314,3 +314,55 @@ def test_labels_that_are_no_list_are_refused(tmp_path: Path) -> None:
     labels.write_text('{"labels": 1}', encoding="utf-8")
     with pytest.raises(ReplayError):
         timing.write(labels, whisper(), envelope((0.0, 1.0)), "0", tmp_path / "out.json")
+
+
+def test_out_of_order_labels_are_refused_instead_of_clamped_into_one_run() -> None:
+    labels = [
+        {"text": "あ", "start": 5.0, "end": 5.5, "provenance": "p:0"},
+        {"text": "い", "start": 1.0, "end": 1.5, "provenance": "p:1"},
+    ]
+    tokens = [timing.TimedToken("あ", 5.2, 5.4, True), timing.TimedToken("い", 1.2, 1.4, True)]
+    with pytest.raises(ReplayError, match="out of time order"):
+        timing.retimed(labels, tokens, 60.0)
+
+
+def test_a_kanji_is_timed_by_its_reading_not_by_its_written_form() -> None:
+    """明日 is あした: three mora, not two kanji worth four beats."""
+    assert timing.mora_beats("明日") == 3
+    assert timing.spoken_beats("明日") == 4
+
+
+def test_a_label_ends_when_its_morae_are_said_not_at_a_fixed_character_cap() -> None:
+    # 2026-12-08 replay-7716546155349953332: a label spanned 5.0 s of speech that ended 3.6 s
+    # earlier, so its captions crawled and its last words showed after the voice had stopped.
+    labels = [{"text": "されてないんじゃないのすみませんでした。", "start": 272.08, "end": 277.08}]
+    beats = timing.mora_beats(str(labels[0]["text"]))
+
+    closed = timing.closed(labels, [272.08], 600.0, rate=8.0)
+
+    assert closed[0]["end"] == pytest.approx(272.08 + beats / 8.0, abs=1e-3)
+    end = closed[0]["end"]
+    # what the old fixed cap of 0.25 s a character gave
+    assert isinstance(end, float) and end < 277.08
+
+
+def test_a_span_holding_no_speech_reaches_the_voice_before_the_next_label() -> None:
+    db = np.full(600, -60.0)
+    db[500:560] = -10.0  # 10.0-11.2 s is voiced
+    envelope = hallucination.Envelope(db=db, floor_db=-30.0, duration=12.0)
+    labels = [{"text": "あ", "start": 9.0, "end": 9.125}]
+
+    closed = timing.closed(labels, [9.0], 60.0, rate=8.0, envelope=envelope)
+
+    assert closed[0]["end"] == pytest.approx(11.2, abs=1e-3)
+
+
+def test_the_speaking_rate_is_measured_from_the_labels_and_the_voiced_seconds() -> None:
+    db = np.full(600, -60.0)
+    envelope = hallucination.Envelope(db=db, floor_db=-30.0, duration=12.0)
+    labels = [{"text": "あ" * 12, "start": 0.0, "end": 6.0}]
+
+    # Nothing is voiced, so no rate is measured and the slowest cap stays.
+    assert timing.speaking_rate(labels, envelope, 12.0) == timing.DEFAULT_RATE
+    voiced = hallucination.Envelope(db=np.full(600, -10.0), floor_db=-30.0, duration=12.0)
+    assert timing.speaking_rate(labels, voiced, 12.0) == timing.SLOWEST_RATE

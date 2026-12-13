@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from replay import asr_hallucination as hallucination
+from replay import caption_linguistics
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import file_digest
@@ -49,6 +50,13 @@ SILENT_BEATS = frozenset("ぁぃぅぇぉゃゅょァィゥェォャュョ")
 LOCAL_RATE_TOKENS = 5  # tokens on each side that tell how fast the speech around a token is
 # A token is said in at most this much per character, so the last one before a pause ends.
 LONGEST_SPOKEN_CHARACTER_SECONDS = 0.25
+# A label lasts as long as its beats take at the speaker's own measured rate, never a fixed cap:
+# the fixed cap made a 20-mora label span 5 s of a 2 s sentence, so its captions crawled and its
+# last words were shown after the voice had stopped (2026-12-08, replay-7716546155349953332).
+DEFAULT_RATE = 1.0 / LONGEST_SPOKEN_CHARACTER_SECONDS
+# The old fixed cap is the slowest rate a label may take; a faster speaker is timed by measurement.
+FASTEST_RATE, SLOWEST_RATE = 12.0, DEFAULT_RATE  # mora a second, measured bounds
+SILENT_ACTIVITY = 0.1  # a span this empty of speech is not where a label was said
 # Flash attention's segment bounds are coarse: pushing a token back onto them piles tokens up.
 SEGMENT_MARGIN_SECONDS = 1.0
 ALIGNMENT_BAND_CHARACTERS = 200  # how far the two recognitions' texts may drift apart
@@ -68,6 +76,37 @@ class TimedToken:
 def spoken_beats(text: str) -> int:
     """About how many beats a text takes: a kanji is usually read in two, a small kana adds none."""
     return sum(KANJI_BEATS if "㐀" <= c <= "鿿" else 0 if c in SILENT_BEATS else 1 for c in text)
+
+
+def mora_beats(text: str) -> int:
+    """The beats a text takes: one mora is one beat, so a kanji compound is timed by how it is
+    said (明日 is あした, three beats) rather than by how it is written.
+
+    Mecari's pronunciation is preferred because its mora count is exact for ー, っ and the small
+    ゃ/ゅ/ょ that join the mora before them; the dictionary reading is the fallback, and the
+    written form the last resort.
+    """
+    from replay import mecari
+
+    count = mecari.mora_count(text)
+    if count is not None:
+        return count
+    try:
+        reading = caption_linguistics.readings(text)
+    except ValueError:  # the pinned dictionary is absent; the written form is all there is
+        return spoken_beats(text)
+    return spoken_beats(reading) if reading else spoken_beats(text)
+
+
+def speaking_rate(
+    labels: Sequence[dict[str, object]], envelope: hallucination.Envelope, duration: float
+) -> float:
+    """Mora a second, measured from the labels' own beats and the seconds the file is voiced."""
+    beats = sum(mora_beats(str(label["text"])) for label in labels)
+    voiced = envelope.voiced_seconds(0.0, duration)
+    if beats <= 0 or voiced <= 0:
+        return DEFAULT_RATE
+    return min(FASTEST_RATE, max(SLOWEST_RATE, beats / voiced))
 
 
 def warped_end(ticks: float, bounds: tuple[float, float], previous: float | None) -> float:
@@ -252,10 +291,17 @@ def floor_ms(seconds: float) -> float:
 
 
 def closed(
-    labels: Sequence[dict[str, object]], starts: Sequence[float], duration: float
+    labels: Sequence[dict[str, object]],
+    starts: Sequence[float],
+    duration: float,
+    *,
+    rate: float = DEFAULT_RATE,
+    envelope: hallucination.Envelope | None = None,
 ) -> list[dict[str, object]]:
     """Labels on their new starts, never stepping back: each ends where the next starts or when its
-    characters have been said, whichever comes first, none is empty, and all lie in the audio."""
+    beats have been said at ``rate``, whichever comes first, none is empty, and all lie in the
+    audio. With the voice's ``envelope``, a span holding no speech at all reaches the voice it
+    still has before the next label instead of ending in silence."""
     moved: list[float] = []
     latest = 0.0
     for start in starts:
@@ -265,8 +311,13 @@ def closed(
     result: list[dict[str, object]] = []
     for index, (label, unbounded) in enumerate(zip(labels, moved, strict=True)):
         start = min(unbounded, duration - SHORTEST_LABEL_SECONDS)
-        said = start + len(str(label["text"]).strip()) * LONGEST_SPOKEN_CHARACTER_SECONDS
-        end = min(said, moved[index + 1]) if index + 1 < len(moved) else said
+        said = start + mora_beats(str(label["text"]).strip()) / rate
+        limit = moved[index + 1] if index + 1 < len(moved) else duration
+        end = min(said, limit)
+        if envelope is not None and end > start and envelope.activity(start, end) < SILENT_ACTIVITY:
+            voiced = envelope.voiced_end(start, limit)
+            if voiced is not None:
+                end = min(max(end, voiced), limit)
         kept = {key: value for key, value in label.items() if key != "onsetSnap"}
         result.append({
             **kept,
@@ -316,6 +367,13 @@ def retimed(
     own = "".join(c for label in labels for c in str(label["text"]) if not c.isspace())
     if not other or not own:
         raise ReplayError("The timing recognition or the labels have no text")
+    # Clamping a label back to order would cram every later label into the shortest span: on
+    # 2026-12-06 an unordered input put 1084 labels into 10 ms steps and lost 2642 s of speech.
+    if any(
+        float(str(right["start"])) < float(str(left["start"]))
+        for left, right in zip(labels, labels[1:], strict=False)
+    ):
+        raise ReplayError("Labels are out of time order; their timing cannot be warped")
     keys = "".join(c for c, _ in other)
     matched = matched_characters(own, keys)
     if all(at is None for at in matched):
@@ -337,7 +395,12 @@ def retimed(
         position += sum(not c.isspace() for c in str(label["text"]))
     if envelope is not None:
         starts = trusted(labels, starts, envelope)
-    return closed(labels, starts, duration), len(corrections), len(own)
+    rate = speaking_rate(labels, envelope, duration) if envelope is not None else DEFAULT_RATE
+    return (
+        closed(labels, starts, duration, rate=rate, envelope=envelope),
+        len(corrections),
+        len(own),
+    )
 
 
 def recognize(wav: Path, binary: Path, model: Path, work: Path) -> bytes:
