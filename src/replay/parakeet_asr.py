@@ -19,10 +19,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
+from replay import asr_gap_recovery
 from replay.asr_dtw_timing import (
-    LONGEST_SPOKEN_CHARACTER_SECONDS,
+    DEFAULT_RATE,
     TimedToken,
     matched_characters,
+    mora_beats,
     parse_tokens,
     time_at,
     timed_characters,
@@ -47,6 +49,9 @@ SHORTEST_LABEL_SECONDS: Final = 0.01
 # A pause this long ends the utterance: the caption planner groups and carries a page's last
 # words only within one utterance, so a per-word label would stop every page from carrying.
 UTTERANCE_GAP_SECONDS: Final = 0.5
+# Re-recognizing every voiced hole of a music-heavy recording would cost more than the pass that
+# missed them; this much audio is repaired per recording, the longest holes first.
+MAXIMUM_GAP_SECONDS: Final = 300.0
 
 
 def _number(value: object, name: str) -> float:
@@ -153,6 +158,7 @@ def split(
     *,
     offset: float = 0.0,
     source: str = "parakeet",
+    rate: float = DEFAULT_RATE,
 ) -> list[dict[str, object]]:
     """Word labels clocked by the timing recognition's characters.
 
@@ -160,6 +166,8 @@ def split(
     matched in the tokens; an unmatched character shares the time between its matched neighbours.
     Sharing an utterance span out evenly would invent the clock the caption stage refuses.
     ``offset`` moves a chunk's labels onto the source clock; ``duration`` stays the chunk's own.
+    A word lasts as long as its beats take at ``rate`` (mora a second, measured by the caller),
+    never a fixed time per character: a kanji is read in more mora than it has characters.
     """
     heard = timed_characters(tokens)
     own = [character for character in text if not character.isspace()]
@@ -179,7 +187,7 @@ def split(
             raise ReplayError("Parakeet text runs past the measured audio")
         if labels and begin - latest >= UTTERANCE_GAP_SECONDS:
             utterance += 1
-        spoken = begin + (last - first) * LONGEST_SPOKEN_CHARACTER_SECONDS
+        spoken = begin + mora_beats("".join(own[first:last])) / rate
         following = times[last] if last < len(times) else spoken
         end = min(max(min(following, spoken), begin + SHORTEST_LABEL_SECONDS), duration)
         labels.append(
@@ -367,12 +375,107 @@ def labels(
         source = "parakeet"
         if not text.strip():
             # Music-heavy speech the dialogue model drops; the timing clock already heard it.
-            text = "".join(token.text for token in clock)
+            # Keep the clock's own token boundaries: joined with nothing, a run without spaces or
+            # punctuation is one word whose only clock is its whole span, and the caption stage
+            # refuses a token that long (2026-12-08 youtube-iN-Xss5bM7Y: one 99-character label
+            # over 15 s, capped to 2.8 s by the display limit, so segment 0 paged nothing).
+            text = " ".join(token.text for token in clock)
             source = "whisper-fallback"
         rows += split(text, clock, duration(path), offset=offset, source=source)
     if not rows:
         raise ReplayError("Parakeet returned no speech")
-    return rows
+    return gap_recovered(
+        mono,
+        rows,
+        directory,
+        binary=binary,
+        model=model,
+        whisper_binary=whisper_binary,
+        whisper_model=whisper_model,
+        timeout=timeout,
+    )
+
+
+def gap_recovered(
+    mono: Path,
+    rows: list[dict[str, object]],
+    directory: Path,
+    *,
+    binary: Path = BINARY,
+    model: Path = MODEL,
+    whisper_binary: Path,
+    whisper_model: Path,
+    timeout: int = TIMEOUT_SECONDS,
+) -> list[dict[str, object]]:
+    """``rows`` plus the words re-recognized in voiced spans that no label covered.
+
+    A chunk comes back empty while its audio holds speech (measured on c0017: 72 s across two
+    holes). The holes are measured from the separated voice by ``replay.asr_gap_recovery``,
+    never assumed from level alone, and only words wholly inside a hole are added, so no
+    existing clock moves or overlaps.
+    """
+    samples = asr_gap_recovery.read_mono16(mono)
+    levels = asr_gap_recovery.frame_levels(samples)
+    words = [(float(str(row["start"])), float(str(row["end"]))) for row in rows]
+    holes = sorted(
+        asr_gap_recovery.voiced_holes(levels, words),
+        key=lambda hole: hole.end - hole.start,
+        reverse=True,
+    )
+    total = len(samples) / RATE
+    added: list[dict[str, object]] = []
+    budget = MAXIMUM_GAP_SECONDS
+    for index, hole in enumerate(holes):
+        if budget <= 0:
+            break
+        low = max(0.0, hole.owner_start - asr_gap_recovery.CLIP_PADDING_SECONDS)
+        high = min(total, hole.owner_end + asr_gap_recovery.CLIP_PADDING_SECONDS)
+        budget -= high - low
+        while low < high - MINIMUM_SECONDS:
+            end = min(high, low + MAX_SAMPLES / RATE)
+            clip = _window(samples, low, end, directory / f"gap-{index:03d}-{low:.1f}.wav")
+            heard = transcribe(
+                clip,
+                clip.with_name(f"{clip.stem}-heard.json"),
+                binary=binary,
+                model=model,
+                timeout=timeout,
+                allow_empty=True,
+            )
+            text = _text(json.loads(heard.read_text(encoding="utf-8")).get("text"), "text")
+            if text.strip():
+                clock = tokens(
+                    clip,
+                    clip.with_name(f"{clip.stem}-dtw.wav"),
+                    binary=whisper_binary,
+                    model=whisper_model,
+                    timeout=timeout,
+                    allow_empty=True,
+                )
+                try:
+                    recovered = split(
+                        text, clock, duration(clip), offset=low, source="gap-recovery"
+                    )
+                except ReplayError:
+                    # The two models heard unrelated words in this hole, so nothing here is
+                    # clocked; recovery only adds words and the rows already read stay put.
+                    recovered = []
+                for row in recovered:
+                    begin, stop = float(str(row["start"])), float(str(row["end"]))
+                    if hole.owner_start <= begin and stop <= hole.owner_end:
+                        added.append(row)
+            low = end
+    return sorted([*rows, *added], key=lambda row: float(str(row["start"])))
+
+
+def _window(samples: array[int], start: float, end: float, path: Path) -> Path:
+    """One bounded clip of the recognition PCM, written so the model hears only that span."""
+    with wave.open(str(path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(RATE)
+        audio.writeframes(samples[round(start * RATE) : round(end * RATE)].tobytes())
+    return path
 
 
 def source_seconds(source: Path) -> float:

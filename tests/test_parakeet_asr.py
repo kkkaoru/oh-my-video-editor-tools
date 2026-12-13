@@ -334,8 +334,27 @@ def test_music_heavy_chunk_falls_back_to_the_timing_clock(tmp_path: Path) -> Non
         whisper_binary=whisper,
         whisper_model=tmp_path / "w.bin",
     )
-    assert [row["text"] for row in rows] == ["はい", "はい"]  # 70 s is two chunks
+    assert [row["text"] for row in rows] == ["は", "い", "は", "い"]  # 70 s is two chunks
+    assert [row["start"] for row in rows] == [0.0, 0.3, 60.0, 60.3]
     assert all(str(row["provenance"]).startswith("whisper-fallback:") for row in rows)
+
+
+def test_fallback_keeps_the_clock_token_boundaries(tmp_path: Path) -> None:
+    """One joined run would be a single label too long for the caption display budget."""
+    mono = loud(tmp_path / "loud.wav")
+    parakeet = stub(tmp_path, recognition())
+    characters = tuple("あいうえおかきくけこさしすせそたちつてとなにぬねの")
+    whisper = writing_stub(tmp_path / "whisper", dtw_payload(*characters))
+    rows = parakeet_asr.labels(
+        mono,
+        tmp_path / "out",
+        binary=parakeet,
+        model=tmp_path / "m.bin",
+        whisper_binary=whisper,
+        whisper_model=tmp_path / "w.bin",
+    )
+    assert [row["text"] for row in rows] == list(characters) * 2
+    assert max(len(str(row["text"])) for row in rows) == 1
 
 
 def test_cli_writes_the_result(tmp_path: Path) -> None:
@@ -451,3 +470,85 @@ def test_a_chunk_neither_engine_heard_is_skipped_rather_than_fatal(tmp_path: Pat
             whisper_binary=whisper,
             whisper_model=tmp_path / "w.bin",
         )
+
+
+def voiced_wav(path: Path, *, quiet: float = 4.0, loud: float = 8.0) -> Path:
+    """A quiet lead-in then clearly voiced audio, so the hole is measured against a floor."""
+
+    def tone(seconds: float, level: int) -> bytes:
+        frames = int(seconds * 16000)
+        return struct.pack("<" + "h" * frames, *([level, -level] * (frames // 2)))
+
+    with wave.open(str(path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(16000)
+        audio.writeframes(tone(quiet, 5) + tone(loud, 8000))
+    return path
+
+
+def test_labels_recover_speech_a_chunk_came_back_empty_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chunk that returned no words over voiced audio is re-recognized as its own clip."""
+    mono = voiced_wav(tmp_path / "voiced.wav")
+
+    def heard(source: Path, output: Path, **options: object) -> Path:
+        output.write_text(json.dumps({"text": "はい。"}), encoding="utf-8")
+        return output
+
+    def clock(source: Path, output: Path, **options: object) -> list[TimedToken]:
+        at = 1.0 if "gap-" in Path(source).name else 0.1
+        return [
+            TimedToken("は", at, at + 0.1, False),
+            TimedToken("い", at + 0.1, at + 0.2, False),
+            TimedToken("。", at + 0.2, at + 0.3, False),
+        ]
+
+    monkeypatch.setattr(parakeet_asr, "transcribe", heard)
+    monkeypatch.setattr(parakeet_asr, "tokens", clock)
+    rows = parakeet_asr.labels(
+        mono,
+        tmp_path / "out",
+        binary=tmp_path / "parakeet",
+        model=tmp_path / "m.bin",
+        whisper_binary=tmp_path / "whisper",
+        whisper_model=tmp_path / "w.bin",
+    )
+    assert [str(row["provenance"]).split(":")[0] for row in rows] == ["parakeet", "gap-recovery"]
+    assert float(str(rows[1]["start"])) == pytest.approx(3.5, abs=0.3)
+
+
+def test_labels_keep_the_rows_when_gap_recovery_cannot_clock_its_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two models can decode a hole as unrelated words (12/7: parakeet `障害だ。` against
+    whisper `あくびさん`), so no character is clocked and the words already read stay put."""
+    mono = voiced_wav(tmp_path / "voiced.wav")
+
+    def heard(source: Path, output: Path, **options: object) -> Path:
+        output.write_text(json.dumps({"text": "障害だ。"}), encoding="utf-8")
+        return output
+
+    def clock(source: Path, output: Path, **options: object) -> list[TimedToken]:
+        if "gap-" in Path(source).name:
+            return [TimedToken("あ", 1.0, 1.1, False), TimedToken("く", 1.1, 1.2, False)]
+        return [
+            TimedToken("障", 0.1, 0.2, False),
+            TimedToken("害", 0.2, 0.3, False),
+            TimedToken("だ", 0.3, 0.4, False),
+            TimedToken("。", 0.4, 0.5, False),
+        ]
+
+    monkeypatch.setattr(parakeet_asr, "transcribe", heard)
+    monkeypatch.setattr(parakeet_asr, "tokens", clock)
+    rows = parakeet_asr.labels(
+        mono,
+        tmp_path / "out",
+        binary=tmp_path / "parakeet",
+        model=tmp_path / "m.bin",
+        whisper_binary=tmp_path / "whisper",
+        whisper_model=tmp_path / "w.bin",
+    )
+    assert [str(row["provenance"]).split(":")[0] for row in rows] == ["parakeet"]
+    assert str(rows[0]["text"]) == "障害だ。"
