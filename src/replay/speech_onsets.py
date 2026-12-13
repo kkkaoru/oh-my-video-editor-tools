@@ -211,24 +211,45 @@ def measured(
     except ValueError:
         return {}
     times = recognized_times(tokens)
+    ends = [token.end for token in tokens for _ in token.text]
     result: dict[int, float] = {}
     for position, (piece, (frame, mean)) in enumerate(zip(found, spans, strict=True)):
         if mean < WEAK_LOG_PROBABILITY:
             continue
         start = begin + frame * FRAME_SECONDS
-        following = (
-            begin + spans[position + 1][0] * FRAME_SECONDS if position + 1 < len(spans) else start
-        )
-        last = min(following, times[piece.last - 1])
+        # Frame quantization can give the next piece this piece's own onset. It then cannot
+        # bound this one, and a zero-width span would collapse every character onto one
+        # instant (rebuilding the over-long token refinement exists to split), so the
+        # recognizer's own end for the last character bounds it instead.
+        last = times[piece.last - 1]
+        if position + 1 < len(spans):
+            following = begin + spans[position + 1][0] * FRAME_SECONDS
+            if following > start:
+                last = min(following, last)
         stop = max(start, last)
+        if stop <= start:
+            # Both bounds above are START times, so a piece sharing its successor's frame leaves
+            # `stop == start` and puts every character on one instant. The token's own end still
+            # bounds it; a token ending no later than its onset stays refused downstream.
+            stop = max(start, ends[piece.last - 1])
         count = piece.last - piece.first
         for step, index in enumerate(range(piece.first, piece.last)):
             result[index] = start + (stop - start) * step / count
     return result
 
 
-def characters(tokens: Sequence[Token], onsets: dict[int, float]) -> list[dict[str, object]]:
-    """One output token per character; ``onsets`` are measured times by character index."""
+def characters(
+    tokens: Sequence[Token],
+    onsets: dict[int, float],
+    voiced: Callable[[float], bool] | None = None,
+) -> list[dict[str, object]]:
+    """One output token per character; ``onsets`` are measured times by character index.
+
+    A measured onset is kept when it lies inside its own token, or, with the voice's ``voiced``
+    test, when the audio there is really voiced: a label whose end was cut short still holds its
+    speech, and dropping that time put the caption on the even split of a span the speaker had
+    already left.
+    """
     times = recognized_times(tokens)
     ends = [token.end for token in tokens for _ in token.text]
     accepted = {
@@ -236,11 +257,31 @@ def characters(tokens: Sequence[Token], onsets: dict[int, float]) -> list[dict[s
         for index, time in onsets.items()
         # A character cannot be voiced after its own token ends, and keeping such a time would
         # clamp every character after it into one instant that cannot be displayed.
-        if index < len(ends) and time <= ends[index] + DRIFT_SECONDS
+        if index < len(ends)
+        and (time <= ends[index] + DRIFT_SECONDS or (voiced is not None and voiced(time)))
     }
     starts: list[float] = []
     for index, time in enumerate(times):
         starts.append(max(accepted.get(index, time), starts[-1] if starts else 0.0))
+    owners = [index for index, token in enumerate(tokens) for _ in token.text]
+    # Frame quantization can put a whole run of one character's own token on one instant, and a
+    # character of a one-character piece has no span of its own to spread across. A run inside
+    # one token has no edge to break at, so a long one rebuilds exactly the unbreakable token
+    # this stage exists to split; spread it across its own measured window instead. A tie across
+    # tokens is left alone: that boundary is an edge the planner can still break at.
+    index = 0
+    while index < len(starts):
+        stop = index + 1
+        while (
+            stop < len(starts) and starts[stop] <= starts[index] and owners[stop] == owners[index]
+        ):
+            stop += 1
+        if stop - index > 1:
+            base = starts[index]
+            bound = max(base, starts[stop] if stop < len(starts) else ends[stop - 1])
+            for offset, at in enumerate(range(index, stop)):
+                starts[at] = base + (bound - base) * offset / (stop - index)
+        index = stop
     result: list[dict[str, object]] = []
     index = 0
     for token in tokens:
@@ -306,6 +347,24 @@ def _window_onsets(
     return {**left, **{shift + index: time for index, time in right.items()}}
 
 
+def voice_test(audio: npt.NDArray[np.float32]) -> Callable[[float], bool]:
+    """Whether the audio is voiced at a time: its frame energy against the file's own floor."""
+    hop = int(FRAME_SECONDS * SAMPLE_RATE)
+    frames = audio.size // hop
+    if frames < 1:
+        return lambda _: False
+    block = audio[: frames * hop].reshape(frames, hop).astype(np.float64)
+    rms = np.sqrt((block**2).mean(axis=1))
+    floor = max(float(np.percentile(rms, 90)) * 0.05, 1e-5)
+    loud = rms >= floor
+
+    def voiced(time: float) -> bool:
+        index = int(time / FRAME_SECONDS)
+        return time >= 0.0 and index < frames and bool(loud[index])
+
+    return voiced
+
+
 def align(
     tokens: Sequence[Token],
     audio: npt.NDArray[np.float32],
@@ -321,7 +380,7 @@ def align(
         unaligned += not found
         onsets.update({offset + index: time for index, time in found.items()})
         offset += sum(len(token.text) for token in tokens[window.start : window.stop])
-    result = characters(tokens, onsets)
+    result = characters(tokens, onsets, voiced=voice_test(audio))
     counts = {
         "windows": len(windows(tokens)),
         "unalignedWindows": unaligned,

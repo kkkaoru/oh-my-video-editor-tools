@@ -31,6 +31,11 @@ def test_a_voice_further_than_the_reach_says_nothing() -> None:
     assert voice.voiced_from(2.3, SPANS) == 2.3
 
 
+def test_a_character_past_the_silence_midpoint_moves_to_its_voice() -> None:
+    tokens = [{"text": "な", "start": 2.6, "end": 2.7, "anchor": 2.6}]
+    assert voice.moved(tokens, SPANS) == [{"text": "な", "start": 3.0, "end": 3.0, "anchor": 2.6}]
+
+
 def test_a_time_after_the_last_voice_stays() -> None:
     assert voice.voiced_from(9.0, SPANS) == 9.0
 

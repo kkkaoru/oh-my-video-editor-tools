@@ -149,6 +149,44 @@ def test_a_piece_never_spreads_past_its_recognized_end() -> None:
     assert found == {0: pytest.approx(0.7), 1: pytest.approx(0.95), 2: pytest.approx(8.3)}
 
 
+def test_a_piece_sharing_the_next_onset_still_spreads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frame quantization can give two pieces one onset; the span must not become zero width."""
+    tokens = [Token("あい", 1.0, 1.4, "u"), Token("う", 1.4, 1.8, "u")]
+    monkeypatch.setattr(
+        speech_onsets, "forced_align", lambda rows, targets: [(10, STRONG)] * len(targets)
+    )
+    found = speech_onsets.measured(tokens, 0.5, emission_rows(40, {}), VOCABULARY)
+    assert found[0] == pytest.approx(0.7)
+    assert found[1] > found[0], "a shared onset must not collapse the piece onto one instant"
+
+
+def test_a_piece_whose_last_start_equals_the_onset_still_spreads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both bounds are START times; equal to the onset they must fall back to the token's end."""
+    tokens = [
+        Token("あ", 1.0, 1.4, "u"),
+        Token("い", 1.4, 1.8, "u"),
+        Token("う", 1.8, 2.2, "u"),
+    ]
+    monkeypatch.setattr(
+        speech_onsets, "forced_align", lambda rows, targets: [(45, STRONG)] * len(targets)
+    )
+    found = speech_onsets.measured(tokens, 0.5, emission_rows(60, {}), VOCABULARY)
+    assert found[0] == pytest.approx(1.4)
+    assert found[1] > found[0], "the token end must spread a piece its own start bounds"
+
+
+def test_the_last_piece_still_spreads_its_characters() -> None:
+    """A window's last piece has no following onset; it must not collapse onto one instant."""
+    tokens = [Token("あい", 1.0, 1.4, "u")]
+    found = speech_onsets.measured(tokens, 0.5, emission_rows(40, {10: 3}), VOCABULARY)
+    assert found[0] == pytest.approx(0.7)
+    assert found[1] > found[0], "the recognized end must still bound the last piece"
+
+
 def test_a_single_character_piece_keeps_its_measured_frame() -> None:
     tokens = [Token("あ", 1.0, 1.2, "u"), Token("う", 1.2, 1.4, "u")]
     found = speech_onsets.measured(tokens, 0.5, emission_rows(40, {10: 1, 20: 4}), VOCABULARY)
@@ -176,6 +214,24 @@ def test_characters_take_measured_starts_and_never_go_back() -> None:
         {"text": "う", "start": 1.5, "end": 1.6, "anchor": 1.4, "utterance": "u:1",
          "timing": "asr"},
     ]  # fmt: skip
+
+
+def test_a_run_of_one_character_pieces_on_one_frame_still_advances() -> None:
+    # Frame quantization can give every one-character piece of a token the same frame. Such a
+    # run has no internal edge to break at, so a long one rebuilt the unbreakable token
+    # refinement must split; the characters have to spread across the token's own window.
+    tokens = [Token("ああああああ", 1.0, 2.0, "u:0")]
+
+    result = speech_onsets.characters(tokens, {index: 1.5 for index in range(6)})
+
+    starts: list[float] = []
+    for row in result:
+        value = row["start"]
+        assert isinstance(value, float)
+        starts.append(value)
+    assert starts[0] == 1.5
+    assert starts == sorted(set(starts))  # strictly increasing, so every character has an edge
+    assert starts[-1] < 2.0  # the token's own end bounds the run
 
 
 def test_window_bounds_reach_past_the_speech_but_not_into_the_next_window() -> None:
@@ -419,3 +475,20 @@ def test_a_measured_onset_past_the_end_of_its_token_is_dropped() -> None:
     result = speech_onsets.characters(tokens, {0: 2.5, 2: 1.5})
     assert [token["timing"] for token in result] == ["asr", "asr", "ctc"]
     assert [token["start"] for token in result] == [1.0, 1.2, 1.5]
+
+
+def test_a_measured_onset_past_a_short_label_is_kept_when_the_voice_is_there() -> None:
+    """A label end cut short must not throw away a measured onset the audio really has."""
+    tokens = [Token("あい", 1.0, 1.2, "u:0")]
+
+    assert speech_onsets.characters(tokens, {1: 2.0})[1]["timing"] == "asr"
+    kept = speech_onsets.characters(tokens, {1: 2.0}, voiced=lambda _: True)
+    assert kept[1]["timing"] == "ctc"
+
+
+def test_voice_test_separates_silence_from_speech() -> None:
+    audio = np.concatenate([np.zeros(16_000, dtype=np.float32), np.full(16_000, 0.2, np.float32)])
+
+    voiced = speech_onsets.voice_test(audio)
+
+    assert (voiced(0.5), voiced(1.5)) == (False, True)
