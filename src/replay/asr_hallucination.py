@@ -98,6 +98,15 @@ class Envelope:
             return 0.0
         return float(np.mean(self.db[first:last] >= self.floor_db))
 
+    def voiced_end(self, start: float, limit: float) -> float | None:
+        """The end of the last speech frame in ``[start, limit)``; None when nothing is voiced."""
+        first = max(0, int(start / HOP_SECONDS))
+        last = min(len(self.db), int(np.ceil(limit / HOP_SECONDS)))
+        voiced = np.flatnonzero(self.db[first:last] >= self.floor_db)
+        if voiced.size == 0:
+            return None
+        return (first + int(voiced[-1]) + 1) * HOP_SECONDS
+
     def voiced_seconds(self, start: float, end: float, tolerance: float = 0.0) -> float:
         """Seconds of 20 ms frames in the widened span at or above the speech floor."""
         first = max(0, int((start - tolerance) / HOP_SECONDS))
