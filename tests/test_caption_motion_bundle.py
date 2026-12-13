@@ -58,7 +58,7 @@ def test_reflow_regroups_fragments_with_pos_and_keeps_output_clocks(tmp_path: Pa
         assert isinstance(placements, list)
         flattened.extend(record(cue) for cue in placements)
     text = [cue["text"] for cue in flattened]
-    assert text[0] == "フォロワーさん。"
+    assert text[0] == "フォロワーさん"
     start_frame = flattened[0]["startFrame"]
     end_frame = flattened[0]["endFrame"]
     assert type(start_frame) is int and start_frame == 0

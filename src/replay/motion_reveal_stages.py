@@ -35,7 +35,7 @@ from pathlib import Path
 
 import regex
 
-from replay.caption_display_hold import held_frames, reveal_tail
+from replay.caption_display_hold import CHAIN_GAP, held_frames, reveal_tail
 from replay.caption_style_defaults import MOTION_ENTRANCE
 from replay.core import ReplayError
 from replay.motion_caption import (
@@ -112,23 +112,39 @@ def stages_of(entries: Sequence[object]) -> list[Stage]:
     return result
 
 
-def extends(previous: Stage, following: Stage) -> bool:
-    """Whether ``following`` continues ``previous`` in one growing title."""
-    return (
-        following.start == previous.end
-        and (following.x, following.y) == (previous.x, previous.y)
-        and len(following.text) > len(previous.text)
-        and following.text.startswith(previous.text)
-    )
+def extends(previous: Stage, following: Stage, *, rate: int) -> bool:
+    """Whether ``following`` continues ``previous`` in one growing title.
+
+    A growing page holds between two stages while the next words are not yet spoken, and moves
+    up when its text needs another line, so neither the hold nor the origin move starts a new
+    title: only the text decides. Text that repeats unchanged is a hold too: paging starts the
+    next page with the previous page's last words, and drawing those as their own title shows
+    the same words twice (2026-12-14, ``youtube-Admr9GwV4ks`` 5:40.678: ``なったから`` then
+    ``なったから、たまに出るかも`` after a 5-frame hold and a one-line growth; ``みんなに``
+    then ``みんなに、私の`` after 7 frames).
+    """
+    before = previous.text.replace("\n", "")
+    after = following.text.replace("\n", "")
+    gap = following.start - previous.end
+    return 0 <= gap <= round(CHAIN_GAP * rate) and after.startswith(before)
 
 
-def chains(stages: Sequence[Stage]) -> list[list[Stage]]:
+def chains(stages: Sequence[Stage], *, rate: int) -> list[list[Stage]]:
     grouped: list[list[Stage]] = []
     for stage in stages:
-        if grouped and extends(grouped[-1][-1], stage):
-            grouped[-1].append(stage)
-        else:
-            grouped.append([stage])
+        if grouped:
+            last = grouped[-1][-1]
+            before, after = last.text.replace("\n", ""), stage.text.replace("\n", "")
+            if 0 <= stage.start - last.end <= round(CHAIN_GAP * rate):
+                # Paging can re-emit a page from shorter text than it already showed (measured:
+                # ``ミニ同士ちびみ`` then ``ミニ`` 3 frames later). That adds no words and drawing
+                # it as a title re-animates text already on screen.
+                if before.startswith(after):
+                    continue
+                if extends(last, stage, rate=rate):
+                    grouped[-1].append(stage)
+                    continue
+        grouped.append([stage])
     return grouped
 
 
@@ -256,7 +272,7 @@ def prepare(
     if not isinstance(entries, list) or not entries:
         raise ReplayError("Motion placements must be a nonempty array")
     placements: list[CaptionPlacement] = []
-    grouped = chains(stages_of(entries))
+    grouped = chains(stages_of(entries), rate=rate)
     # Each title stays readable after its speech (caption_display_hold); only its out point moves.
     held = held_frames(
         [(chain[-1].text, chain[0].start, chain[-1].end) for chain in grouped],
@@ -264,9 +280,11 @@ def prepare(
     )  # fmt: skip
     for chain, end in zip(grouped, held, strict=True):
         first, last = chain[0], chain[-1]
+        # The title shows ``last``'s text, so it sits at ``last``'s origin: a page that grew a line
+        # moved up, and ``first``'s origin would place the grown text where the short one sat.
         anchor = _placement(
             {"text": last.text, "startFrame": first.start, "endFrame": end,
-             "x": first.x, "y": first.y},
+             "x": last.x, "y": last.y},
             rate, coordinate_space=space, source_width=plan_width, source_height=plan_height,
             output_width=width, output_height=height,
         )  # fmt: skip

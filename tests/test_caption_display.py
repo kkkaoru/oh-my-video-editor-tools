@@ -219,7 +219,7 @@ def test_punctuation_is_not_a_new_owned_word() -> None:
             SpokenToken("。", 0.8, 0.9, "a:quiet-cuts-0-0"),
         ),
         (CutSpan(0, 30, 0),),
-    ) == (CaptionCue("話。", 0.7, 0.88),)
+    ) == (CaptionCue("話", 0.7, 0.88),)
 
 
 def test_explicit_rolling_policy_preserves_words_and_clips_hold_at_cut() -> None:

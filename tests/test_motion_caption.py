@@ -1538,23 +1538,51 @@ def reveal_stage(text: str, start: int, end: int, y: float = 100.0) -> motion_re
     return motion_reveal_stages.Stage(text, start, end, 0.0, y)
 
 
-def test_chains_break_on_resets_gaps_moves_and_rebalanced_lines() -> None:
+def test_chains_join_a_page_across_its_hold_and_line_growth() -> None:
+    """A page holds between stages and moves up a line: neither starts a new title.
+
+    Splitting them showed ``なったから`` twice in ``youtube-Admr9GwV4ks`` 5:40.678.
+    """
     stages = [
         reveal_stage("あ", 0, 2),
         reveal_stage("あい", 2, 4),
-        reveal_stage("う", 4, 6),
-        reveal_stage("うえ", 7, 9),
-        reveal_stage("うえお", 9, 10, y=50.0),
-        reveal_stage("か\nき", 10, 12),
-        reveal_stage("かき\nく", 12, 14),
+        reveal_stage("あいう", 9, 12, y=50.0),
     ]
-    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages)] == [
-        ["あ", "あい"],
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["あ", "あい", "あいう"],
+    ]
+
+
+def test_chains_break_on_a_reset_or_a_gap_longer_than_the_hold() -> None:
+    stages = [
+        reveal_stage("あ", 0, 2),
+        reveal_stage("う", 4, 6),
+        reveal_stage("うえ", 30, 32),
+    ]
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["あ"],
         ["う"],
         ["うえ"],
-        ["うえお"],
-        ["か\nき"],
-        ["かき\nく"],
+    ]
+
+
+def test_rebalanced_line_breaks_do_not_split_a_growing_page() -> None:
+    """Line breaks are layout: a page that rewraps still shows each word once."""
+    stages = [reveal_stage("か\nき", 0, 2), reveal_stage("かき\nく", 2, 4)]
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["か\nき", "かき\nく"],
+    ]
+
+
+def test_a_page_re_emitted_shorter_adds_no_title() -> None:
+    """Paging restarted from fewer words 3 frames later: nothing new to show."""
+    stages = [
+        reveal_stage("あいう", 0, 10),
+        reveal_stage("あ", 13, 20),
+        reveal_stage("あいうえ", 20, 24),
+    ]
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["あいう", "あいうえ"],
     ]
 
 
