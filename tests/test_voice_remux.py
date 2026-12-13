@@ -46,11 +46,12 @@ def test_settings_may_name_only_the_resampled_tempo(tmp_path: Path) -> None:
 
 def test_the_voice_is_restored_by_each_component_with_its_length(tmp_path: Path) -> None:
     voice = write(tmp_path / "voice.wav", voice_with_sibilants(1.0))
-    output = remux.restored(voice, tmp_path / "out", ["deesser"])
+    output = remux.restored(voice, tmp_path / "out", ["deesser", "derobot"])
     assert output == tmp_path / "out/vocals.wav"
     assert repair.pcm(output).frames == repair.pcm(voice).frames
     assert (tmp_path / "out/00-deesser/receipt.json").is_file()
-    assert remux.restored(voice, tmp_path / "out", ["deesser"]) == output  # reused
+    assert (tmp_path / "out/01-derobot/receipt.json").is_file()
+    assert remux.restored(voice, tmp_path / "out", ["deesser", "derobot"]) == output  # reused
 
 
 def test_ml_resynthesis_is_not_a_component(tmp_path: Path) -> None:

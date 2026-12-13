@@ -21,6 +21,7 @@ and the publication steps after it, never the caption, cleanup or compose steps.
 Components (each bit-identical where it changes nothing):
 
 - ``deesser``: ``replay.voice_deesser``.
+- ``derobot``: ``replay.voice_derobot``.
 
 ML resynthesis (Sidon) is not a component, and its model was deleted: on 2026-10-31 the user
 heard the spans it had replaced in a delivery (10/28, 461 windows) as unnaturally processed.
@@ -38,7 +39,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from replay import voice_deesser
+from replay import voice_deesser, voice_derobot
 from replay import voice_repair as repair
 from replay.caption_compose import MOOV_BYTES_PER_FRAME, MOOV_MARGIN
 from replay.core import ReplayError
@@ -54,8 +55,13 @@ def deessed(source: Path, directory: Path) -> Path:
     return Path(str(record(voice_deesser.run(source, directory)["voice"])["path"]))
 
 
+def deroboted(source: Path, directory: Path) -> Path:
+    return Path(str(record(voice_derobot.run(source, directory)["voice"])["path"]))
+
+
 COMPONENTS: dict[str, Callable[[Path, Path], Path]] = {
     "deesser": deessed,
+    "derobot": deroboted,
 }
 TEMPO = ("atempo", "resample")
 KEYS = frozenset({"version", "components", "tempo"})
