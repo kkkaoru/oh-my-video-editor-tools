@@ -221,7 +221,23 @@ public enum CaptionExport {
       AVLinearPCMIsNonInterleaved: false,
     ]
   }
-  static let writerPollInterval = Duration.milliseconds(2)
+  static let writerPollMilliseconds = 2
+  static let writerPollInterval = Duration.milliseconds(writerPollMilliseconds)
+
+  /// How long the writer may accept nothing before the burn reports it instead of waiting
+  /// forever. A wedged VideoToolbox encoder (measured 2026-12-06: an orphaned
+  /// `VTEncoderXPCService` held the hardware slot, so `isReadyForMoreMediaData` stayed false and
+  /// a 34 s clip burned nothing for 9 minutes) is indistinguishable from a slow one without this
+  /// bound, and the export hangs with no evidence.
+  static let writerStallSeconds = 120
+
+  /// The polls of `writerPollInterval` that add up to `writerStallSeconds`.
+  static var writerStallPolls: Int {
+    writerStallSeconds * 1000 / writerPollMilliseconds
+  }
+
+  /// Whether a writer that accepted nothing for `idlePolls` polls is wedged.
+  static func writerStalled(_ idlePolls: Int) -> Bool { idlePolls >= writerStallPolls }
 
   /// - Parameters:
   ///   - plan: the captions to burn; nil exports the ranges without captions or nameplate, on
@@ -737,6 +753,7 @@ public enum CaptionExport {
       try bitmap(of: $0, in: countdownRect, aspectFill: countdownFill, canvas: outputCanvas)
     }
     var countdownOpacity = 0.0
+    var idlePolls = 0
     do {
       while !videoDone || !audioDone {
         try Task.checkCancellation()
@@ -884,7 +901,16 @@ public enum CaptionExport {
             audioDone = true
           }
         }
-        if !moved { try await Task.sleep(for: writerPollInterval) }
+        if moved {
+          idlePolls = 0
+        } else {
+          idlePolls += 1
+          if writerStalled(idlePolls) {
+            throw failure(
+              "The encoder stopped accepting frames for \(writerStallSeconds) s", writer.error)
+          }
+          try await Task.sleep(for: writerPollInterval)
+        }
       }
     } catch {
       reader.cancelReading()

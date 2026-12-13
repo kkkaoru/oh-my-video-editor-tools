@@ -382,6 +382,15 @@ struct CaptionExportTests {
         == .unavailable("Broke: Invalid request: x"))
   }
 
+  /// A wedged encoder leaves `isReadyForMoreMediaData` false forever; the burn reports it after
+  /// this many polls instead of waiting on it (measured 2026-12-06: 9 minutes, no output).
+  @Test func reportsAWriterThatStopsAcceptingFrames() {
+    #expect(CaptionExport.writerStallPolls == 60_000)
+    #expect(!CaptionExport.writerStalled(0))
+    #expect(!CaptionExport.writerStalled(CaptionExport.writerStallPolls - 1))
+    #expect(CaptionExport.writerStalled(CaptionExport.writerStallPolls))
+  }
+
   /// A downscaled export draws its captions on a supersampled canvas and resamples them, so a
   /// keyline thinner than one output pixel stays an edge instead of becoming a grey halo.
   @Test func resamplesASupersampledCanvasWithoutADarkFringe() throws {
