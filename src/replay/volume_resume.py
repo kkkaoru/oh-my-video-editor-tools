@@ -204,9 +204,13 @@ def elapsed(clock: Callable[[], float], deadline: float) -> Callable[[], bool]:
 def stop(child: subprocess.Popen[bytes], tail: bytearray, options: Options, probe: Probe) -> int:
     """Interrupt the command's process group, escalating after each grace period."""
     for number in STOP_SIGNALS:
+        if child.poll() is not None:
+            break
         try:
             os.killpg(child.pid, number)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # macOS answers EPERM once the leader is an unreaped zombie: the command has exited,
+            # so there is nothing left to interrupt and its status is read below.
             break
         if not follow(
             child,

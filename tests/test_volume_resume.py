@@ -236,6 +236,24 @@ def test_stopping_a_finished_group_returns_its_code(tmp_path: Path) -> None:
         assert stop(child, bytearray(), FAST, disk.probe()) == 4
 
 
+def test_a_group_that_cannot_be_signalled_returns_the_command_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS answers EPERM for a group whose leader is an unreaped zombie; the run still ends."""
+    disk = Disk(tmp_path)
+
+    def refuse(_pid: int, _number: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", refuse)
+    with subprocess.Popen(
+        _python("import time; time.sleep(0.2)"),
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    ) as child:
+        assert stop(child, bytearray(), FAST, disk.probe()) == 0
+
+
 def test_a_command_without_an_output_pipe_is_refused(tmp_path: Path) -> None:
     disk = Disk(tmp_path)
     with subprocess.Popen(_python("pass")) as child, pytest.raises(ReplayError, match="pipe"):
