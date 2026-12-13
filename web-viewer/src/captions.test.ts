@@ -485,23 +485,31 @@ it("stacks speakers sharing an x where a mode moves them", () => {
     titles: plan.titles.slice(0, 3).map((title: object) => ({ ...title, x: 0 })),
   });
   const top = resolveTitles(shared, { version: 1, mode: "top" }, null);
-  expect(top.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 265.3, 180.9]);
+  expect(top.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([
+    349.6, 265.3, 180.9,
+  ]);
   const kept = resolveTitles(shared, { version: 1, mode: "plan" }, null);
-  expect(kept.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([-345.7, -430.1, -203.5]);
+  expect(kept.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([
+    -345.7, -430.1, -203.5,
+  ]);
 });
 
 it("keeps stacked titles' icons clear of each other", () => {
   const plan = planV2();
   const titles = [plan.titles[0], plan.titles[2]].map((title: object) => ({ ...title, x: 0 }));
   const bare = resolveTitles(parsePlan({ ...plan, titles }), { version: 1, mode: "top" }, null);
-  expect(bare.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 265.3]);
+  expect(bare.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([
+    349.6, 265.3,
+  ]);
   const iconSpans = [{ speaker: "left", box: [100, 880, 80, 190], startFrame: 10, endFrame: 60 }];
   const moved = resolveTitles(
     parsePlan({ ...plan, titles, iconSpans }),
     { version: 1, mode: "top" },
     null,
   );
-  expect(moved.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([342, 159.6]);
+  expect(moved.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([
+    342, 159.6,
+  ]);
 });
 
 it("resolves multi-speaker positions as the shared version 2 expectations do", () => {
@@ -803,6 +811,18 @@ it("applies an edit to its title line breaks aside, as the native reader does", 
   expect(parsePlan({ ...planV2(), edits: edit("こんにちは", "left", 11) }).titles[0].text).toBe(
     "こんにちは",
   );
+});
+
+it("drops a blank caption line, which would otherwise be drawn a whole line tall", () => {
+  // A saved edit reading "締切り時間は14時\n\n抽選発表" pushed its two lines a line apart
+  // (2026-12-14). The blank line carries nothing, and the indicated break is kept.
+  const base = { version: 1, titles: [], offsetX: 0, offsetY: 0, spacing: 0, icons: {} };
+  const edit = (newText: string) => ({
+    ...base,
+    titles: [{ startFrame: 10, speaker: "left", text: "こんにちは", newText }],
+  });
+  expect(parsePlan({ ...planV2(), edits: edit("あ\n\nい") }).titles[0].text).toBe("あ\nい");
+  expect(parsePlan({ ...planV2(), edits: edit("あ\nい") }).titles[0].text).toBe("あ\nい");
 });
 
 it("shows every caption whole when typing is off, and keeps a whole title whole", () => {

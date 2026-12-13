@@ -28,6 +28,9 @@ export const graphemes = (text) => Array.from(segmenter.segment(text), (part) =>
 
 const finite = (value) => typeof value === "number" && Number.isFinite(value);
 const unbroken = (text) => text.replaceAll("\n", "");
+// A blank line carries no text but is drawn a whole line tall, so the lines around it are pushed a
+// line apart (2026-12-14, a saved edit reading "締切り時間は14時\n\n抽選発表").
+const unblanked = (text) => text.split("\n").filter((line) => line).join("\n");
 const fail = (message) => {
   throw new Error(`caption plan: ${message}`);
 };
@@ -298,7 +301,7 @@ export function applyEdits(plan, edits) {
     const source = title && (title.speaker ?? null) === speaker ? title : near;
     if (!source) fail(`no caption to place ${item.text} by`);
     const graphemeFrames = retimed(item.text, item.startFrame, item.endFrame, title, pace(title, speaker, item.startFrame));
-    const built = { text: item.text, startFrame: item.startFrame, endFrame: item.endFrame, x: source.x + (item.dx ?? 0), y: source.y - (item.dy ?? 0), graphemeFrames };
+    const built = { text: unblanked(item.text), startFrame: item.startFrame, endFrame: item.endFrame, x: source.x + (item.dx ?? 0), y: source.y - (item.dy ?? 0), graphemeFrames };
     return place(built, source, speaker);
   };
   const keyed = [];
@@ -312,7 +315,7 @@ export function applyEdits(plan, edits) {
       return;
     }
     let { text, speaker = null, x, y } = title;
-    if (edit?.newText) text = edit.newText;
+    if (edit?.newText) text = unblanked(edit.newText);
     if (edit?.newSpeaker && edit.newSpeaker !== speaker && lanes.has(edit.newSpeaker)) {
       speaker = edit.newSpeaker;
       x = lanes.get(speaker);
