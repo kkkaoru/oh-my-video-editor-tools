@@ -7,6 +7,7 @@ supplies and binds an independently observed Motion line advance for this font.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -30,6 +31,8 @@ MAX_BATCH_UNITS = 4096
 # batch stays under the native 16-megapixel budget with margin.
 MAX_BATCH_PIXELS = 12_000_000
 MAX_RESPONSE_BYTES = 1_048_576
+# The native renderer's deterministic per-line refusal (its bounds exceed 16 384 px).
+UNMEASURABLE_REFUSAL = "Unavailable: Native caption renderer returned invalid bounds"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +86,7 @@ class NativeCaptionLayout:
         height: float,
         evidence: tuple[Path, ...],
         expected_point_size: float | None = None,
+        store: Path | None = None,
         execute: Callable[[tuple[str, ...], Path, int], None] = execute_command,
     ) -> None:
         if any(
@@ -104,9 +108,11 @@ class NativeCaptionLayout:
         self.expected_point_size = expected_point_size
         self._execute = execute
         self._cache: dict[str, tuple[float, float]] = {}
+        self._unmeasurable: set[str] = set()
         self._batch = 0
         sources = (self.executable, Path(__file__), Path(caption_linguistics.__file__), *evidence)
         self._inputs = {str(path.resolve()): file_digest(path) for path in sources}
+        self._store = None if store is None else self._prepare_store(store)
         self.directory.mkdir(mode=0o700)
         self._save(
             self.directory / "inputs.json",
@@ -125,6 +131,66 @@ class NativeCaptionLayout:
         with path.open("x", encoding="utf-8") as stream:
             os.fchmod(stream.fileno(), 0o600)
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)
+
+    def _prepare_store(self, store: Path) -> Path:
+        """Open the reusable measurement store; its identity covers style, region and inputs.
+
+        A changed style, region, producer or calibration yields a different identity, so
+        measurements of older code or fonts are never reused for a new layout.
+        """
+        if store.absolute() != store or store.is_symlink():
+            raise ReplayError("Native measurement store must be an absolute, real directory")
+        identity = hashlib.sha256(
+            json.dumps(
+                {
+                    "style": asdict(self.style),
+                    "pointSize": self.expected_point_size,
+                    "width": self.width,
+                    "height": self.height,
+                    "inputs": self._inputs,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        directory = store / identity[:16]
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.resolve() != directory:
+            raise ReplayError("Native measurement store must not traverse symlinks")
+        return directory
+
+    def _entry(self, text: str) -> Path | None:
+        if self._store is None:
+            return None
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+        return self._store / f"{digest}.json"
+
+    def _reuse(self, text: str) -> bool:
+        """Load one pinned glyph measurement from the store instead of measuring it again."""
+        path = self._entry(text)
+        if path is None or path.is_symlink() or not path.is_file():
+            return False
+        digest = file_digest(path)
+        data = record(json.loads(path.read_text(encoding="utf-8")))
+        width, height = _positive(data.get("width")), _positive(data.get("height"))
+        if data.get("version") != 1 or data.get("text") != text:
+            raise ReplayError("Native measurement store entry does not match its text")
+        self._cache[text] = (width, height)
+        self._inputs[str(path)] = digest
+        return True
+
+    def _keep(self, text: str, size: tuple[float, float]) -> None:
+        """Publish one measurement so later runs reuse it instead of measuring again."""
+        path = self._entry(text)
+        if path is None:
+            return
+        value = {"version": 1, "text": text, "width": size[0], "height": size[1]}
+        if path.exists():
+            if path.is_symlink() or record(json.loads(path.read_text(encoding="utf-8"))) != value:
+                raise ReplayError("Native measurement store entry changed")
+        else:
+            self._save(path, value)
+        self._inputs[str(path)] = file_digest(path)
 
     def verify_inputs(self) -> dict[str, str]:
         if any(file_digest(Path(path)) != digest for path, digest in self._inputs.items()):
@@ -147,14 +213,20 @@ class NativeCaptionLayout:
         )
         request_hash = file_digest(request)
         command = (str(self.executable), "measure-media", "caption_text_measure", str(request))
-        try:
-            self._execute(command, response, 60)
-        except StageError:
-            # The tool can abort in exit()'s stdio flush after writing its answer (an
-            # os_unfair_lock race seen twice in thousands of batches). A crashed run is never
-            # used: keep its output as evidence and measure the batch once more.
-            response.rename(stem.with_suffix(".crashed.json"))
-            self._execute(command, response, 60)
+        for attempt in (0, 1):
+            try:
+                self._execute(command, response, 60)
+                break
+            except StageError:
+                if self._refused(response):
+                    self._unmeasurable.update(texts)
+                    return
+                if attempt:
+                    raise
+                # The tool can abort in exit()'s stdio flush after writing its answer (an
+                # os_unfair_lock race seen twice in thousands of batches). A crashed run is
+                # never used: keep its output as evidence and measure the batch once more.
+                response.rename(stem.with_suffix(".crashed.json"))
         if file_digest(request) != request_hash:
             raise ReplayError("Native caption measurement request changed during execution")
         if response.is_symlink() or not 0 < response.stat().st_size <= MAX_RESPONSE_BYTES:
@@ -190,10 +262,32 @@ class NativeCaptionLayout:
         self._inputs[str(request)] = request_hash
         self._inputs[str(response)] = file_digest(response)
         self._cache.update(measured)
+        for text, size in measured.items():
+            self._keep(text, size)
+
+    @staticmethod
+    def _refused(response: Path) -> bool:
+        """Whether the tool refused these lines as wider than its renderer bound.
+
+        Such a line can never fit the display region, so the measurement is recorded as
+        unmeasurable instead of stopping the layout: every candidate that needs it is then
+        rejected by the fit, which still has the splits and pages that do fit.
+        """
+        try:
+            return response.read_text(encoding="utf-8").startswith(UNMEASURABLE_REFUSAL)
+        except (OSError, UnicodeDecodeError):
+            return False
 
     def prepare_lines(self, texts: Iterable[str]) -> None:
         """Batch uncached single-line candidates without changing native limits."""
-        pending = tuple(text for text in dict.fromkeys(texts) if text not in self._cache)
+        requested = tuple(dict.fromkeys(texts))
+        pending = tuple(
+            text
+            for text in requested
+            if text not in self._cache and text not in self._unmeasurable and not self._reuse(text)
+        )
+        if len(self._cache) + len(pending) > MAX_CACHE:
+            self._evict(requested, len(self._cache) + len(pending) - MAX_CACHE)
         if len(self._cache) + len(pending) > MAX_CACHE:
             raise ReplayError("Native caption measurement cache budget exceeded")
         batch: list[str] = []
@@ -216,6 +310,22 @@ class NativeCaptionLayout:
         if batch:
             self._request(tuple(batch))
 
+    def _evict(self, requested: tuple[str, ...], excess: int) -> None:
+        """Drop the oldest measurements; every one is already published in the store.
+
+        A dense segment measures more distinct candidate lines than the in-memory budget, and
+        refusing there stopped a caption plan that had nothing wrong with it. The store holds
+        each measurement, so eviction keeps the memory bound without losing reuse: a dropped
+        line is reloaded by ``_reuse`` instead of being measured again.
+        """
+        protected = set(requested)
+        for text in tuple(self._cache):
+            if excess <= 0:
+                return
+            if text not in protected:
+                del self._cache[text]
+                excess -= 1
+
     def _pixel_bound(self, units: int) -> float:
         """An upper estimate of one text's measured width x height in native pixels."""
         size, padding = self.style.ass_font_size, 2 * (self.style.border + self.style.rim)
@@ -226,6 +336,8 @@ class NativeCaptionLayout:
         if not 1 <= len(lines) <= 3:
             raise ReplayError("Measured captions require one to three lines")
         self.prepare_lines(lines)
+        if any(line in self._unmeasurable for line in lines):
+            return 0.0, 0.0
         sizes = [self._cache[line] for line in lines]
         return max(size[0] for size in sizes), max(size[1] for size in sizes) + (
             len(lines) - 1

@@ -154,8 +154,12 @@ def test_batch_resource_bound_and_cache_limit(
     layout.prepare_lines(("h", "i"))
     assert len(tuple(layout.directory.glob("*.response.json"))) == 7
     monkeypatch.setattr(caption_native_layout, "MAX_CACHE", 2)
+    # A budget smaller than the working set evicts the oldest lines instead of failing.
+    assert layout.measure("new")[0] > 0
+    assert layout.measure("a" * 100)[0] > 0
+    assert len(layout._cache) <= 2
     with pytest.raises(ReplayError, match="cache budget"):
-        layout.measure("new")
+        layout.prepare_lines(("p", "q", "r"))
 
 
 def test_changed_bound_input_stops_publication(layout: NativeCaptionLayout) -> None:
@@ -363,3 +367,37 @@ def test_a_crashed_measurement_is_kept_aside_and_measured_once_more(
     monkeypatch.setattr(layout, "_execute", always)
     with pytest.raises(StageError):
         layout.measure("cd")
+
+
+def test_dense_working_set_evicts_into_the_store_instead_of_refusing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        caption_linguistics, "_atomic_ends", lambda text: frozenset(range(1, len(text) + 1))
+    )
+    monkeypatch.setattr(caption_linguistics, "semantic_break", lambda previous, following: False)
+    executable, evidence = tmp_path / "native", tmp_path / "calibration.json"
+    executable.write_bytes(b"synthetic native binary")
+    evidence.write_text('{"synthetic":true}', encoding="utf-8")
+    dense = NativeCaptionLayout(
+        executable=executable,
+        directory=tmp_path / "metrics",
+        evidence=(evidence,),
+        style=NativeCaptionStyle("Synthetic", 10, 1, 0.5, 14),
+        width=24,
+        height=26,
+        store=tmp_path / "store",
+        execute=fake_native,
+    )
+    monkeypatch.setattr(caption_native_layout, "MAX_CACHE", 3)
+    texts = tuple(f"line{index:02d}" for index in range(12))
+    # A dense segment measures far more distinct lines than the in-memory budget. Refusing
+    # there stopped a caption plan that had nothing wrong with it, so evict into the store.
+    for text in texts:
+        assert dense.measure(text)[0] > 0
+    assert len(dense._cache) <= 3
+    responses = len(tuple(dense.directory.glob("*.response.json")))
+    for text in texts:
+        assert dense.measure(text)[0] > 0
+    # Evicted lines come back from the store, so no second native measurement happens.
+    assert len(tuple(dense.directory.glob("*.response.json"))) == responses

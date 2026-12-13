@@ -116,6 +116,8 @@ class CachedCaptionLayout:
             raise ReplayError("Caption measurement requires one to three lines")
         self.prepare_lines(lines)
         sizes = tuple(self._cache[line] for line in lines)
+        if any(size == (0.0, 0.0) for size in sizes):
+            return 0.0, 0.0
         return max(size[0] for size in sizes), max(size[1] for size in sizes) + (
             len(lines) - 1
         ) * self.native.style.motion_line_advance

@@ -27,6 +27,15 @@ def test_reuse_native_bounds_and_measure_only_new_text(exact: NativeCaptionLayou
         wrapped.verify_inputs()
 
 
+def test_unmeasurable_line_makes_the_whole_candidate_unmeasurable(
+    exact: NativeCaptionLayout,
+) -> None:
+    """A refused line must not combine with a measured one into (0, line advance)."""
+    wrapped = cache.CachedCaptionLayout(exact)
+    wrapped._cache.update({"wide": (0.0, 0.0), "ok": (24.0, 12.0)})
+    assert wrapped.measure("wide\nok") == (0.0, 0.0)
+
+
 @pytest.mark.parametrize("change", ["missing", "style", "text", "width", "size", "empty"])
 def test_invalid_cache_refused(exact: NativeCaptionLayout, change: str) -> None:
     exact.measure("ab")
