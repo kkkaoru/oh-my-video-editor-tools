@@ -205,6 +205,24 @@ struct TranscriptViewerApp: App {
                 exit(await SelfCheck.captionBatchCheck(movie: movie))
             }
         }
+        // `--self-check-caption-drawn MOVIE [SECONDS] [COLOUR]`: the window the app really shows
+        // draws the plan's captions over the picture, and a colour chosen then reaches them
+        // (user, 2026-12-12).
+        if let check = SelfCheck.captionDrawnRequest(arguments) {
+            Task { @MainActor in
+                exit(
+                    await SelfCheck.captionDrawnCheck(
+                        movie: check.movie, seconds: check.seconds, colour: check.colour,
+                        session: session))
+            }
+        }
+        // `--self-check-caption-all MOVIE`: every caption of the delivery is drawn by the Viewer
+        // in the delivery's style, not just the one at a given second (user, 2026-12-13).
+        if let movie = SelfCheck.captionAllRequest(arguments) {
+            Task { @MainActor in
+                exit(await SelfCheck.captionAllCheck(movie: movie))
+            }
+        }
         // `--self-check-caption-edits MOVIE [SRT]`: every saved caption edit (new text, new
         // speaker, a split, a removal) must be in the captions the Viewer draws and in the SRT
         // given (user, 2026-11-24: Group 2's edits were not reflected in the Viewer).

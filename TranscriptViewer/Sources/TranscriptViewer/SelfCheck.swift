@@ -1715,6 +1715,278 @@ enum SelfCheck {
         return 0
     }
 
+    static func captionDrawnRequest(_ arguments: [String]) -> (movie: URL, seconds: Double, colour: String?)?
+    {
+        guard let flag = arguments.firstIndex(of: "--self-check-caption-drawn"),
+            arguments.indices.contains(flag + 1), !arguments[flag + 1].isEmpty
+        else { return nil }
+        let seconds = arguments.indices.contains(flag + 2) ? Double(arguments[flag + 2]) ?? 0 : 0
+        let colour = arguments.indices.contains(flag + 3) ? arguments[flag + 3] : ""
+        return (
+            URL(fileURLWithPath: arguments[flag + 1]), seconds,
+            colour.isEmpty ? nil : colour.uppercased()
+        )
+    }
+
+    /// `--self-check-caption-drawn MOVIE [SECONDS]`: the window the app really shows puts the
+    /// plan's caption bitmaps over the picture while the movie plays, and a PNG of that window is
+    /// kept as the evidence — a plan the Viewer reads but never draws looked exactly like a
+    /// delivery with no captions (user, 2026-12-12).
+    static func captionDrawnCheck(
+        movie: URL, seconds: Double, colour: String? = nil, session: PlaybackSession
+    ) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        session.videos = [
+            VideoTranscript(
+                title: movie.deletingPathExtension().lastPathComponent, movieURL: movie,
+                transcriptURL: movie, cues: [])
+        ]
+        session.selectedVideoID = movie
+        session.openSelection()
+        session.detailTab = .export
+        guard let plan = await wait(60, { session.captions.overlaySettings.plan }) else {
+            print("self-check-caption-drawn FAIL the plan never reached the player")
+            return 2
+        }
+        let rate = Double(max(plan.rate, 1))
+        // The seconds asked for, else the middle of the plan's first caption.
+        let at =
+            seconds > 0
+            ? seconds
+            : (Double(
+                plan.titles.first.map { $0.startFrame + ($0.endFrame - $0.startFrame) / 2 } ?? 0)
+                / rate)
+        let frame = Int((at * rate).rounded(.down))
+        let expected = plan.titles.filter { $0.startFrame <= frame && frame < $0.endFrame }
+            .map(\.text).joined()
+        guard
+            let window = await wait(30, {
+                // Not `isVisible`: launched from a shell the window is built but never shown, and
+                // the check still has to measure what it draws (2026-12-13).
+                NSApp.windows.first { $0.contentView != nil }
+            })
+        else {
+            print("self-check-caption-drawn FAIL no window appeared")
+            return 3
+        }
+        window.setContentSize(NSSize(width: 1_100, height: 900))
+        guard let overlay = captionOverlay(in: window) else {
+            print("self-check-caption-drawn FAIL the window has no caption overlay")
+            return 4
+        }
+        // Paused on the frame first: playing on to it left the kept PNG in a gap between two
+        // captions, which read as captions never drawn (2026-12-12). The seek alone makes the
+        // overlay's time observer paint, so no playback is needed.
+        session.player.pause()
+        await session.player.seek(
+            to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero,
+            toleranceAfter: .zero)
+        _ = await wait(5) { abs(session.player.currentTime().seconds - at) < 0.1 }
+        _ = await wait(3) { !overlay.images.isEmpty }
+        var failures = 0
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            if !ok { failures += 1 }
+            print("self-check-caption-drawn \(ok ? "PASS" : "FAIL") \(name) \(detail)")
+        }
+        report(
+            "shown", overlay.settings.showsCaptions,
+            "seconds=\(at) frame=\(frame) shown=\(overlay.settings.showsCaptions)"
+                + " placed=\(overlay.settings.plan?.titles.count ?? 0)")
+        report("words", !expected.isEmpty, "expected=\"\(expected)\"")
+        let drawn = overlay.images.count
+        report("bitmaps", drawn > 0, "images=\(drawn)")
+        // The bitmap existing is not the bitmap being on screen: a zero-size view or a missing
+        // video rect places it where nobody can see it.
+        let layerFrames = overlay.placed.map { NSStringFromRect($0.layer.frame) }
+        let onScreen = overlay.placed.contains {
+            $0.layer.superlayer != nil && !$0.layer.frame.isEmpty
+                && !$0.layer.isHidden && $0.layer.opacity > 0
+        }
+        report(
+            "geometry", onScreen,
+            "view=\(NSStringFromRect(overlay.bounds)) video=\(overlay.videoRectDescription)"
+                + " frames=\(layerFrames)")
+        // A colour chosen while the movie stays open must reach the drawn bitmap at this very
+        // frame, not only after reopening it (user, 2026-12-12: the style could not be changed
+        // after 2:02:06.152 of youtube-FDBz5R8uqpk).
+        if let colour {
+            let png = { (image: CGImage?) in
+                image.flatMap {
+                    NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:])
+                }
+            }
+            let before = png(overlay.images.first)
+            session.captions.topColour = colour
+            let changed = await wait(10) {
+                overlay.settings.fill?.top == colour && png(overlay.images.first) != before
+            }
+            report(
+                "colour", changed,
+                "asked=\(colour) fill=\(overlay.settings.fill?.top ?? "nil")"
+                    + " top=\(session.captions.top) images=\(overlay.images.count)")
+            if let checkout = BGMLibraryModel.checkout {
+                let folder = checkout.appending(
+                    path: "edits/work/caption-drawn", directoryHint: .isDirectory)
+                _ = try? DebugCapture.capture([window], into: folder)
+                print("self-check-caption-drawn colourShot \(folder.path(percentEncoded: false))")
+            }
+        }
+        if let checkout = BGMLibraryModel.checkout {
+            let folder = checkout.appending(
+                path: "edits/work/caption-drawn", directoryHint: .isDirectory)
+            _ = try? DebugCapture.capture([window], into: folder)
+            print("self-check-caption-drawn shot \(folder.path(percentEncoded: false))")
+        }
+        print("self-check-caption-drawn \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
+        return failures == 0 ? 0 : 1
+    }
+
+    /// The player's live caption overlay anywhere in `window`'s views.
+    private static func captionOverlay(in window: NSWindow) -> CaptionOverlayView? {
+        func find(_ view: NSView) -> CaptionOverlayView? {
+            if let overlay = view as? CaptionOverlayView { return overlay }
+            for child in view.subviews {
+                if let overlay = find(child) { return overlay }
+            }
+            return nil
+        }
+        return window.contentView.flatMap(find)
+    }
+
+    static func captionAllRequest(_ arguments: [String]) -> URL? {
+        guard let flag = arguments.firstIndex(of: "--self-check-caption-all"),
+            arguments.indices.contains(flag + 1), !arguments[flag + 1].isEmpty
+        else { return nil }
+        return URL(fileURLWithPath: arguments[flag + 1])
+    }
+
+    /// `--self-check-caption-all MOVIE`: *every* caption the delivery has is drawn by the Viewer,
+    /// in the delivery's own style — not one frame of it (user, 2026-12-13: all subtitles, in the
+    /// style of the review movie). Each title is drawn at its own middle frame, and the captions
+    /// the player is given must be the delivery's, title for title, in the preset's style.
+    static func captionAllCheck(movie: URL) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let delivery: CaptionPlan
+        do {
+            delivery = try CaptionPlan.decode(
+                Data(contentsOf: DeliveryCaptions.planURL(for: movie)))
+        } catch {
+            print(
+                "self-check-caption-all FAIL no readable plan beside "
+                    + "\(movie.lastPathComponent): \(error)")
+            return 2
+        }
+        var failures = 0
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            if !ok { failures += 1 }
+            print("self-check-caption-all \(ok ? "PASS" : "FAIL") \(name) \(detail)")
+        }
+        let model = CaptionsModel()
+        model.open(movie)
+        for _ in 0..<240 where model.captions == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        if let issue = model.placementIssue {
+            report("placed", false, "the Viewer cannot place the captions: \(issue)")
+        }
+        let settings = model.overlaySettings
+        guard let drawnPlan = settings.plan else {
+            print("self-check-caption-all FAIL the player is given no captions")
+            return 3
+        }
+        report("shown", settings.showsCaptions, "showsCaptions=\(settings.showsCaptions)")
+        // The delivery's style is the movie's stored preset; a plan drawn in style 20 instead is
+        // the captions the user said do not match the delivery.
+        let preset = try? SubtitlePresetStore.load(beside: movie)
+        if let preset {
+            // The plan's own face, by the same rule the player draws with, so a delivery whose plan
+            // wrapped at 82.96 is not reported as a style mismatch for drawing at 82.96.
+            let wantStyle = preset.drawn(atPlanFace: drawnPlan.style.fontSize)
+            report(
+                "style", settings.style == wantStyle,
+                "preset=\(preset.preset) fontSize=\(settings.style?.fontSize ?? -1)"
+                    + "/\(wantStyle.fontSize) catalog=\(preset.style.fontSize)"
+                    + " plan=\(drawnPlan.style.fontSize)")
+            // No fill is the preset's own gradient: the style carries the same two colours, and
+            // that is what is drawn.
+            let want = preset.colours
+            let fill = settings.fill
+            let top = fill?.top ?? settings.style?.gradientTop
+            let bottom = fill?.bottom ?? settings.style?.gradientBottom
+            report(
+                "colour", top == want.top && bottom == want.bottom,
+                "fill=\(top ?? "nil")/\(bottom ?? "nil") want=\(want.top)/\(want.bottom)"
+                    + " override=\(fill != nil)")
+        }
+        // Every title, in order and unchanged: a caption lost while the plan is placed is a
+        // stretch of the movie with no subtitles. The saved caption edits change the titles on
+        // purpose (a merge, a split, a removal), so they are applied first.
+        let edits = (try? CaptionEdits.load(beside: movie)) ?? .init()
+        let want: [MotionCaptionTitle]
+        do {
+            want = try edits.applied(to: delivery).titles
+        } catch {
+            print("self-check-caption-all FAIL the saved caption edits do not apply: \(error)")
+            return 5
+        }
+        let got = drawnPlan.titles
+        let same = want.count == got.count && zip(want, got).allSatisfy {
+            $0.text == $1.text && $0.startFrame == $1.startFrame && $0.endFrame == $1.endFrame
+        }
+        report("titles", same, "drawn=\(got.count) delivery=\(want.count)")
+        guard same else {
+            let missing = want.filter { title in
+                !got.contains {
+                    $0.text == title.text && $0.startFrame == title.startFrame
+                }
+            }.prefix(5)
+            for title in missing {
+                print(
+                    "self-check-caption-all missing \(stamp(title.startFrame, rate: delivery.rate))"
+                        + " \"\(title.text)\"")
+            }
+            print("self-check-caption-all FAIL failures=\(failures)")
+            return 1
+        }
+        // Each title drawn on its own: an image at its middle frame, of the plan's size class.
+        var overlay: CaptionOverlay
+        do {
+            overlay = try CaptionOverlay(
+                plan: drawnPlan, style: settings.style, fill: settings.fill,
+                shadow: settings.shadow, speakerFills: settings.speakerFills)
+        } catch {
+            print("self-check-caption-all FAIL the captions cannot be drawn: \(error)")
+            return 4
+        }
+        let rate = Double(max(drawnPlan.rate, 1))
+        var blank: [String] = []
+        // 6553 titles are drawn on the main actor: yielding between batches keeps the app's own
+        // stall watchdog quiet, which is what a frozen window would be reported as (2026-12-13).
+        for (index, title) in want.enumerated() {
+            if index % 200 == 0 { try? await Task.sleep(for: .milliseconds(1)) }
+            let frame = title.startFrame + (title.endFrame - title.startFrame) / 2
+            guard let layers = try? overlay.layers(at: frame), !layers.isEmpty,
+                layers.allSatisfy({ $0.image.width > 0 && $0.image.height > 0 })
+            else {
+                if blank.count < 20 {
+                    blank.append(
+                        "\(stamp(frame, rate: drawnPlan.rate)) \"\(title.text)\"")
+                }
+                continue
+            }
+        }
+        for line in blank { print("self-check-caption-all blank \(line)") }
+        report("drawn", blank.isEmpty, "titles=\(want.count) blank=\(blank.count) rate=\(Int(rate))")
+        print("self-check-caption-all \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
+        return failures == 0 ? 0 : 1
+    }
+
+    /// `frame` as the delivery's clock, `mm:ss.mmm`.
+    private static func stamp(_ frame: Int, rate: Int) -> String {
+        let ms = Int((Double(frame) / Double(max(rate, 1)) * 1000).rounded())
+        return String(format: "%02d:%02d.%03d", ms / 60000, ms / 1000 % 60, ms % 1000)
+    }
+
     static func captionEditsRequest(_ arguments: [String]) -> (movie: URL, srt: URL?)? {
         guard let flag = arguments.firstIndex(of: "--self-check-caption-edits") else { return nil }
         let path = arguments.indices.contains(flag + 1) ? arguments[flag + 1] : ""

@@ -289,6 +289,11 @@ final class CaptionOverlayView: NSView {
         }
     }
 
+    /// `videoRect()` for a self-check's report.
+    var videoRectDescription: String {
+        videoRect().map(NSStringFromRect) ?? "none"
+    }
+
     private func frame(of rect: CGRect, in video: CGRect) -> CGRect {
         let canvas = settings.plan.map { CGSize(width: $0.width, height: $0.height) } ?? video.size
         return CaptionGeometry.frame(of: rect, canvas: canvas, in: video, flipped: isFlipped)
