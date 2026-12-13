@@ -49,7 +49,14 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from replay import asr_decode_patches, caption_io, caption_linguistics, parakeet_asr
+from replay import (
+    asr_decode_patches,
+    caption_io,
+    caption_linguistics,
+    cohere_asr,
+    local_asr,
+    parakeet_asr,
+)
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.replay_transcription_plan import mono_command
@@ -775,9 +782,123 @@ def publish_parakeet(
     return summary
 
 
+COHERE_UTTERANCE_GAP = 0.5
+COHERE_MIN_WORD_SECONDS = 0.01
+COHERE_TIMEOUT_SECONDS = 7200
+
+
+def cohere_labels(payload: Mapping[str, object], rate: int = RATE) -> list[dict[str, object]]:
+    """Convert ``cohere_asr`` word spans into monotonic pipeline labels grouped at pauses."""
+    words = cohere_asr.words_of(payload)
+    rows: list[dict[str, object]] = []
+    chunk_name = "000000000000"
+    index = 0
+    prev_start = 0.0
+    prev_end: float | None = None
+    for item in words:
+        text = str(item["word"]).strip()
+        if not text:
+            continue
+        start = max(0.0, float(str(item["start"])))
+        end = max(start + COHERE_MIN_WORD_SECONDS, float(str(item["end"])))
+        if prev_end is None or start - prev_end >= COHERE_UTTERANCE_GAP:
+            chunk_name = f"{round(start * rate):012d}"
+            index = 0
+        if start < prev_start:
+            start = prev_start
+            end = max(end, start + COHERE_MIN_WORD_SECONDS)
+        rows.append(
+            {
+                "text": text,
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "provenance": f"{chunk_name}:{index}",
+            }
+        )
+        prev_start = start
+        prev_end = end
+        index += 1
+    return rows
+
+
+def publish_cohere(
+    audio: Path,
+    model: Path,
+    work: Path,
+    labels_path: Path,
+    manifest: Path,
+    *,
+    cohere_python: Path = local_asr.COHERE_PYTHON,
+    cohere_model: Path = local_asr.COHERE_MODEL,
+) -> dict[str, object]:
+    """The same manifest and bound labels, recognized by the pinned Cohere transcribe 2.0 model."""
+    if labels_path.exists() or manifest.exists():
+        raise ReplayError("Refusing to overwrite recognition labels or their manifest")
+    if not cohere_python.is_file():
+        raise ReplayError(f"Cohere python environment missing: {cohere_python}")
+    if not cohere_model.is_dir():
+        raise ReplayError(f"Cohere model directory missing: {cohere_model}")
+    scratch = work / "cohere"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+    srt_path = scratch / "cohere.srt"
+    words_path = scratch / "cohere.words.json"
+    log_path = scratch / "cohere.log"
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
+    env = {**os.environ, "PYTHONPATH": src_root}
+    command = [
+        str(cohere_python),
+        "-B",
+        "-m",
+        "replay.cohere_asr",
+        str(audio),
+        str(srt_path),
+        "--model",
+        str(cohere_model),
+        "--json",
+        str(words_path),
+    ]
+    with log_path.open("wb") as stream:
+        finished = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            timeout=COHERE_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    if finished.returncode != 0 or not words_path.is_file():
+        raise ReplayError(f"Cohere recognition failed ({finished.returncode}): see {log_path}")
+    payload = record(json.loads(words_path.read_text(encoding="utf-8")))
+    rows = cohere_labels(payload)
+    segments = payload.get("segments")
+    failures = payload.get("failures")
+    summary: dict[str, object] = {
+        "version": 1,
+        "method": "cohere-transcribe-2.0",
+        "engine": local_asr.COHERE,
+        "nativeWordClocks": True,
+        "words": len(rows),
+        "segments": len(segments) if isinstance(segments, list) else 0,
+        "failures": len(failures) if isinstance(failures, list) else 0,
+        "wallSeconds": payload.get("seconds", 0.0),
+    }
+    weights = [
+        *sorted(path for path in cohere_model.iterdir() if path.is_file()),
+        Path(cohere_asr.__file__),
+    ]
+    bound(audio, weights, summary, rows, labels_path, manifest)
+    return summary
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("run", "worker", "publish", "publish-parakeet", "mono"))
+    parser.add_argument(
+        "mode",
+        choices=("run", "worker", "publish", "publish-parakeet", "publish-cohere", "mono"),
+    )
     parser.add_argument("audio", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
@@ -787,6 +908,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-context", action="store_true")
     parser.add_argument("--timing-binary", type=Path)
     parser.add_argument("--timing-model", type=Path)
+    parser.add_argument("--cohere-python", type=Path, default=local_asr.COHERE_PYTHON)
+    parser.add_argument("--cohere-model", type=Path, default=local_asr.COHERE_MODEL)
     args = parser.parse_args(argv)
     if args.mode == "worker":
         worker(args.audio, args.model)
@@ -802,6 +925,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.labels is None or args.manifest is None:
             raise ReplayError("publish needs labels and manifest paths")
         summary = publish(args.audio, args.model, args.output, args.labels, args.manifest)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    if args.mode == "publish-cohere":
+        if args.labels is None or args.manifest is None:
+            raise ReplayError("publish-cohere needs labels and manifest paths")
+        summary = publish_cohere(
+            args.audio,
+            args.model,
+            args.output,
+            args.labels,
+            args.manifest,
+            cohere_python=args.cohere_python,
+            cohere_model=args.cohere_model,
+        )
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     if args.mode == "publish-parakeet":

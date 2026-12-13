@@ -799,3 +799,101 @@ def test_parakeet_publication_binds_both_engines_weights(tmp_path: Path) -> None
     assert document["labels"], "the clock must supply the words parakeet dropped"
     assert all(str(row["provenance"]).startswith("whisper-fallback:") for row in document["labels"])
     assert document["parentSHA256"] == {str(manifest): file_digest(manifest)}
+
+
+def test_cohere_labels_group_utterances_and_clamp_spans() -> None:
+    payload = {
+        "words": [
+            {"word": "どうも、", "start": 1.0, "end": 1.4},
+            {"word": " ", "start": 1.4, "end": 1.45},
+            {"word": "カシスです。", "start": 1.35, "end": 1.35},
+            {"word": "よろしく。", "start": 2.5, "end": 3.0},
+        ]
+    }
+    rows = streams.cohere_labels(payload)
+    assert len(rows) == 3
+    assert rows[0]["provenance"] == "000000016000:0"
+    assert rows[1]["provenance"] == "000000016000:1"
+    assert float(str(rows[1]["start"])) >= float(str(rows[0]["start"]))
+    assert float(str(rows[1]["end"])) > float(str(rows[1]["start"]))
+    assert rows[2]["provenance"] == "000000040000:0"
+
+
+def test_cohere_publication_binds_model_weights_and_writes_native_clocks(tmp_path: Path) -> None:
+    audio = loud_wav(tmp_path / "mono.wav")
+    mlx_model = tmp_path / "mlx-model"
+    mlx_model.mkdir()
+    cohere_model = tmp_path / "cohere-model"
+    cohere_model.mkdir()
+    (cohere_model / "config.json").write_text("{}", encoding="utf-8")
+    (cohere_model / "model.safetensors").write_bytes(b"cohere-weights")
+
+    # Stub python script that mimics `python -B -m replay.cohere_asr ... --json <words>`
+    stub_py = tmp_path / "cohere-python"
+    stub_py.write_text(
+        "#!/bin/sh\n"
+        'out=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--json" ]; then out="$2"; shift 2; continue; fi\n'
+        "  shift\n"
+        "done\n"
+        "cat << 'EOF' > \"$out\"\n"
+        '{"seconds": 1.2, "segments": [{"start": 0.0, "end": 0.8, "text": "はい。"}], '
+        '"words": [{"word": "はい。", "start": 0.0, "end": 0.8}], "failures": []}\n'
+        "EOF\n",
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+
+    labels, manifest = tmp_path / "labels.json", tmp_path / "inputs.json"
+    summary = streams.publish_cohere(
+        audio,
+        mlx_model,
+        tmp_path / "work",
+        labels,
+        manifest,
+        cohere_python=stub_py,
+        cohere_model=cohere_model,
+    )
+    assert summary["engine"] == "cohere"
+    assert summary["nativeWordClocks"] is True
+    assert summary["words"] == 1
+    bound = {Path(key).name for key in json.loads(manifest.read_text(encoding="utf-8"))["inputs"]}
+    assert {"mono.wav", "config.json", "model.safetensors", "cohere_asr.py"} <= bound
+    document = json.loads(labels.read_text(encoding="utf-8"))
+    assert document["labels"] == [
+        {"text": "はい。", "start": 0.0, "end": 0.8, "provenance": "000000000000:0"}
+    ]
+    assert document["parentSHA256"] == {str(manifest): file_digest(manifest)}
+
+    with pytest.raises(ReplayError, match="Refusing to overwrite"):
+        streams.publish_cohere(
+            audio,
+            mlx_model,
+            tmp_path / "work",
+            labels,
+            manifest,
+            cohere_python=stub_py,
+            cohere_model=cohere_model,
+        )
+
+    # CLI publish-cohere mode exercises argument wiring too.
+    labels2, manifest2 = tmp_path / "labels2.json", tmp_path / "inputs2.json"
+    assert (
+        streams.main(
+            [
+                "publish-cohere",
+                str(audio),
+                str(mlx_model),
+                str(tmp_path / "work2"),
+                str(labels2),
+                str(manifest2),
+                "--cohere-python",
+                str(stub_py),
+                "--cohere-model",
+                str(cohere_model),
+            ]
+        )
+        == 0
+    )
+    assert labels2.is_file() and manifest2.is_file()

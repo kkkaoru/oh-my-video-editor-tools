@@ -17,8 +17,8 @@ Mac上で、アクセス権のある終了済みLIVE録画を直接ダウンロ�
 新しいMacでは、Homebrewを公式の https://brew.sh から導入してPATHを設定したあと、以下を実行します。Apple Silicon / IntelでHomebrewのインストール先を固定しない構成です。
 
 ```sh
-git clone https://github.com/kkkaoru/my-video-editor-tools.git
-cd my-video-editor-tools
+git clone https://github.com/kkkaoru/oh-my-video-editor-tools.git
+cd oh-my-video-editor-tools
 bash scripts/bootstrap.sh
 ```
 
@@ -420,7 +420,8 @@ Markdownを含めて使用禁止です。** 引き継ぎ文書、調査メモ、
 
 | 用途 | 形式・保存先の規約 | 状態 |
 | --- | --- | --- |
-| 使用する字幕ASR | MLX、`edits/models/mlx-whisper-large-v3/49e6aa286ad60c14352c404340ded53710378a11/` | `replay.local_asr` の既定モデル。指定された非Turboのlarge-v3。取得・実推論の検証は下記参照。 |
+| 使用する字幕ASR | MLX、`edits/models/cohere-transcribe-2.0/`（CohereLabs/cohere-transcribe-2.0、4.0GB）。別環境 `edits/.venv-cohere`（`mlx-audio>=0.6.10`）で動く | `replay.local_asr` と録画パイプラインの既定エンジン（2026-12-12 ユーザー指示）。単語時刻を入力PCM上で直接測る（`nativeWordClocks`）ため DTW の再計算をしない。ランタイム不在はエラーで止まり、他モデルへ暗黙に切り替えない。 |
+| 代替の字幕ASR（明示指定のみ） | MLX、`edits/models/mlx-whisper-large-v3/49e6aa286ad60c14352c404340ded53710378a11/` | `engine: whisper` を明示したときの非Turbo large-v3。既定ではない。取得・実推論の検証は下記参照。 |
 | 字幕の文字ごとの発話時刻（CTC強制アライメント） | PyTorch（`--extra ctc-alignment`、`edits/.venv-ctc-alignment`）、`edits/models/japanese-wav2vec2-large-rs35kh-2162c9ed/`（reazon-research/japanese-wav2vec2-large-rs35kh、commit `2162c9ed`、`model.safetensors` sha256 `cc0228df…7364`、`ACQUISITION-RECORD.json` 併置） | パイプラインの `onsets` 工程（`replay.speech_onsets`）で使用。起動時に設定・語彙・重みを取得記録のハッシュと照合し、MPSで約1分/1.5時間。語彙外・弱い音響支持の文字はASR時刻のまま。 |
 | 旧Python ASR | MLX、`edits/models/mlx-whisper-large-v3-turbo/model/` | 旧成果の再現用に保全。新しい字幕ASRの既定には使わない。 |
 | 投機的デコードのドラフト（評価用、本番では使わない） | MLX fp16、`edits/models/kotoba-whisper-v2.0-7eb57527/mlx-draft-decoder/`（kotoba-tech/kotoba-whisper-v2.0、commit `7eb57527`、Apache-2.0。2層デコーダのみ変換、`weights.safetensors` sha256 `fa69007e…f2c0`。`ACQUISITION-RECORD.json`・`CONVERSION-RECORD.json` 併置） | `replay.asr_speculative`（既定オフ、どこからも呼ばれない）。mlx 0.32.2・mlx-whisper 0.4.3 専用の厳密gemv Metalカーネルで、10分の検証で生JSONが通常デコードとバイト一致。ただし実測で通常デコード比0.6〜0.9倍（同期削減・行バッチ化後も推定上限はデコード部のみ約1.17倍）で、採用基準1.2倍に届かず採用しない。版不一致・自己テスト失敗時は通常デコードに戻る。 |

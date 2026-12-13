@@ -193,7 +193,7 @@ def test_source_change_retains_evidence(
     assert not (output / "validation.json").exists()
 
 
-def test_cli_defaults_to_pinned_full_large_v3(monkeypatch: MonkeyPatch) -> None:
+def test_whisper_engine_uses_the_pinned_full_large_v3(monkeypatch: MonkeyPatch) -> None:
     def transcribe(
         source: Path,
         *,
@@ -214,13 +214,111 @@ def test_cli_defaults_to_pinned_full_large_v3(monkeypatch: MonkeyPatch) -> None:
         return output / "raw-transcript.json"
 
     monkeypatch.setattr(local_asr, "transcribe_file", transcribe)
+    assert local_asr.main(["--engine", "whisper", "input.wav", "new-evidence"]) == 0
+
+
+def test_cohere_is_the_default_engine(monkeypatch: MonkeyPatch) -> None:
+    seen: list[tuple[str, Path | None, Path]] = []
+
+    def side(
+        source: Path, *, engine: str = local_asr.COHERE, model: Path | None = None, output: Path
+    ) -> Path:
+        seen.append((engine, model, output))
+        return output / "raw-transcript.json"
+
+    monkeypatch.setattr(local_asr, "side_transcribe", side)
     assert local_asr.main(["input.wav", "new-evidence"]) == 0
+    assert seen == [(local_asr.COHERE, None, Path("new-evidence"))]
+
+
+def test_cohere_words_are_kept_on_the_input_clock(
+    inputs: tuple[Path, Path, Path], monkeypatch: MonkeyPatch
+) -> None:
+    source, _model, output = inputs
+    model = output.parent / "cohere"
+    model.mkdir()
+
+    def child(command: tuple[str, ...], log: Path) -> None:
+        assert command[0] == str(local_asr.COHERE_PYTHON)
+        assert "replay.cohere_asr" in command
+        payload = {
+            "audio": "input.wav",
+            "words": [{"word": "よ", "start": 0.0, "end": 0.16}],
+            "segments": [{"start": 0.0, "end": 0.16, "text": "よ"}],
+            "failures": [],
+        }
+        (output / "cohere.words.json").write_text(json.dumps(payload), encoding="utf-8")
+        log.write_bytes(b"")
+
+    monkeypatch.setattr(local_asr, "_child", child)
+    raw = local_asr.side_transcribe(source, engine=local_asr.COHERE, model=model, output=output)
+    assert json.loads(raw.read_text(encoding="utf-8"))["words"] == [
+        {"word": "よ", "start": 0.0, "end": 0.16}
+    ]
+    saved = json.loads((output / "inputs.json").read_text(encoding="utf-8"))
+    assert saved["engine"] == "cohere"
+    assert saved["source_clock_projected"] is False
+    assert json.loads((output / "validation.json").read_text(encoding="utf-8"))["word_groups"] == 1
+
+
+def test_an_empty_side_recognition_is_not_silence(
+    inputs: tuple[Path, Path, Path], monkeypatch: MonkeyPatch
+) -> None:
+    source, _model, output = inputs
+    model = output.parent / "cohere"
+    model.mkdir()
+
+    def child(command: tuple[str, ...], log: Path) -> None:
+        payload = {"audio": "input.wav", "words": [], "segments": [], "failures": []}
+        (output / "cohere.words.json").write_text(json.dumps(payload), encoding="utf-8")
+        log.write_bytes(b"")
+
+    monkeypatch.setattr(local_asr, "_child", child)
+    with pytest.raises(ReplayError, match="absent speech"):
+        local_asr.side_transcribe(source, engine=local_asr.COHERE, model=model, output=output)
+    assert not (output / "validation.json").exists()
+
+
+def test_parakeet_keeps_its_whisper_shaped_words(
+    inputs: tuple[Path, Path, Path], monkeypatch: MonkeyPatch
+) -> None:
+    source, _model, output = inputs
+    model = output.parent / "parakeet"
+    model.mkdir()
+
+    def child(command: tuple[str, ...], log: Path) -> None:
+        assert "replay.parakeet_asr" in command
+        payload = {
+            "language": "ja",
+            "text": "合成",
+            "segments": [
+                {
+                    "start": 0.1,
+                    "end": 0.8,
+                    "text": "合成",
+                    "words": [{"word": "合成", "start": 0.1, "end": 0.8, "probability": 0.9}],
+                }
+            ],
+        }
+        (output / "raw-transcript.json").write_text(json.dumps(payload), encoding="utf-8")
+        log.write_bytes(b"")
+
+    monkeypatch.setattr(local_asr, "_child", child)
+    raw = local_asr.side_transcribe(source, engine=local_asr.PARAKEET, model=model, output=output)
+    assert json.loads((output / "validation.json").read_text(encoding="utf-8"))["word_groups"] == 1
+    assert raw.name == "raw-transcript.json"
+
+
+def test_an_unknown_side_engine_is_refused(inputs: tuple[Path, Path, Path]) -> None:
+    source, _model, output = inputs
+    with pytest.raises(ReplayError, match="Unknown side engine"):
+        local_asr.side_transcribe(source, engine="turbo", output=output)
 
 
 def test_cli_default_rejects_unverified_weights(inputs: tuple[Path, Path, Path]) -> None:
     source, model, output = inputs
     with pytest.raises(ReplayError, match="fingerprint mismatch"):
-        local_asr.main([str(source), str(output), "--model", str(model)])
+        local_asr.main([str(source), str(output), "--engine", "whisper", "--model", str(model)])
     assert not output.exists()
 
 
@@ -251,6 +349,8 @@ def test_cpu_cli_preserves_unreviewed_contract(
             [
                 str(source),
                 str(output),
+                "--engine",
+                "whisper",
                 "--model",
                 str(model),
                 "--device",
@@ -285,6 +385,8 @@ def test_cli(inputs: tuple[Path, Path, Path]) -> None:
             [
                 str(source),
                 str(output),
+                "--engine",
+                "whisper",
                 "--model",
                 str(model),
                 "--weights-sha256",

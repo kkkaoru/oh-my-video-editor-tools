@@ -38,6 +38,7 @@ def test_the_plan_is_pinned_and_stale_code_digests_are_refreshed(tmp_path: Path)
     config, plan, two = reference(tmp_path)
     output = tmp_path / "out.json"
     written = derived.derive(config, plan, output)
+    assert written["engine"] == "cohere"
     assert written["separationPlan"] == {"path": str(plan), "sha256": digest(b"plan")}
     assert written["timeouts"] == {"whole": 5}
     pinned = written["metalCodeInputs"]

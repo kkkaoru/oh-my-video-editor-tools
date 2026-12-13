@@ -891,11 +891,15 @@ acceptance and all delivery-stage checks remain required.
 ### Bounded local word recognition
 
 `python -m replay.local_asr INPUT.wav NEW_EVIDENCE_DIR` runs the already-installed
-MLX Whisper runtime (the locked `youtube` extra) on any prepared recording. From
-the checkout root, its default is the user-selected non-turbo
-`mlx-community/whisper-large-v3-mlx`, revision
-`49e6aa286ad60c14352c404340ded53710378a11`, under
-`edits/models/mlx-whisper-large-v3/<revision>/`, with pinned config/weights hashes.
+MLX runtime on any prepared recording. From the checkout root, its default is
+Cohere transcribe 2 (`edits/models/cohere-transcribe-2.0`, run through
+`edits/.venv-cohere` because it needs `mlx-audio>=0.6.10`; user instruction
+2026-12-12), which measures the word clocks on the input PCM itself. `--engine
+whisper` selects the earlier non-turbo `mlx-community/whisper-large-v3-mlx`,
+revision `49e6aa286ad60c14352c404340ded53710378a11`, under
+`edits/models/mlx-whisper-large-v3/<revision>/`, with pinned config/weights hashes;
+`--engine parakeet` selects the Japanese dialogue model. A missing default runtime
+stops with an error instead of falling back to another model.
 See README for those hashes and installation status. To reproduce an older model,
 explicitly supply `--model LOCAL_MODEL_DIR --weights-sha256 SHA256
 --config-sha256 SHA256`. It accepts exactly one local `weights.npz` or

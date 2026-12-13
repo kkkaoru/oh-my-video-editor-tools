@@ -23,16 +23,20 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+DEFAULT_ENGINE = "cohere"
+ENGINES = ("cohere", "parakeet", "turbo")
+
+
 def derive(
-    reference: Path, plan: Path, output: Path, *, engine: str = "parakeet"
+    reference: Path, plan: Path, output: Path, *, engine: str = DEFAULT_ENGINE
 ) -> dict[str, object]:
     """The reference config with `plan` pinned and every pinned code file's digest refreshed."""
     if output.exists() or output.is_symlink():
         raise ReplayError("Refusing to overwrite the output")
     if not plan.is_file() or not plan.is_absolute():
         raise ReplayError("The separation plan must be an existing absolute path")
-    if engine not in ("parakeet", "turbo"):
-        raise ReplayError("The recognition engine is parakeet or turbo")
+    if engine not in ENGINES:
+        raise ReplayError("The recognition engine is cohere, parakeet or turbo")
     loaded: object = json.loads(reference.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
         raise ReplayError("The reference config must be a JSON object")
@@ -60,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("reference", type=Path)
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--engine", default="parakeet", choices=("parakeet", "turbo"))
+    parser.add_argument("--engine", default=DEFAULT_ENGINE, choices=ENGINES)
     args = parser.parse_args(argv)
     derive(args.reference, args.plan, args.output, engine=args.engine)
     print(args.output)
