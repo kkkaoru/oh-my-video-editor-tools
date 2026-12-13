@@ -5,6 +5,7 @@ import Foundation
 import Testing
 
 @testable import TranscriptCore
+@testable import TranscriptViewer
 
 /// A delivery folder holding the shared synthetic plan (`tests/fixtures/caption-plan-v1.json`)
 /// beside `synthetic-review.mp4`, its text edited per test.
@@ -144,6 +145,45 @@ struct DeliveryCaptionsTests {
             try DeliveryCaptions.load(movie: fixture.movie, fontRoots: [missing]))
         #expect(absent.nameplate == nil)
         #expect(absent.nameplateIssue?.contains("SFNS.ttf がありません") == true)
+    }
+
+    /// A plan recording a restatement the caption audit accepted (user, 2026-12-12) carries a
+    /// key the Viewer must read, not reject: a stale build refused the whole plan, so the
+    /// delivery opened with no captions and no group could be made from it.
+    @Test func aPlanWithRestatementsLoads() throws {
+        let fixture = try CaptionPlanFixture([
+            (
+                "\"titles\":",
+                "\"restatements\": [{\"asr\": \"寝れるだけ寝れる\", \"text\": \"寝れるだけいい\", "
+                    + "\"startFrame\": 2410}],\n  \"titles\":"
+            )
+        ])
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let captions = try #require(try DeliveryCaptions.load(movie: fixture.movie))
+        #expect(captions.plan.titles.count == 3)
+        #expect(captions.plan.movie == fixture.movie.lastPathComponent)
+    }
+
+    /// The group panel's own グループを追加 on such a plan: the panel opens the movie, adds a
+    /// group and saves it beside the movie (user, 2026-12-12: a stale build's refusal of the
+    /// plan left the delivery with no captions, so no group could be made from it).
+    @MainActor
+    @Test func aGroupCanBeAddedOnAPlanWithRestatements() throws {
+        let fixture = try CaptionPlanFixture([
+            (
+                "\"titles\":",
+                "\"restatements\": [{\"asr\": \"寝れるだけ寝れる\", \"text\": \"寝れるだけいい\", "
+                    + "\"startFrame\": 2410}],\n  \"titles\":"
+            )
+        ])
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        model.open(fixture.movie)
+        #expect(try DeliveryCaptions.load(movie: fixture.movie) != nil)
+        model.ranges = [ExportRange(start: 0.5, end: 1.5)]
+        model.addGroup()
+        #expect(model.groups.count == 2)
+        #expect(LoopClipFiles.savedGroups(of: fixture.movie).count == 2)
     }
 
     @Test func aBurnedOrAbsentNameplateIsNotDrawn() throws {
