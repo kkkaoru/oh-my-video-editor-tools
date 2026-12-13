@@ -497,11 +497,17 @@ def test_a_launch_name_skips_a_name_whose_log_remains(tmp_path: Path) -> None:
     assert pipeline.launch_name(pipeline.Layout(tmp_path)) == "pipeline-v2"
 
 
-def test_too_many_launches_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_used_launch_names_are_set_aside_rather_than_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording that used every name still launches: its records move to ``launches/``."""
     monkeypatch.setattr(pipeline, "MAX_LAUNCHES", 1)
     (tmp_path / "pipeline-v1.launch").mkdir()
-    with pytest.raises(ReplayError, match="Too many"):
-        pipeline.launch_name(pipeline.Layout(tmp_path))
+    (tmp_path / "pipeline-v1.log").write_text("killed\n", encoding="utf-8")
+    assert pipeline.launch_name(pipeline.Layout(tmp_path)) == "pipeline-v1"
+    archived = list((tmp_path / pipeline.ARCHIVE).glob("*/pipeline-v1.*"))
+    assert sorted(path.suffix for path in archived) == [".launch", ".log"]
+    assert not (tmp_path / "pipeline-v1.log").exists()
 
 
 def test_the_cli_prepares_and_reports_failures(

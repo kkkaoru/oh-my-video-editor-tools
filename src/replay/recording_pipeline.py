@@ -136,6 +136,9 @@ DEPENDENCIES = {**steps.DEPENDENCIES, **captions.DEPENDENCIES}
 # never generates beside it.
 SCHEDULE = {
     **DEPENDENCIES,
+    # compose encodes paging's tempo audio (paging-v1/prepared/tempo/candidate.wav), so it must
+    # wait for paging to finish without adding paging to compose's receipt inputs.
+    "compose": (*DEPENDENCIES["compose"], "paging"),
     # The YouTube encode comes first, then the summary and the clips (user, 2026-11-03).
     "summarize": (*DEPENDENCIES["summarize"], "youtube-encode"),
     "summary": (*DEPENDENCIES["summary"], "summarize"),
