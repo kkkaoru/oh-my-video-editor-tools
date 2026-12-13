@@ -388,13 +388,15 @@ class WaitNotice:
         self.descriptor = None
 
 
-def reserved(directory: Path) -> int:
-    """Bytes reserved by live jobs on this machine."""
+def reserved(directory: Path, *, excluding: str | None = None) -> int:
+    """Bytes reserved by live jobs on this machine, other than the ``excluding`` marker."""
     held = directory / "held"
     if not held.is_dir():
         return 0
     total = 0
     for marker in held.iterdir():
+        if marker.name == excluding:
+            continue
         found = MARKER.match(marker.name)
         if found and _live(marker):
             total += int(found["bytes"])
@@ -414,8 +416,14 @@ class Reservation:
         self.descriptor: int | None = None
 
     def try_reserve(self, current: Settings, measure: Pressure | None = None) -> bool:
+        if self.descriptor is not None:
+            # Already admitted: re-locking its own marker would block this process on itself.
+            return True
         with _ledger(self.directory):
-            held = reserved(self.directory)
+            # The caller's own marker is not someone else's memory: counting it made a job that
+            # already held its reservation refuse itself forever (12-05's clips held 51.0 GiB
+            # against a 38.0 GiB budget and waited 20 min, blocking every other stage).
+            held = reserved(self.directory, excluding=self.name)
             # An over-budget stage needs the whole machine; while it waits, a new small job would
             # refill the ledger between its polls and starve it (2026-11-23).
             if self.size <= current.budget and pending(self.directory):

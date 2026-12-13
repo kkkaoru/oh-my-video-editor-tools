@@ -133,6 +133,18 @@ def test_a_lone_job_over_the_budget_starts_once_most_of_it_is_free(tmp_path: Pat
     clips.release()
 
 
+def test_a_job_holding_its_own_reservation_is_not_refused_by_it(tmp_path: Path) -> None:
+    settings = current(tmp_path)  # a 38 GiB budget
+    clips = admission.Reservation(tmp_path, "clips", "1", 30 * GIB)
+    assert clips.try_reserve(settings, lambda: NORMAL) is True
+    assert admission.reserved(tmp_path) == 30 * GIB
+    # A second admission from the same job is refused only by others: its own 30 GiB is its own.
+    assert clips.try_reserve(settings, lambda: NORMAL) is True
+    other = admission.Reservation(tmp_path, "clips", "2", 20 * GIB)
+    assert other.try_reserve(settings, lambda: NORMAL) is False  # 30 + 20 is over the budget
+    clips.release()
+
+
 def test_low_free_memory_or_pressure_stops_a_second_job(tmp_path: Path) -> None:
     settings = current(tmp_path)
     first = admission.Reservation(tmp_path, "asr", "1", GIB)
