@@ -362,7 +362,8 @@ final class CaptionEditDraft: Identifiable {
 
     static func trimmed(_ piece: CaptionEdits.Piece) -> CaptionEdits.Piece {
         var piece = piece
-        piece.text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        piece.text = CaptionEdits.unblanked(
+            piece.text.trimmingCharacters(in: .whitespacesAndNewlines))
         return piece
     }
 
