@@ -60,6 +60,23 @@ def test_export_local_clock_origin_and_false_approval(candidate: Path, tmp_path:
     assert ((tmp_path / "parts").stat().st_mode & 0o777) == 0o700
 
 
+def test_a_caption_loses_the_full_stop_that_ends_it(candidate: Path, tmp_path: Path) -> None:
+    raw = record(json.loads(candidate.read_text(encoding="utf-8")))
+    candidates = raw["candidates"]
+    assert isinstance(candidates, list)
+    cue = record(record(candidates[0])["cue"])
+    raw["candidates"] = [{"cue": {**cue, "text": "はい。"}, "x": 540, "y": 500}]
+    candidate.write_text(json.dumps(raw), encoding="utf-8")
+    motion_measured.export_plans(
+        candidate, tmp_path / "parts", sha256=file_digest(candidate), width=1080,
+        height=1920, rate=30, frames=30, expected_text="Title",
+    )  # fmt: skip
+    part = record(json.loads((tmp_path / "parts/part-0000.json").read_text(encoding="utf-8")))
+    placements = part["placements"]
+    assert isinstance(placements, list)
+    assert record(placements[0])["text"] == "はい"
+
+
 def test_partition_preserves_all_33_stages(candidate: Path, tmp_path: Path) -> None:
     raw = record(json.loads(candidate.read_text(encoding="utf-8")))
     raw["candidates"] = [

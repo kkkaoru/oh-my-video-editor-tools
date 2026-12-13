@@ -11,7 +11,7 @@ from typing import TypedDict
 from replay.caption_measured_job import _pairs
 from replay.caption_measured_plan import PositionedCue
 from replay.caption_native_layout import NativeCaptionLayout
-from replay.caption_timing import display_time
+from replay.caption_timing import display_time, strip_full_stops
 from replay.fcp_measured import MAX_CANDIDATE_BYTES, MAX_PART_BINDINGS, read_measured_captions
 from replay.fcp_project import frame_span
 from replay.foreground_evidence import _bound_bytes
@@ -127,7 +127,7 @@ def export_plans(
             raise ValueError("Measured caption frame intervals overlap or exceed the timeline")
         placements.append(
             {
-                "text": item.cue.text,
+                "text": strip_full_stops(item.cue.text),
                 "startFrame": start,
                 "endFrame": end,
                 "x": item.x - width / 2,

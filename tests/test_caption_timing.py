@@ -6,11 +6,37 @@ from replay.caption_timing import (
     CaptionCue,
     CaptionPolicy,
     SpokenToken,
+    _page_text,
     _shown,
+    _width_refit,
     make_captions,
     owned_tokens,
     punctuation_lines,
+    strip_full_stops,
 )
+
+
+def test_full_stops_are_stripped_from_caption_text() -> None:
+    assert strip_full_stops("はじめました。") == "はじめました"
+    assert strip_full_stops("です。 ") == "です"
+    assert strip_full_stops("はい、?") == "はい、?"
+    assert strip_full_stops("三点リーダー…。") == "三点リーダー…"
+    assert strip_full_stops("です。ええ") == "ですええ"
+    assert strip_full_stops("。") == ""
+
+
+def test_a_page_ends_without_a_comma_on_its_last_shown_line() -> None:
+    """The last shown character carries no comma, whichever line it ends on (2026-12-11)."""
+    assert strip_full_stops("えーと、") == "えーと"
+    assert strip_full_stops("なんかyoutubeと違って\n配信始めたらパッと通知、") == (
+        "なんかyoutubeと違って\n配信始めたらパッと通知"
+    )
+    assert strip_full_stops("そうなんだ,") == "そうなんだ"
+    assert strip_full_stops("はい、そう、") == "はい、そう"
+    # A comma inside the page still marks its pause, and no other mark is a page ending.
+    assert strip_full_stops("えーと、そう") == "えーと、そう"
+    assert strip_full_stops("はい、?") == "はい、?"
+    assert strip_full_stops("、") == ""
 
 
 @pytest.mark.parametrize(
@@ -69,9 +95,9 @@ def test_only_spoken_words_appear_and_new_utterance_is_clean() -> None:
         SpokenToken("別の話", 3, 3.5, "second"),
     )
     assert make_captions(tokens) == (
-        CaptionCue("今日は、", 0.5, 1.04),
+        CaptionCue("今日は", 0.5, 1.04),
         CaptionCue("今日は、\n編集", 1.04, 1.55),
-        CaptionCue("今日は、\n編集します。", 1.55, 2.08),
+        CaptionCue("今日は、\n編集します", 1.55, 2.08),
         CaptionCue("別の話", 3, 3.58),
     )
 
@@ -85,7 +111,7 @@ def test_same_utterance_does_not_carry_text_across_silence() -> None:
 def test_sentence_end_resets_context_at_next_onset() -> None:
     assert make_captions(
         (SpokenToken("最初。", 0, 0.5, "a"), SpokenToken("次です。", 0.52, 1, "a"))
-    ) == (CaptionCue("最初。", 0, 0.52), CaptionCue("次です。", 0.52, 1.08))
+    ) == (CaptionCue("最初", 0, 0.52), CaptionCue("次です", 0.52, 1.08))
 
 
 def test_overlap_is_clipped_without_repeating_old_cue_on_restart() -> None:
@@ -103,7 +129,7 @@ def test_punctuation_only_tokens_do_not_create_phantom_cues() -> None:
             SpokenToken("。", 0.5, 0.6, "a"),
             SpokenToken("！", 1, 1.1, "b"),
         )
-    ) == (CaptionCue("こんにちは。", 0.2, 0.58),)
+    ) == (CaptionCue("こんにちは", 0.2, 0.58),)
     assert make_captions(()) == ()
 
 
@@ -128,7 +154,7 @@ def test_context_budget_resets_without_using_future_words() -> None:
             SpokenToken("第三", 0.4, 0.6, "a"),
         )
     )
-    assert tuple(cue.text for cue in result) == ("第一、", "第一、\n第二、", "第三")
+    assert tuple(cue.text for cue in result) == ("第一", "第一、\n第二", "第三")
     assert tuple(cue.start for cue in result) == pytest.approx((0, 0.2, 0.4))
     assert tuple(cue.end for cue in result) == pytest.approx((0.2, 0.4, 0.68))
     assert make_captions(
@@ -451,8 +477,8 @@ def test_rolling_context_respects_line_budget_and_hard_ownership_boundary() -> N
         policy=CaptionPolicy(retain_recent_words=True),
     )
     assert tuple(cue.text for cue in cues) == (
-        "第一、",
-        "第一、\n第二、",
+        "第一",
+        "第一、\n第二",
         "第二、\n第三",
         "新しい話",
     )
@@ -568,7 +594,7 @@ def test_fragmented_word_attaches_only_its_end_and_sentence_end_is_not_a_tail() 
     sentence = make_captions(
         (SpokenToken("終わり。", 0, 0.3, "a"), SpokenToken("ね", 0.3, 0.4, "a"))
     )
-    assert tuple(cue.text for cue in sentence) == ("終わり。", "ね")
+    assert tuple(cue.text for cue in sentence) == ("終わり", "ね")
     other_speaker = make_captions(
         (SpokenToken("本当", 0, 0.3, "a"), SpokenToken("よ", 0.3, 0.4, "b"))
     )
@@ -609,7 +635,7 @@ def test_particle_after_a_comma_starts_the_next_caption() -> None:
             (SpokenToken("そうだ、", 0, 0.3, "a"), SpokenToken("ね", 0.3, 0.4, "a")),
             policy=CaptionPolicy(maximum_characters=4, tail_overrun=True),
         )
-    ) == ("そうだ、", "ね")
+    ) == ("そうだ", "ね")
 
 
 def test_scoped_policy_requires_complete_callback_contract() -> None:
@@ -888,6 +914,23 @@ def test_only_words_not_yet_shown_whole_for_their_reading_time_are_carried() -> 
     ][-1] == ("それでは配信を", 2.1, "それでは")
 
 
+def test_a_wide_word_with_no_internal_edge_is_split_at_its_source_fragments() -> None:
+    # Lexical grouping merged the aligner's fragments into one word, so no word edge exists
+    # inside it; the fragments' own measured edges are what can still fit the caption.
+    unit = SpokenToken("あ" * 18, 0.0, 2.8, "u")
+    word = SpokenToken("あ" * 18, 0.0, 2.8, "u")
+    sources = [
+        SpokenToken("あ" * 6, 0.0, 1.0, "u"),
+        SpokenToken("あ" * 6, 1.0, 2.0, "u"),
+        SpokenToken("あ" * 6, 2.0, 2.8, "u"),
+    ]
+
+    runs = _width_refit([unit], [word], CaptionPolicy(maximum_characters=10), sources=sources)
+
+    assert [len(run.text) for run in runs] == [6, 6, 6]
+    assert "".join(run.text for run in runs) == unit.text
+
+
 def test_carried_words_are_laid_out_as_the_page_shows_them() -> None:
     marked = [SpokenToken("え?", 0.0, 0.2, "u"), SpokenToken(" 色々", 0.3, 0.6, "u")]
     shouted = [SpokenToken("!!", 0.0, 0.1, "u"), SpokenToken("いたぁぁ!!", 0.2, 0.6, "u")]
@@ -895,3 +938,54 @@ def test_carried_words_are_laid_out_as_the_page_shows_them() -> None:
     assert _shown(shouted, "いたぁぁ!!いたぁ") == "いたぁぁ!!"
     assert _shown(marked, "え?色々") == ""  # the page shows nothing but the carry
     assert _shown(marked, "色々多分") == ""
+
+
+def test_page_text_breaks_by_the_measured_layout_not_by_punctuation() -> None:
+    """A page the layout holds in two lines must not gain a third from punctuation breaks.
+
+    12-03 (2026-12-06): one of 1955 reflow rows carried a prefix plus two punctuation lines
+    under a 2-line layout, and the verifier refused the whole reflow.
+    """
+    page = [
+        SpokenToken("いつもの姿です。", 0.0, 1.0, "one"),
+        SpokenToken("よいしょ、", 1.0, 2.0, "one"),
+        SpokenToken("ゆうさんようこそ来て", 2.0, 3.0, "one"),
+    ]
+    flat = "".join(token.text for token in page)
+    assert len(punctuation_lines(flat).splitlines()) == 3
+    policy = CaptionPolicy(
+        maximum_lines=2,
+        hold_seconds=0,
+        linguistic_boundaries=True,
+        measured_layout=lambda text: text[:10] + "\n" + text[10:],
+    )
+    text = _page_text(page, policy)
+    assert len(text.splitlines()) == 2
+    assert text.replace("\n", "") == flat
+
+
+def test_page_text_keeps_punctuation_breaks_without_a_measured_layout() -> None:
+    page = [SpokenToken("前半。", 0.0, 1.0, "one"), SpokenToken("後半、", 1.0, 2.0, "one")]
+    policy = CaptionPolicy(maximum_lines=2, hold_seconds=0)
+    assert _page_text(page, policy) == punctuation_lines("前半。後半、")
+
+
+def test_a_caption_carries_no_full_stop() -> None:
+    tokens = (SpokenToken("前半。", 0.0, 1.0, "one"), SpokenToken("後半です。", 1.0, 2.0, "one"))
+    cues = make_captions(tokens)
+    assert cues
+    assert all("。" not in cue.text and "." not in cue.text for cue in cues)
+    from replay.caption_linguistics import CaptionLayoutError
+
+    page = [SpokenToken("前半。", 0.0, 1.0, "one"), SpokenToken("後半、", 1.0, 2.0, "one")]
+
+    def refuse(text: str) -> str:
+        raise CaptionLayoutError("no layout")
+
+    policy = CaptionPolicy(
+        maximum_lines=2,
+        hold_seconds=0,
+        linguistic_boundaries=True,
+        measured_layout=refuse,
+    )
+    assert _page_text(page, policy) == punctuation_lines("前半。後半、")

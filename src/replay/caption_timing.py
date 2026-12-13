@@ -26,6 +26,27 @@ LOOP_RUN = re.compile(
     rf"(.{{1,{DEGENERATE_UNIT_MAXIMUM}}}?)\1{{{DEGENERATE_MINIMUM_REPEATS - 1},}}"
 )
 SENTENCE_ENDS = ("。", "！", "？", "!", "?")
+# A caption carries no sentence-ending full stop (user, 2026-12-09); commas and the question
+# and exclamation marks stay.
+FULL_STOPS = "。．."
+# A page's last shown character carries no full stop and no comma (user, 2026-12-11): the page
+# ends where its words do. A comma inside the page still marks its pause.
+TERMINAL_MARKS = FULL_STOPS + "、,"
+
+
+def strip_full_stops(text: str) -> str:
+    """``text`` without its full stops, and without the space they leave.
+
+    Subtitles carry none, mid-page or at the end (user, 2026-12-09); commas and the question and
+    exclamation marks stay inside the page. The page's own last shown character carries neither a
+    full stop nor a comma (user, 2026-12-11), on whichever line it ends.
+    """
+    kept = "".join(character for character in text if character not in FULL_STOPS)
+    while kept and (kept[-1] in TERMINAL_MARKS or kept[-1].isspace()):
+        kept = kept[:-1]
+    return kept
+
+
 # A short hiragana tail such as "よ" or "よね" closes the preceding words. It stays
 # on their caption instead of being shown alone after a switch.
 TRAILING_PARTICLE_MAXIMUM = 2
@@ -382,11 +403,25 @@ def _display_tokens(tokens: tuple[SpokenToken, ...], policy: CaptionPolicy) -> l
         complete_phrases=policy.complete_phrases,
         accept_phrase=fits,
     )
-    return _width_refit(units, words, policy)
+    return _width_refit(units, words, policy, sources=list(tokens))
+
+
+def _covering(
+    unit: SpokenToken, items: list[SpokenToken], start: int
+) -> tuple[list[SpokenToken], int]:
+    """The items whose text spans one unit, and the next unconsumed index."""
+    members: list[SpokenToken] = []
+    while start < len(items) and len("".join(item.text for item in members)) < len(unit.text):
+        members.append(items[start])
+        start += 1
+    return members, start
 
 
 def _width_refit(
-    units: list[SpokenToken], words: list[SpokenToken], policy: CaptionPolicy
+    units: list[SpokenToken],
+    words: list[SpokenToken],
+    policy: CaptionPolicy,
+    sources: list[SpokenToken] | None = None,
 ) -> list[SpokenToken]:
     """Re-split a unit too wide for the caption at its own observed ASR word edges.
 
@@ -400,13 +435,17 @@ def _width_refit(
 
     result: list[SpokenToken] = []
     position = 0
+    source_position = 0
     for unit in units:
-        members: list[SpokenToken] = []
-        while position < len(words) and len("".join(w.text for w in members)) < len(unit.text):
-            members.append(words[position])
-            position += 1
+        members, position = _covering(unit, words, position)
+        fragments, source_position = _covering(unit, sources or [], source_position)
         if wide(unit) and len(members) > 1 and "".join(w.text for w in members) == unit.text:
             result.extend(edge_runs(members, lambda run: not wide(run)))
+        elif wide(unit) and len(fragments) > 1 and "".join(f.text for f in fragments) == unit.text:
+            # A contiguous refined run is one lexical word with no word edge inside it, yet the
+            # aligner timed its parts; showing them in fitting runs beats refusing the recording.
+            # A coarse token has no such edges and still refuses rather than inventing times.
+            result.extend(edge_runs(fragments, lambda run: not wide(run)))
         else:
             result.append(unit)
     return result
@@ -565,11 +604,16 @@ def _make_captions(
             cues.append(CaptionCue(text, token.start, end, carried=_shown(context[:lead], text)))
             cue_contexts[token.start] = tuple(context)
     if selected.measured_layout is not None:
-        return tuple(
+        cues = [
             replace(cue, text=_measured_layout(cue.text, selected, cue_contexts[cue.start]))
             for cue in cues
-        )
-    return tuple(cues)
+        ]
+    # A caption carries no full stop (user, 2026-12-09); its carried words lose them too, so the
+    # SRT's overlap test reads the same text as the caption it repeats.
+    return tuple(
+        replace(cue, text=strip_full_stops(cue.text), carried=strip_full_stops(cue.carried))
+        for cue in cues
+    )
 
 
 def _preempt_frame_reset(
@@ -652,7 +696,7 @@ def _rewind_frame_reset(
     for index in range(split, len(context) - 1):
         position = len(cues) - (len(context) - 1 - index)
         page = kept + context[split : index + 1]
-        text = punctuation_lines("".join(item.text for item in page))
+        text = _page_text(page, policy)
         cues[position] = replace(cues[position], text=text, carried=_shown(kept, text))
         cue_contexts[cues[position].start] = tuple(page)
     return candidate, len(kept)
@@ -681,6 +725,26 @@ def _carry(
             break
         start -= 1
     return context[start:]
+
+
+def _page_text(page: list[SpokenToken], policy: CaptionPolicy) -> str:
+    """The page's text broken as its measured layout allows, not as punctuation alone breaks it.
+
+    ``punctuation_lines`` starts a new line after every punctuation cluster, so a page the
+    measured layout holds in two lines came out with three and the reflow verifier refused the
+    whole reflow (12-03, 2026-12-06: one row of 1955, carried prefix plus two punctuation
+    lines). The layout owns the line budget, so it decides the breaks; punctuation breaks stay
+    for the path that has no measured layout.
+    """
+    flat = "".join(item.text for item in page)
+    if policy.measured_layout is not None:
+        from replay.caption_linguistics import CaptionLayoutError
+
+        try:
+            return _measured_layout(flat, policy, tuple(page))
+        except CaptionLayoutError:
+            pass
+    return punctuation_lines(flat)
 
 
 def _shown(carry: list[SpokenToken], text: str) -> str:
