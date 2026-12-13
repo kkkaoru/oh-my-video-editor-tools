@@ -816,6 +816,7 @@ def test_a_bust_orientation_is_cut_out_between_the_decodable_and_lead_in_copies(
         remote: object = None,
         layers: bool = True,
         local_model: object = None,
+        sr_runtime: object = None,
     ) -> Path:
         calls.append((source, directory, inset, native, fitted))
         return directory / source.name
@@ -878,6 +879,7 @@ def test_a_screen_orientation_reaches_the_copy_as_a_fitted_picture(
         remote: object = None,
         layers: bool = True,
         local_model: object = None,
+        sr_runtime: object = None,
     ) -> Path:
         seen.append(fitted)
         return directory / source.name
