@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from replay.edit_completion import (
     completion_report,
     create_config,
     dated_deliveries,
+    duplicate_deliveries,
     is_superseded,
     load_config,
     main,
@@ -555,6 +557,29 @@ def test_supersede_records_incomplete_delivery_and_allows_new_revision(tmp_path:
     assert is_superseded(root, delivery) is False
     with pytest.raises(ReplayError, match="already has a dated delivery"):
         require_new_delivery(root)
+
+
+def test_a_new_publication_supersedes_hardlinked_siblings_of_one_movie(tmp_path: Path) -> None:
+    """One movie hardlinked into several revisions: each sibling gets its own record.
+
+    12/07: eight revisions of one replay held the same inode, so the digest-named record of the
+    first made the second raise FileExistsError and the rest stayed current.
+    """
+    root = recording(tmp_path)
+    first = root / f"revisions/a/delivery/{STEM}-review.mp4"
+    second = root / f"revisions/b/delivery/{STEM}-review.mp4"
+    newer = root / f"revisions/c/delivery/{STEM}-review.mp4"
+    first.parent.mkdir(parents=True)
+    first.write_bytes(b"same")
+    for sibling in (second, newer):
+        sibling.parent.mkdir(parents=True)
+        os.link(first, sibling)
+    assert supersede_replaced(root, newer) == [first, second]
+    assert duplicate_deliveries(root) == []
+    assert is_superseded(root, first) is True
+    assert is_superseded(root, second) is True
+    assert is_superseded(root, newer) is False
+    assert len(list((root / "evidence/superseded").glob("*.json"))) == 2
 
 
 def test_a_new_publication_supersedes_the_older_revisions_it_replaces(tmp_path: Path) -> None:

@@ -649,7 +649,13 @@ def supersede_replaced(root: Path, published: Path) -> list[Path]:
             "replacedBy": _record_home(root, published)[1],
             "status": "superseded-replaced-by-newer-publication",
         }
-        with (directory / f"{digest[:16]}.json").open("x", encoding="utf-8") as stream:
+        # Hardlinked siblings of one movie share its digest, so the second record needs its own
+        # name (12/07 replay: eight revisions of one file, and the second write raised).
+        target = directory / f"{digest[:16]}.json"
+        if target.exists():
+            suffix = hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
+            target = directory / f"{digest[:16]}-{suffix}.json"
+        with target.open("x", encoding="utf-8") as stream:
             json.dump(entry, stream, indent=2, ensure_ascii=False)
             stream.write("\n")
         recorded.append(delivery)
