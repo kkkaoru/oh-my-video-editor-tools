@@ -875,6 +875,9 @@ def test_a_screen_orientation_reaches_the_copy_as_a_fitted_picture(
         ffprobe: str,
         native: str,
         fitted: bool,
+        remote: object = None,
+        layers: bool = True,
+        local_model: object = None,
     ) -> Path:
         seen.append(fitted)
         return directory / source.name
@@ -1377,6 +1380,7 @@ def test_an_unpublished_redo_from_cut_plan_keeps_the_normal_behaviour(
 
 
 def test_the_youtube_encode_starts_before_the_summary_and_the_clips() -> None:
+    assert pipeline.SCHEDULE["compose"] == ("cut-plan", "cleanup", "paging")
     assert pipeline.SCHEDULE["summarize"] == ("publish", "caption-plan", "youtube-encode")
     assert pipeline.SCHEDULE["summary"] == ("upload", "summarize")
     assert pipeline.SCHEDULE["clips"] == ("upload", "summary", "youtube-master")

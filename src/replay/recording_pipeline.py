@@ -915,6 +915,23 @@ def serial_leases(step: str) -> Path:
 
 
 LAUNCH_FILES = (".launch", ".log", ".status")
+ARCHIVE = "launches"  # beside a recording's launches: records set aside when the names run out
+
+
+def set_aside_launches(layout: Layout) -> Path:
+    """Move every launch record into ``launches/<time>``; return that directory.
+
+    A recording that used all ``MAX_LAUNCHES`` names could never be launched again: the queue
+    reported ``launch-refused`` on every tick while steps still had to run (2026-12-12:
+    replay-7717234514916920116 needed ``publish`` and ``caption-plan``). The records stay beside
+    the recording as evidence; only their names are freed.
+    """
+    target = layout.directory / ARCHIVE / str(time.time_ns())
+    target.mkdir(mode=0o700, parents=True)
+    for path in layout.directory.glob("pipeline-v*"):
+        if path.suffix in LAUNCH_FILES:
+            path.rename(target / path.name)
+    return target
 
 
 def launch_name(layout: Layout) -> str:
@@ -923,7 +940,8 @@ def launch_name(layout: Layout) -> str:
         # A launch interrupted before its record was kept can still hold the name's log.
         if not any((layout.directory / f"{name}{suffix}").exists() for suffix in LAUNCH_FILES):
             return name
-    raise ReplayError("Too many pipeline launches; inspect the earlier ones")
+    set_aside_launches(layout)
+    return launch_name(layout)
 
 
 def start(
