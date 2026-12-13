@@ -134,11 +134,25 @@ def test_growing_cues_become_one_displayed_caption() -> None:
     )
 
 
-def test_a_moved_or_reset_cue_starts_a_new_caption(tmp_path: Path) -> None:
+def test_a_displayed_caption_carries_no_full_stop(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({"candidates": [cue("あ。", 0, 1)]}), encoding="utf-8")
+    assert completion.displayed(path) == [("あ", 0, 30)]
+
+
+def test_a_growing_page_continues_where_it_moved_up_a_line(tmp_path: Path) -> None:
+    """The origin moves when a page needs another line; that is not a new caption."""
     path = tmp_path / "c.json"
     rows = [cue("あ", 0, 1), cue("あい", 1, 2, y=50), cue("x", 2, 3)]
     path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
-    assert completion.displayed(path) == [("あ", 0, 30), ("あい", 30, 60), ("x", 60, 90)]
+    assert completion.displayed(path) == [("あい", 0, 60), ("x", 60, 90)]
+
+
+def test_a_reset_or_a_gap_longer_than_the_hold_starts_a_new_caption(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    rows = [cue("あ", 0, 1), cue("う", 1, 2), cue("うえ", 3, 4)]
+    path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
+    assert completion.displayed(path) == [("あ", 0, 30), ("う", 30, 60), ("うえ", 90, 120)]
 
 
 def test_an_empty_candidate_is_refused(tmp_path: Path) -> None:

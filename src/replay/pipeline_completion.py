@@ -36,6 +36,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from replay import caption_absence, caption_edits, caption_plan, caption_revision, movie_decode
+from replay.caption_display_hold import CHAIN_GAP
+from replay.caption_timing import strip_full_stops
 from replay.core import ReplayError
 from replay.delivery_output_names import delivery_stem
 from replay.edit_completion import REQUIRED_STAGES, load_config
@@ -75,8 +77,9 @@ def srt_time(frame: int) -> str:
 def chains(candidate: Path) -> list[tuple[str, int, int, str]]:
     """Each growing chain of placed cues: its final text, frames and first cue's carried words.
 
-    A cue that starts on the frame the previous one ends, at the same origin, and extends its
-    text is the same caption revealing more words (``motion_reveal_stages``).
+    A cue that repeats or extends the previous one's text within the hold a page keeps between its
+    stages is the same caption (``motion_reveal_stages``); the page also moves up a line when it
+    grows, so the origin may change.
     """
     rows = read(candidate).get("candidates")
     if not isinstance(rows, list) or not rows:
@@ -85,17 +88,22 @@ def chains(candidate: Path) -> list[tuple[str, int, int, str]]:
     for raw in rows:
         item = record(raw)
         cue = record(item["cue"])
-        text = str(cue["text"])
+        text = strip_full_stops(str(cue["text"]))
+        flat = text.replace("\n", "")
         start = round(float(str(cue["start"])) * RATE)
         end = round(float(str(cue["end"])) * RATE)
         x, y = float(str(item["x"])), float(str(item["y"]))
         if shown:
             last = shown[-1]
-            grows = start == last[2] and (x, y) == (last[3], last[4])
-            if grows and len(text) > len(last[0]) and text.startswith(last[0]):
-                shown[-1] = (text, last[1], end, x, y, last[5])
-                continue
-        shown.append((text, start, end, x, y, str(cue.get("carried", ""))))
+            before = last[0].replace("\n", "")
+            if last[2] <= start <= last[2] + round(CHAIN_GAP * RATE):
+                # A page re-emitted from shorter text adds no words (see motion_reveal_stages).
+                if before.startswith(flat):
+                    continue
+                if flat.startswith(before):
+                    shown[-1] = (text, last[1], end, x, y, last[5])
+                    continue
+        shown.append((text, start, end, x, y, strip_full_stops(str(cue.get("carried", "")))))
     return [(text, start, end, carried) for text, start, end, _, _, carried in shown]
 
 
