@@ -58,6 +58,11 @@ const FAST_READING_CPS: f64 = 12.0;
 /// `caption_phrase_ass`: page length to aim for and a real gap.
 const PAGE_TARGET_SECONDS: f64 = 3.0;
 const PHRASE_GAP_SECONDS: f64 = 0.25;
+/// A page never reads across a silence this long: the next voice starts another utterance, so the
+/// page ends when the voice stops and the next one opens after it (`SILENCE_BREAK_SECONDS`).
+const SILENCE_BREAK_SECONDS: f64 = 0.6;
+/// Graphemes from a page's edge within which a sentence end is that page's own end.
+const SENTENCE_MARGIN: usize = 3;
 /// A hard break needs room for `MIN_DISPLAY` plus the two-frame gap at the slowest common rates.
 const SHORTEST_GROUP_SECONDS: f64 = 0.92;
 /// Zero-length recognized spans still divide safely.
@@ -126,11 +131,16 @@ const ARGUMENT_BREAK_COST: f64 = 4.0;
 const PLAIN_BREAK_COST: f64 = 2.0;
 const INSIDE_TOKEN_COST: f64 = 0.5;
 const ATOMIC_BREAK_COST: f64 = 6.0;
-const MORPHEME_BREAK_COST: f64 = 15.0;
-const OVERFLOW_BREAK_COST: f64 = 25.0;
-const CHARACTER_BREAK_COST: f64 = 40.0;
-const MORPHEME_LINE_COST: f64 = 6.0;
-const CHARACTER_LINE_COST: f64 = 25.0;
+/// Word-splitting page ends (a morpheme end that is not a word end, a long word, a grapheme) yield
+/// to any pagination that avoids them, as the Python planner's `WORD_SPLIT_COST` does: only a page
+/// that cannot fit otherwise pays this. Their order still says which split reads least badly.
+const MORPHEME_BREAK_COST: f64 = 400.0;
+const OVERFLOW_BREAK_COST: f64 = 410.0;
+const CHARACTER_BREAK_COST: f64 = 420.0;
+/// A line split inside a word reads worse than a short page, as the Python planner's
+/// `SPLIT_LINE_COST` (40, above `FLASH_COST`) says; a character split reads worse still.
+const MORPHEME_LINE_COST: f64 = 40.0;
+const CHARACTER_LINE_COST: f64 = 50.0;
 const TINY_PAGE_COST: f64 = 6.0;
 const SHORT_PAGE_COST: f64 = 2.0;
 /// A page under `MIN_DISPLAY` is the last thing to accept, short of breaking a word.
@@ -1140,6 +1150,13 @@ impl<'a> Run<'a> {
             .map(|phrase| (phrase.offset, self.phrase_cost(phrase)))
             .collect();
         breaks.insert(0, 0.0);
+        // A silence ends a page whatever the other breaks cost: the voice stopped, so no page reads
+        // across it, and the break itself costs nothing.
+        breaks.extend(
+            self.silence_breaks()
+                .into_iter()
+                .map(|offset| (offset, 0.0)),
+        );
         // Time may split at words only; a token Whisper stretched past the limit is cut at display.
         let levels = [
             (&self.boundaries.atomic, ATOMIC_BREAK_COST, true),
@@ -1243,19 +1260,87 @@ impl<'a> Run<'a> {
     /// Splits the run into pages by phrase boundaries, weighing all of them rather than filling greedily.
     fn page_spans(&self) -> Vec<(usize, usize)> {
         let breaks = self.page_breaks();
-        let mut best = vec![0.0; breaks.len()];
-        let mut from = vec![0; breaks.len()];
-        for index in 1..breaks.len() {
-            (best[index], from[index]) = self.best_arrival(&breaks, &best, index);
-        }
+        let silences = self.silence_breaks();
         let mut spans = Vec::new();
-        let mut index = breaks.len() - 1;
-        while index > 0 {
-            spans.push((breaks[from[index]].0, breaks[index].0));
-            index = from[index];
+        let mut first = 0;
+        while first + 1 < breaks.len() {
+            // One utterance at a time: the weighed pages never span a silence.
+            let mut last = first + 1;
+            while last + 1 < breaks.len() && !silences.contains(&breaks[last].0) {
+                last += 1;
+            }
+            let segment = &breaks[first..=last];
+            let mut best = vec![0.0; segment.len()];
+            let mut from = vec![0; segment.len()];
+            for index in 1..segment.len() {
+                (best[index], from[index]) = self.best_arrival(segment, &best, index);
+            }
+            let mut local = Vec::new();
+            let mut index = segment.len() - 1;
+            while index > 0 {
+                local.push((segment[from[index]].0, segment[index].0));
+                index = from[index];
+            }
+            local.reverse();
+            spans.extend(local);
+            first = last;
         }
-        spans.reverse();
         spans
+    }
+
+    /// Offsets that must open a page because the speech stopped before them.
+    ///
+    /// The pause opens a page only where the reading also ends a phrase: a pause inside a phrase
+    /// (ですね after 雨) keeps its page together, because a dependent kana cannot start one. A
+    /// closing mark likewise ends the page it belongs to.
+    fn silence_breaks(&self) -> Vec<usize> {
+        let phrase_ends: HashSet<usize> = self
+            .boundaries
+            .phrases
+            .iter()
+            .map(|phrase| phrase.offset)
+            .collect();
+        let mut offsets = Vec::new();
+        for offset in 1..self.chars.len() {
+            if self.times[offset].0 - self.times[offset - 1].1 < SILENCE_BREAK_SECONDS {
+                continue;
+            }
+            if phrase_ends.contains(&offset) && self.may_break_line(offset) {
+                offsets.push(offset);
+            }
+        }
+        offsets
+    }
+
+    /// Sentence ends a page holds away from its edge, which should have ended the page.
+    fn sentence_ends_inside(&self, start: usize, end: usize) -> usize {
+        let (start, end) = self.trimmed(start, end);
+        self.chars[start..end]
+            .iter()
+            .enumerate()
+            .filter(|(index, c)| {
+                SENTENCE_ENDS.contains(*c) && *index + SENTENCE_MARGIN < end - start
+            })
+            .count()
+    }
+
+    /// The paging rules as the app's own check, so a defect is reported rather than only seen.
+    fn paging_defects(&self) -> Vec<String> {
+        let forced = self.silence_breaks();
+        let mut defects = Vec::new();
+        for (start, end) in self.page_spans() {
+            let (start, end) = self.trimmed(start, end);
+            let text: String = self.chars[start..end].iter().collect();
+            // A page that holds a break the speech forced is the defect; a pause a word cannot
+            // start after stays inside its page on purpose.
+            if (start + 1..end).any(|offset| forced.contains(&offset)) {
+                defects.push(format!("silence inside {text:?}"));
+            }
+            if self.sentence_ends_inside(start, end) > 0 {
+                defects.push(format!("sentence end inside {text:?}"));
+            }
+        }
+        defects
     }
 
     fn line(&self, start: usize, end: usize) -> String {
@@ -1264,6 +1349,15 @@ impl<'a> Run<'a> {
     }
 
     fn pages(&self) -> Vec<Page> {
+        if cfg!(debug_assertions) {
+            // A page never reads across a silence; a sentence end inside one is a finding, not a
+            // panic, so only the silence rule is a guarantee the app can assert.
+            let defects = self.paging_defects();
+            debug_assert!(
+                defects.iter().all(|defect| !defect.starts_with("silence")),
+                "{defects:?}"
+            );
+        }
         self.page_spans()
             .into_iter()
             .filter(|(start, end)| self.count(*start, *end) > 0)
@@ -3667,6 +3761,17 @@ mod tests {
     }
 
     #[test]
+    fn a_line_never_breaks_before_a_long_vowel_or_a_small_kana() {
+        let group = vec![word(0.0, 4.0, "コミュニティーガイド")];
+        let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
+        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let before_long_vowel = "コミュニティ".chars().count();
+        assert!(!run.may_break_line(before_long_vowel));
+        assert!(!run.may_break_line("コミ".chars().count()));
+        assert!(run.may_break_line(before_long_vowel + 1));
+    }
+
+    #[test]
     fn a_sokuon_before_a_kanji_may_end_a_line() {
         let group = vec![word(0.0, 4.0, "あっ今日")];
         let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
@@ -4042,6 +4147,65 @@ mod tests {
         let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
         let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
         assert_eq!(lines, vec![vec!["っっ"]]);
+    }
+
+    fn test_metrics(max_line_px: f64) -> Metrics {
+        Metrics {
+            font_px: 10.0,
+            outline_px: 1.0,
+            max_line_px,
+            glyphs: None,
+            rendered_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_silence_between_two_utterances_ends_the_page() {
+        // ようこそ は 1.0 s で終わり、首輪 は 2.0 s から始まる: 間の 1 s は発話の切れ目。
+        let metrics = test_metrics(200.0);
+        let group = [spoken(0.0, 1.0, "ようこそ", 1), spoken(2.0, 3.0, "首輪", 1)];
+        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
+        assert_eq!(lines, vec![vec!["ようこそ"], vec!["首輪"]]);
+        assert!(
+            run.paging_defects().is_empty(),
+            "{:?}",
+            run.paging_defects()
+        );
+    }
+
+    #[test]
+    fn a_sentence_end_away_from_the_page_edge_is_reported() {
+        let metrics = test_metrics(200.0);
+        let group = [spoken(0.0, 11.0, "あ。いうえおかきくけこ", 1)];
+        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        assert_eq!(run.sentence_ends_inside(0, 11), 1);
+        assert!(
+            run.paging_defects()
+                .iter()
+                .any(|defect| defect.starts_with("sentence end inside")),
+            "{:?}",
+            run.paging_defects()
+        );
+    }
+
+    #[test]
+    fn the_morphological_reading_puts_page_breaks_at_its_phrase_ends() {
+        let metrics = test_metrics(72.0);
+        let group = [spoken(0.0, 4.0, "今日はいい天気ですね", 1)];
+        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let breaks: Vec<usize> = run.page_breaks().into_iter().map(|(at, _)| at).collect();
+        assert!(
+            run.boundaries.phrases.len() > 1,
+            "the reading gives phrase ends"
+        );
+        assert!(
+            run.boundaries
+                .phrases
+                .iter()
+                .any(|phrase| breaks.contains(&phrase.offset)),
+            "a phrase end is a page break: {breaks:?}"
+        );
     }
 
     #[test]
