@@ -918,7 +918,11 @@ struct TranscriptRootView: View {
             },
             // ⌥-drag on the strip scrubs the playhead, so the current position is placed by the
             // mouse at whatever the zoom shows (user, 2026-11-29).
-            onScrub: { seconds in session.seek(to: seconds) }
+            onScrub: { seconds in session.seek(to: seconds) },
+            // In the waveform's own header row: beside it, the button took 115 points off the
+            // waveform's right edge, so the audio never reached the window's edge (user,
+            // 2026-12-13).
+            onOpenSpectrum: { session.showSpectrumWindow() }
         )
     }
 

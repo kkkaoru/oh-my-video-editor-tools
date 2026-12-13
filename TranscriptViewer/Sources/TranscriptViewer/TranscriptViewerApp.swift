@@ -97,6 +97,14 @@ struct TranscriptViewerApp: App {
                 exit(await SelfCheck.spaceCheck(movie: movie, session: session))
             }
         }
+        // `--self-check-spectrum MOVIE`: the waveform's neighbour button opens a window drawing the
+        // waveform and the spectrogram on one time axis with the timestamp always shown (user,
+        // 2026-12-13).
+        if let movie = SelfCheck.spectrumRequest(arguments) {
+            Task { @MainActor in
+                exit(await SelfCheck.spectrumCheck(movie: movie, session: session))
+            }
+        }
         // `--self-check-intake`: the 無音カット choice is offered, persisted, and carried into the
         // TikTok intake command, so skipping the silent cut cannot regress unseen (user,
         // 2026-12-02).

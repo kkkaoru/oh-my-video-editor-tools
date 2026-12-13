@@ -26,6 +26,10 @@ struct CropWaveformView: View {
     /// A ⌥-drag scrub of the playhead: the mouse moves the picture, one pixel at a time, and the
     /// window's zoom decides how fine that pixel is (user, 2026-11-29).
     var onScrub: (Double) -> Void = { _ in }
+    /// Opens the spectrum window for this movie. It lives in the header row, not beside the
+    /// waveform: a button in an `HStack` with the waveform took 115 points off its right edge, so
+    /// the audio never reached the window's edge (measured 2026-12-13 on a 2 h 49 m delivery).
+    var onOpenSpectrum: (() -> Void)? = nil
 
     @State private var draggedNew: ClosedRange<Double>?
     @State private var activeHandle: HandleDrag?
@@ -98,6 +102,22 @@ struct CropWaveformView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(width: 64, alignment: .trailing)
+                if let onOpenSpectrum {
+                    Button(action: onOpenSpectrum) {
+                        Label(
+                            "スペクトラム",
+                            systemImage: "waveform.badge.magnifyingglass"
+                        )
+                        .labelStyle(.titleAndIcon)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("波形とスペクトラムを別ウィンドウで開く")
+                    .accessibilityLabel("波形とスペクトラムのウィンドウを開く")
+                    // The self-check finds this button by frame, and a borderless label in a
+                    // caption row is shorter than a hit target should be.
+                    .frame(minHeight: 22)
+                }
             }
             waveformCanvas
                 .frame(height: 64)

@@ -216,6 +216,7 @@ final class PlaybackSession {
     private(set) var legibleSelection: Task<Void, Never>?
     private var utterancePanel: NSWindow?
     private var summaryPanel: NSWindow?
+    private var spectrumPanel: NSWindow?
     /// The summary shows in one place at a time, since showing it starts its model: in its own
     /// window while that is open, otherwise in the summary tab.
     private(set) var summaryWindowIsOpen = false
@@ -1457,6 +1458,24 @@ final class PlaybackSession {
         SoundEffectWindow.open(
             model: export, sounds: sounds, duration: sliderUpperBound,
             movie: selectedVideo?.movieURL, parent: NSApp.keyWindow ?? NSApp.mainWindow)
+    }
+
+    /// The waveform and its spectrogram in a window of their own, following the playhead
+    /// (user, 2026-12-13).
+    func showSpectrumWindow() {
+        if let spectrumPanel, spectrumPanel.isVisible {
+            presentWindow(spectrumPanel)
+            return
+        }
+        let hosting = NSHostingController(rootView: SpectrumWindow(session: self))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Spectrum"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 760, height: 420))
+        window.minSize = NSSize(width: 520, height: 400)
+        window.isReleasedWhenClosed = false
+        presentWindow(window)
+        spectrumPanel = window
     }
 
     func showSummaryWindow() {
