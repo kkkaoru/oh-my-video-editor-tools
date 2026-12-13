@@ -17,7 +17,7 @@ fits and centres the source (``resizeMode: fit``); no sample is thinned, moved o
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from pathlib import Path
 
@@ -141,14 +141,46 @@ def build(work: Path, movie: Path) -> dict[str, object]:
     scale = min(width / tracked[0], height / tracked[1])
     origin = (width - tracked[0] * scale) / 2, (height - tracked[1] * scale) / 2
     slots = frame_slots.first_slots(clock.pts, clock.time_base, rate)
+    samples = placed(
+        track, clock.pts,
+        lambda index: None if (slot := slots[index]) is None else slot_frames.get(slot),
+        scale, origin)  # fmt: skip
+    return document(track, track_path, rate, width, height, samples)
+
+
+def canvas(movie: Path, track_path: Path, ffprobe: str) -> dict[str, object]:
+    """The face track of a movie that is its own canvas: a delivery already composed, tracked
+    from itself. A tracked frame is a delivery frame and its box is already a canvas pixel, so
+    nothing is mapped through a cut plan or a source clock (``build`` is for a recording whose
+    track is of the source)."""
+    track = read_json(track_path)
+    if track.get("protocol") not in yolo_track.PROTOCOLS or track.get("provenance") != "yolo":
+        raise ReplayError("Not a timestamped (v2) YOLO face track")
+    if record(track["source"])["sha256"] != sha256(movie):
+        raise ReplayError("The YOLO track is of another movie")
+    width, height, rate, _frames = caption_plan.probed(movie, ffprobe)
+    clock = yolo_track.presentation_clock(movie, ffprobe)
+    if Fraction(str(track["timeBase"])) != clock.time_base:
+        raise ReplayError("The YOLO track and the movie use other time bases")
+    if (integer(track["width"], "width"), integer(track["height"], "height")) != (width, height):
+        raise ReplayError("The YOLO track's frame is not the movie's canvas")
+    return document(track, track_path, rate, width, height,
+                    placed(track, clock.pts, lambda index: index, 1.0, (0.0, 0.0)))  # fmt: skip
+
+
+def placed(
+    track: dict[str, object], pts: Sequence[int], place: Callable[[int], int | None],
+    scale: float, origin: tuple[float, float],
+) -> list[dict[str, object]]:  # fmt: skip
+    """The track's samples on the delivery: each row's frame placed by ``place`` (``None`` drops
+    it), its boxes scaled from the tracked pixels."""
     every = track["protocol"] == yolo_track.PROTOCOL  # a v3 track keeps every face
     samples: list[dict[str, object]] = []
     for row in rows(track["frames"], "frames"):
         index = integer(row["frame"], "frame")
-        if not 0 <= index < len(clock.pts) or clock.pts[index] != row["pts"]:
+        if not 0 <= index < len(pts) or pts[index] != row["pts"]:
             raise ReplayError(f"YOLO frame {index} is not the frame clock's")
-        slot = slots[index]
-        frame = None if slot is None else slot_frames.get(slot)
+        frame = place(index)
         if frame is None:
             continue  # never shown, or cut from the delivery
         if every:
@@ -158,13 +190,22 @@ def build(work: Path, movie: Path) -> dict[str, object]:
         face = row["face"]
         samples.append({"frame": frame, "faceCount": integer(row["faceCount"], "faceCount"),
                         "box": None if face is None else scaled(face, scale, origin)})  # fmt: skip
+    return samples
+
+
+def document(
+    track: dict[str, object], track_path: Path, rate: int, width: int, height: int,
+    samples: Sequence[dict[str, object]],
+) -> dict[str, object]:  # fmt: skip
+    """A validated face track of these samples, naming the YOLO track it came from."""
     weights = record(track["weights"])
+    every = track["protocol"] == yolo_track.PROTOCOL
     return validate({
         "version": ALL_FACES_VERSION if every else VERSION, "clock": "delivery", "rate": rate,
         "width": width, "height": height,
         "source": {"model": Path(str(weights["path"])).name, "modelSha256": weights["sha256"],
                    "file": track_path.name, "sha256": sha256(track_path)},
-        "samples": samples,
+        "samples": list(samples),
     })  # fmt: skip
 
 
