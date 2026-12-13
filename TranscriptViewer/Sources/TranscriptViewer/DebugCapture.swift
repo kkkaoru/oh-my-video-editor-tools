@@ -28,6 +28,11 @@ enum DebugCapture {
         let role: String
         let label: String
         let value: String
+        /// The app's own name for a control whose visible title SwiftUI would otherwise drop.
+        let identifier: String
+        /// The tooltip: `.help` reaches AppKit as accessibility help even when a SwiftUI button's
+        /// title does not reach the accessibility tree (measured 2026-12-13).
+        let help: String
         let x: Double
         let y: Double
         let width: Double
@@ -193,6 +198,8 @@ enum DebugCapture {
         return Element(
             depth: depth, role: role?.rawValue ?? "", label: label,
             value: describe(node.accessibilityValue()),
+            identifier: node.accessibilityIdentifier() ?? "",
+            help: node.accessibilityHelp() ?? "",
             x: frame.minX, y: window.frame.height - frame.maxY, width: frame.width,
             height: frame.height,
             interactive: role.map(interactiveRoles.contains) == true,
