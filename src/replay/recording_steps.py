@@ -601,6 +601,7 @@ def laid_out(pipeline: Pipeline) -> Path:
     bust = busted.intent(edit_root)
     if bust is None:
         return source
+    fitted = busted.fits(edit_root)
     return busted.relaid(
         bust,
         source,
@@ -608,7 +609,11 @@ def laid_out(pipeline: Pipeline) -> Path:
         ffmpeg=pipeline.text("ffmpeg"),
         ffprobe=pipeline.text("ffprobe"),
         native=pipeline.text("native"),
-        fitted=busted.fits(edit_root),
+        fitted=fitted,
+        remote=busted.chosen_host(),
+        layers=False,
+        local_model=busted.chosen_local_model(),
+        sr_runtime=busted.chosen_sr_runtime() if fitted else None,
     )
 
 

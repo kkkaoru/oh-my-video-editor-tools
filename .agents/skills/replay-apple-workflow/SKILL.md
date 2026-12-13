@@ -77,6 +77,23 @@ the deliverable's framework. A routing skill is not a rendering backend.
   and dependencies. Reuse hash-matching results; never erase completion/partial
   records or resubmit an uncertain job to force progress. Isolate a blocked stage
   and continue independent authorized work without interrupting another agent.
+- **Game-screen + character bust layout defaults (2026-12-12)**:
+  - Never depend on Colab (`MATTE-HOSTS-v1.json` stays `{"hosts": []}`, `remote-orchestra`
+    stays `["mac"]`). Run local Apple Silicon MPS matting through `src/replay/source_matte_local.py`
+    into a single sequential `masks.mp4` (`layers=False` in `source_bust.prepared` and `relaid`).
+  - Keep `source_matte_local.IMG_SIZE = 1024` (native `ISNetDIS` resolution) and `RATE = 15`
+    with exterior-only static-background guard, centered temporal median + motion-adaptive EMA,
+    RGB-guided edge refinement (`guided_refine`), and interior hole filling (`fill_interior_holes`).
+    Never shrink `ISNetDIS` to 512 px (leaks backdrop/chat on raised-arm gestures) or apply
+    unrestricted static-background subtraction inside foreground silhouettes (punches slits in white
+    clothing).
+  - Always use the latest default ASR engine (**Cohere Transcribe 2.0**, `metal_asr_config`
+    `engine="cohere"` / `asr_context_streams publish-cohere` with native word clocks, skipping
+    whisper.cpp DTW) across all layouts including game/bust layouts.
+  - When specific export-group ranges require studio-grade 30 fps cutout polishing after delivery,
+    use `python -m replay.bust_segment_refine` (full 30 fps `1024×1024` + horizontal-flip TTA +
+    guided filter + automatic A/V duration & frame-count alignment), refresh revision metadata via
+    `update_revision_metadata`, and verify with `python -m replay.edit_completion check`.
 
 ## Per-video optimization through shared processing
 

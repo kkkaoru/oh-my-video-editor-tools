@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 
 from replay import source_bust as busted
+from replay import source_bust_sr
 from replay.core import ReplayError
-from replay.source_lead_in import video_pts
+from replay.source_lead_in import sha256, video_pts
+from replay.vertical_excerpt import even
 
 INSET = (1400, 540, 520, 520)
 WIDE = (1920, 1080)
@@ -779,25 +781,35 @@ def test_the_copy_carries_the_sources_colour_and_its_own_audio_codec() -> None:
 
 
 def test_a_fitted_picture_keeps_the_whole_screen_between_two_bars() -> None:
-    """``picture: "screen"`` keeps the measured game whole instead of cropping it to 9:16."""
+    """``picture: "screen"`` keeps the whole game screen placed above the half-screen bust."""
     shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
     assert shape.crop == PICTURE
-    # A 1600x832 screen at the canvas width: 1080 wide, 562 high, centred with equal bars.
     assert shape.picture[2] == 1080
     assert shape.picture[3] % 2 == 0
-    assert shape.picture[1] == (1920 - shape.picture[3]) // 2
+    # Positioned directly above the character (with top title margin preserved)
+    assert shape.picture[1] >= int(1920 * busted.SCREEN_TOP_MARGIN) - 2
+    assert shape.picture[1] + shape.picture[3] <= shape.placed[1] + 2
     assert shape.bars == (shape.picture[1], 1920 - shape.picture[1] - shape.picture[3])
-    assert shape.bars[0] == shape.bars[1]
-    assert shape.bars[0] > 0
+    assert shape.bars[0] > 0 and shape.bars[1] > 0
+    # Tall 4:3 screen still respects the top title margin
+    tall = busted.fitted_picture((0, 0, 1440, 1080), above_y=960)
+    assert tall[1] == even(1920 * busted.SCREEN_TOP_MARGIN)
+    # Without above_y, fitted_picture centres vertically
+    centred = busted.fitted_picture(PICTURE)
+    assert centred[1] == (1920 - centred[3]) // 2
 
 
 def test_a_fitted_picture_leaves_the_character_framed_by_the_canvas() -> None:
-    """She keeps the crop layout's size whatever shape the screen is."""
+    """In the default game-screen layout the bust fills the bottom half of the portrait canvas."""
     fitted = busted.placement(PICTURE, WIDE, INSET, screen=True)
     cropped = busted.placement(PICTURE, WIDE, INSET)
-    assert fitted.placed[2] == cropped.placed[2]
-    assert fitted.placed[3] == cropped.placed[3]
-    assert fitted.placed[1] == cropped.placed[1]
+    overhang = round(fitted.placed[3] * busted.OVERHANG)
+    visible_h = fitted.placed[3] - overhang
+    assert abs(visible_h - 1920 // 2) <= 2
+    assert fitted.placed[1] == 1920 - visible_h
+    assert fitted.placed[2] <= 1080
+    # Half-screen bust is larger than the 9:16 centre-crop overlay panel
+    assert fitted.placed[3] > cropped.placed[3]
 
 
 def test_a_fitted_picture_fills_the_canvas_with_a_blurred_copy() -> None:
@@ -953,13 +965,13 @@ def test_a_denser_matte_is_reused_and_cut_at_its_own_rate(tmp_path: Path) -> Non
     assert command[at - 5 : at - 3] == ["-framerate", "15"]
 
 
-def test_a_mat_that_missed_the_window_is_remade_not_replayed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_mat_read_at_another_rate_stops_the_copy_instead_of_being_deleted(
+    tmp_path: Path,
 ) -> None:
-    """A matte read at fifteen a second must not be replayed as the five-a-second one.
+    """A matte read at fifteen a second is not deleted on the way past.
 
-    The window it covered is measured by the copy, so a set made for another window is not this
-    sequence: it is thrown away and read again rather than cut at the wrong rate.
+    The copy cannot play it at five, and it is not a cache: an hour of another host's work is
+    kept, and the copy stops naming both readings (user, 2026-12-06).
     """
     directory = tmp_path / "copy"
     masks = directory / busted.MASKS
@@ -968,13 +980,10 @@ def test_a_mat_that_missed_the_window_is_remade_not_replayed(
     source.write_bytes(b"not really a movie")
     for index in range(30):
         (masks / f"mask-{index:05d}.png").write_bytes(b"x")
-    (masks / busted.MASKS_BOUNDS).write_text(
-        json.dumps({"width": 490, "height": 612, "bounds": [0, 0, 490, 612]}), encoding="utf-8"
-    )
     (directory / busted.MASKS_RECORD).write_text(
         json.dumps(
             {
-                "window": [1406, 568, 490, 490],
+                "window": [1406, 446, 490, 612],
                 "rate": 15,
                 "sourceSize": source.stat().st_size,
                 "seconds": 2.0,
@@ -984,15 +993,459 @@ def test_a_mat_that_missed_the_window_is_remade_not_replayed(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(busted, "seconds_of", lambda *_a, **_k: 2.0)
-    seen: list[Path] = []
+    with pytest.raises(ReplayError, match="read 15 times a second"):
+        busted.masks_for(source, directory, (1406, 568, 490, 490), matte="true")
+    assert len(list(masks.glob("mask-*.png"))) == 30
 
-    def watched(_matte: str, _source: Path, where: Path, *_rest: object, **_keys: object) -> None:
-        seen.append(where)
-        assert not list(where.glob("mask-*.png")), "the stale masks were kept"
 
-    monkeypatch.setattr(busted, "read_spans", watched)
-    with pytest.raises(ReplayError):
-        busted.masks_for(source, directory, (1406, 446, 490, 612), matte="true")
-    assert seen == [masks]
-    assert not list(masks.glob("mask-*.png"))
+def test_the_last_silhouette_is_held_for_the_fraction_a_rate_leaves(
+    tmp_path: Path,
+) -> None:
+    """A sequence one frame short of the picture is held, not read again.
+
+    Fifteen a second does not divide this duration, so the sequence ends a fraction of a frame
+    before the source and the copy's frame gate throws its last frame away (found 2026-12-06).
+    """
+    directory = tmp_path / "copy"
+    masks = directory / busted.MASKS
+    masks.mkdir(parents=True)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not really a movie")
+    for index in range(29):
+        (masks / f"mask-{index:05d}.png").write_bytes(b"silhouette")
+    (masks / busted.MASKS_BOUNDS).write_text(
+        json.dumps({"width": 490, "height": 612, "bounds": [0, 0, 490, 612]}), encoding="utf-8"
+    )
+    (directory / busted.MASKS_RECORD).write_text(
+        json.dumps(
+            {
+                "window": [1406, 446, 490, 612],
+                "rate": 15,
+                "sourceSize": source.stat().st_size,
+                "seconds": 2.0,
+                "count": 29,
+                "bounds": [0, 0, 490, 612],
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = busted.masks_for(source, directory, (1406, 446, 490, 612), matte="true")
+    assert found.rate == 15
+    assert len(list(masks.glob("mask-*.png"))) == 30
+    assert (masks / "mask-00029.png").read_bytes() == (masks / "mask-00028.png").read_bytes()
+
+
+def test_a_copy_whose_masks_were_retired_is_reused_not_rebuilt(
+    tmp_path: Path,
+) -> None:
+    """The copy remembers the density it was cut at after its masks are retired.
+
+    Reading the default five beside a fifteen-a-second copy made every later run rebuild
+    thirty-four minutes of video for nothing (found 2026-12-06).
+    """
+    directory = tmp_path / "bust"
+    directory.mkdir()
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not really a movie")
+    output = directory / source.name
+    output.write_bytes(b"a copy")
+    (directory / busted.MASKS).mkdir()
+    (directory / busted.RECORD).write_text(
+        json.dumps(
+            {
+                "source": str(source),
+                "sourceSize": source.stat().st_size,
+                "sourceSHA256": sha256(source),
+                "window": list(INSET),
+                "picture": list(PICTURE),
+                "matte": {"rate": 15, "tool": busted.MATTE},
+                "codeVersion": busted.CODE_VERSION,
+                "fitted": True,
+                "fill": busted.FILL,
+                "output": str(output),
+                "outputSHA256": sha256(output),
+                "seconds": 2.0,
+                "masks": 30,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(
+        busted, "masks_for", lambda *a, **k: pytest.fail("the retired masks were read again")
+    )
+    try:
+        found = busted.prepared(
+            source,
+            directory,
+            INSET,
+            ffmpeg="ffmpeg",
+            ffprobe="ffprobe",
+            native="native",
+            fitted=True,
+        )
+    finally:
+        monkeypatch.undo()
+    assert found == output
+
+
+def test_the_configured_host_is_the_one_the_copy_reads_on(tmp_path: Path) -> None:
+    """A checkout that names a matte host reads there, without anyone choosing one.
+
+    The game-screen pattern then runs on a new recording with no window, density or machine
+    picked by hand (user, 2026-12-06).
+    """
+    named = {
+        "hosts": [
+            {
+                "alias": "colab-replay",
+                "workspace": "/content",
+                "model": "/content/anime-seg",
+                "checkpoint": "/content/anime-seg/isnetis.ckpt",
+                "ffmpeg": "/usr/bin/ffmpeg",
+                "batch": 8,
+            }
+        ]
+    }
+    checkout = tmp_path / "checkout"
+    (checkout / "edits" / "work" / "recording-pipeline").mkdir(parents=True)
+    (checkout / "edits" / "work" / "recording-pipeline" / busted.MATTE_HOSTS).write_text(
+        json.dumps(named), encoding="utf-8"
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(busted, "checkout_root", lambda: checkout)
+    try:
+        found = busted.chosen_host()
+    finally:
+        monkeypatch.undo()
+    assert found is not None
+    assert found.alias == "colab-replay"
+    assert found.workspace == "/content"
+    assert found.batch == 8
+    assert found.windows is False
+
+
+def test_a_checkout_without_a_matte_host_reads_on_the_model_service(
+    tmp_path: Path,
+) -> None:
+    """No configuration means the model service, exactly as before."""
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(busted, "checkout_root", lambda: tmp_path)
+    try:
+        assert busted.chosen_host() is None
+    finally:
+        monkeypatch.undo()
+
+
+def test_scaled_bitrate_handles_megabits_and_kilobits() -> None:
+    assert busted.scaled_bitrate("10M", 0.35) == "3500k"
+    assert busted.scaled_bitrate("10000k", 0.35) == "3500k"
+    assert busted.scaled_bitrate("auto", 0.35) == "auto"
+
+
+def test_prepared_clears_stale_layers_on_retry_and_supports_single_stream(
+    tmp_path: Path,
+) -> None:
+    """Interrupted layer files must not block retries, and layers=False skips extra encodes."""
+    source = source_movie(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    native = tools / "apple-pro-apps"
+    native.write_text("", encoding="utf-8")
+    fake_picture(tools)
+    fake_matte(tools)
+    inset = (140, 80, 96, 96)
+
+    with_layers = tmp_path / "with-layers"
+    stale_dir = with_layers / busted.LAYERS
+    stale_dir.mkdir(parents=True)
+    for stale in (busted.LAYER_BACKGROUND, busted.LAYER_CHARACTER, busted.LAYER_ALPHA):
+        (stale_dir / stale).write_bytes(b"interrupted")
+    out = busted.prepared(
+        source, with_layers, inset, ffmpeg="ffmpeg", ffprobe="ffprobe", native=str(native)
+    )
+    assert out.is_file()
+    assert (stale_dir / busted.LAYERS_RECORD).is_file()
+
+    single = tmp_path / "single-stream"
+    out_single = busted.prepared(
+        source,
+        single,
+        inset,
+        ffmpeg="ffmpeg",
+        ffprobe="ffprobe",
+        native=str(native),
+        layers=False,
+    )
+    assert out_single.is_file()
+    assert not (single / busted.LAYERS).exists()
+
+
+def test_prepared_uses_local_matte_movie_and_reuses_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local MPS matte writes a single masks.mp4, composes from it, and cleans it up."""
+    from replay import source_matte_local as local_matte
+
+    source = source_movie(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    native = tools / "apple-pro-apps"
+    native.write_text("", encoding="utf-8")
+    fake_picture(tools)
+    fake_matte(tools)
+    inset = (140, 80, 96, 96)
+    directory = tmp_path / "local-mps"
+    fake_model = tmp_path / "anime-seg"
+    fake_model.mkdir()
+
+    def fake_read(
+        src: Path,
+        out_dir: Path,
+        window: tuple[int, int, int, int],
+        *,
+        seconds: float,
+        ffmpeg: str,
+        ffprobe: str,
+        model_dir: Path | None = None,
+    ) -> local_matte.LocalMatte:
+        assert model_dir == fake_model
+        movie = out_dir / local_matte.MASKS_MOVIE
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=white:s={window[2]}x{window[3]}:r=15:d={seconds}",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(movie),
+            ],
+            check=True,
+        )
+        bounds = (0, 0, window[2], window[3])
+        (out_dir / local_matte.MASKS_RECORD).write_text(
+            json.dumps(
+                {
+                    "window": list(window),
+                    "rate": 15,
+                    "sourceSize": src.stat().st_size,
+                    "seconds": seconds,
+                    "count": 15,
+                    "bounds": list(bounds),
+                    "movie": local_matte.MASKS_MOVIE,
+                    "backend": local_matte.BACKEND,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return local_matte.LocalMatte(movie, bounds, rate=15, count=15)
+
+    monkeypatch.setattr(local_matte, "read", fake_read)
+    out = busted.prepared(
+        source,
+        directory,
+        inset,
+        ffmpeg="ffmpeg",
+        ffprobe="ffprobe",
+        native=str(native),
+        layers=False,
+        local_model=fake_model,
+    )
+    assert out.is_file()
+    assert not (directory / local_matte.MASKS_MOVIE).exists()
+    receipt = json.loads((directory / busted.RECORD).read_text(encoding="utf-8"))
+    assert receipt["matte"] == {"rate": 15, "tool": local_matte.BACKEND}
+    assert receipt["masks"] == 15
+
+    # Re-calling prepared() reuses the completed bust copy without running matte again.
+    monkeypatch.setattr(local_matte, "read", lambda *a, **k: pytest.fail("should reuse"))
+    assert (
+        busted.prepared(
+            source,
+            directory,
+            inset,
+            ffmpeg="ffmpeg",
+            ffprobe="ffprobe",
+            native=str(native),
+            layers=False,
+            local_model=fake_model,
+        )
+        == out
+    )
+
+
+def test_large_png_mask_directory_is_packed_into_a_single_movie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large legacy PNG mask sequence packs sequentially into masks.mp4 before encoding."""
+    directory = tmp_path / "copy"
+    masks = directory / busted.MASKS
+    masks.mkdir(parents=True)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not really a movie")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=64x64:r=5:d=1",
+            "-frames:v",
+            "5",
+            "-start_number",
+            "0",
+            str(masks / "mask-%05d.png"),
+        ],
+        check=True,
+    )
+    (directory / busted.MASKS_RECORD).write_text(
+        json.dumps(
+            {
+                "window": [0, 0, 64, 64],
+                "rate": 5,
+                "sourceSize": source.stat().st_size,
+                "seconds": 1.0,
+                "count": 5,
+                "bounds": [0, 0, 64, 64],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(busted, "PACK_PNG_THRESHOLD", 5)
+    found = busted.masks_for(source, directory, (0, 0, 64, 64), matte="true", ffmpeg="ffmpeg")
+    assert found.directory == directory / "masks.mp4"
+    assert found.directory.is_file()
+    assert not masks.exists()
+    assert found.count == 5
+
+
+def test_enhanced_character_graphs_and_commands_wire_third_input(tmp_path: Path) -> None:
+    """Pre-enhanced character streams enter as input [2:v] without re-cropping [0:v]."""
+    shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
+    sr_movie = tmp_path / "character-sr.mp4"
+    stream: dict[str, object] = {"r_frame_rate": "30/1", "time_base": "1/15360"}
+    audio: dict[str, object] = {"codec_name": "aac"}
+
+    fg = busted.graph(shape, "30/1", frames=30, enhanced_character=True)
+    assert "[2:v]scale=" in fg and "[0:v]split=2" not in fg
+    cmd = busted.render_command(
+        tmp_path / "src.mp4",
+        tmp_path / "out.mp4",
+        shape,
+        stream,
+        audio,
+        ffmpeg="ffmpeg",
+        masks=tmp_path / "masks",
+        frames=30,
+        character=sr_movie,
+    )
+    assert str(sr_movie) in cmd and "[2:v]scale=" in cmd[cmd.index("-filter_complex") + 1]
+
+    lg_comp = busted.layers_graph(shape, "30/1", composite=True, frames=30, enhanced_character=True)
+    lg_only = busted.layers_graph(
+        shape, "30/1", composite=False, frames=30, enhanced_character=True
+    )
+    assert "[2:v]scale=" in lg_comp and "[0:v]split=2" not in lg_comp
+    assert "[2:v]scale=" in lg_only and "[0:v]split=2" not in lg_only
+    lcmd = busted.layers_command(
+        tmp_path / "src.mp4",
+        tmp_path / "layers",
+        shape,
+        stream,
+        audio,
+        ffmpeg="ffmpeg",
+        masks=tmp_path / "masks",
+        copy=tmp_path / "copy.mp4",
+        frames=30,
+        character=sr_movie,
+    )
+    assert str(sr_movie) in lcmd
+
+
+def test_fitted_prepared_enhances_character_before_compositing_and_retires_intermediate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Game-screen bust copies enhance only the character crop before compositing, then clean up."""
+    source = source_movie(tmp_path)
+    native = tmp_path / "release" / "apple-pro-apps"
+    native.parent.mkdir(parents=True)
+    native.write_text("", encoding="utf-8")
+    fake_matte(native.parent)
+    fake_picture(native.parent)
+    directory = tmp_path / "bust"
+
+    seen: list[tuple[tuple[int, int, int, int], tuple[int, int]]] = []
+
+    def fake_enhance(
+        src: Path,
+        out_dir: Path,
+        crop: tuple[int, int, int, int],
+        size: tuple[int, int],
+        stream: dict[str, object],
+        *,
+        frames: int,
+        ffmpeg: str,
+        python: Path,
+        model: Path,
+        checkout: Path,
+    ) -> Path:
+        seen.append((crop, size))
+        out = out_dir / "character-sr.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(src),
+                "-vf",
+                f"crop={crop[2]}:{crop[3]}:{crop[0]}:{crop[1]},scale={size[0]}:{size[1]}",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(out),
+            ],
+            check=True,
+        )
+        (out_dir / "character-sr.json").write_text("{}", encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(source_bust_sr, "enhance_character", fake_enhance)
+    copy = busted.prepared(
+        source,
+        directory,
+        (0, 0, 240, 180),
+        ffmpeg="ffmpeg",
+        ffprobe="ffprobe",
+        native=str(native),
+        fitted=True,
+        layers=False,
+        sr_runtime=(tmp_path / "python", tmp_path / "realesr-animevideov3.pth"),
+    )
+    assert size_of(copy) == "1080,1920,1:1"
+    assert video_pts(copy, "ffprobe") == video_pts(source, "ffprobe")
+    assert len(seen) == 1
+    assert seen[0][0] == (0, 0, 240, 180)
+    assert not (directory / "character-sr.mp4").exists()
+    assert not (directory / "character-sr.json").exists()
+    recorded = json.loads((directory / busted.RECORD).read_text(encoding="utf-8"))
+    assert recorded["codeVersion"] == busted.CODE_VERSION
+    assert recorded["characterSR"]["model"] == "realesr-animevideov3.pth"
+    assert recorded["characterSR"]["size"] == list(seen[0][1])
+    assert len(recorded["screenRect"]) == 4
+
+    # Chosen SR runtime helper delegates to source_bust_sr.available
+    monkeypatch.setattr(busted, "checkout_root", lambda: tmp_path)
+    assert busted.chosen_sr_runtime() is None

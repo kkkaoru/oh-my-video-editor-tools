@@ -26,8 +26,10 @@ Every frame keeps its PTS; video is HEVC as in ``source_decodable``, audio is co
 as there. No ``+faststart``: only local tools read this copy.
 """
 
+import functools
 import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -35,10 +37,17 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+from replay import (
+    face_columns_sr,
+    source_bust_sr,
+    source_matte_local,
+    source_matte_remote,
+    video_config,
+)
 from replay import source_decodable as decodable
-from replay import video_config
 from replay.core import ReplayError
 from replay.recordings import record
+from replay.repository import root as checkout_root
 from replay.source_lead_in import BITRATE, COLOUR, sha256, video_pts, video_stream
 from replay.vertical_excerpt import CANVAS, even
 
@@ -46,7 +55,7 @@ DIRECTORY = "source-bust"
 RECORD = "bust.json"
 # The copy's own pixels: a version bump here says an existing copy must be remade. Adding the
 # separated layers beside it does not change the copy, so they are versioned apart.
-CODE_VERSION = "bust-v5"
+CODE_VERSION = "bust-v6"
 LAYERS_VERSION = "layers-v1"
 # The layers kept apart beside the copy: the picture behind her, her cut-out without the picture,
 # the mask that cuts her out, and the record that says where each one goes.
@@ -63,6 +72,12 @@ IDENTITY = ("source", "sourceSize", "sourceSHA256", "window", "picture", "matte"
 # The panel's largest size on the canvas, as shares of its width and height.
 PANEL_SHARE = 0.62
 PANEL_HEIGHT_SHARE = 0.46
+# Default game-screen layout (``picture: "screen"``, user 2026-12-14): the bust character fills
+# the bottom half of the portrait canvas (visible height 50%), enhanced to high quality before
+# compositing, with the full-width game screen placed above her below the top title margin.
+SCREEN_PANEL_SHARE = 1.0
+SCREEN_PANEL_HEIGHT_SHARE = 0.50
+SCREEN_TOP_MARGIN = 0.14
 # Share of the panel that hangs past the canvas's bottom edge. A bust window is measured from her
 # face, so its last tenth is the page she stands on — a decorated page's border, or the table under
 # her — and a panel flush with the edge would draw that band across the whole canvas.
@@ -247,29 +262,40 @@ def placement(
         if screen
         else inside(picture, ASPECT)
     )
-    # The excerpt's scale, held to the panel's largest share of the canvas. A fitted picture is
-    # scaled to the canvas itself, so the character is framed by the canvas alone.
-    scale = min(
-        PANEL_SHARE * CANVAS[0] / inset_width,
-        PANEL_HEIGHT_SHARE * CANVAS[1] / inset_height,
-    )
-    if not screen:
-        scale = min(scale, CANVAS[0] / crop[2])
+    if screen:
+        # Game-screen default layout (user, 2026-12-14): the visible bust character fills the
+        # bottom half of the canvas (up to full canvas width), with the full-width game screen
+        # placed above her over the blurred background.
+        target_height = (SCREEN_PANEL_HEIGHT_SHARE * CANVAS[1]) / (1.0 - OVERHANG)
+        scale = min(
+            SCREEN_PANEL_SHARE * CANVAS[0] / inset_width,
+            target_height / inset_height,
+        )
+    else:
+        # The excerpt's scale, held to the panel's largest share of the canvas.
+        scale = min(
+            PANEL_SHARE * CANVAS[0] / inset_width,
+            PANEL_HEIGHT_SHARE * CANVAS[1] / inset_height,
+            CANVAS[0] / crop[2],
+        )
     placed_width, placed_height = even(inset_width * scale), even(inset_height * scale)
-    if placed_height > CANVAS[1] // 2:
-        raise ReplayError("The bust window is too large for the bottom of the portrait canvas")
     # The cut-out keeps her own silhouette, so it sits flush with the canvas edge she is cut by
     # (the excerpt's 48-pixel margin is what a rectangular panel needed under its border). The
     # window's last rows are the page she stands on, so the panel starts a little below the edge:
     # what hangs past the canvas is that page, not her.
     overhang = round(placed_height * OVERHANG)
-    fitted = fitted_picture(crop) if screen else (0, 0, CANVAS[0], CANVAS[1])
+    if (not screen and placed_height > CANVAS[1] // 2) or (
+        screen and placed_height - overhang > CANVAS[1] // 2 + 2
+    ):
+        raise ReplayError("The bust window is too large for the bottom of the portrait canvas")
+    placed_y = CANVAS[1] - placed_height + overhang
+    fitted = fitted_picture(crop, above_y=placed_y) if screen else (0, 0, CANVAS[0], CANVAS[1])
     return Placement(
         crop=crop,
         inset=(x, y, inset_width, inset_height),
         placed=(
             even((CANVAS[0] - placed_width) / 2),
-            CANVAS[1] - placed_height + overhang,
+            placed_y,
             placed_width,
             placed_height,
         ),
@@ -279,15 +305,24 @@ def placement(
     )  # fmt: skip
 
 
-def fitted_picture(crop: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """The canvas rectangle a whole measured picture fills: the canvas width, centred, or the
-    canvas height when the picture is taller than it is wide."""
+def fitted_picture(
+    crop: tuple[int, int, int, int], *, above_y: int | None = None
+) -> tuple[int, int, int, int]:
+    """The canvas rectangle a whole measured picture fills: full canvas width, placed directly
+    above ``above_y`` (keeping ``SCREEN_TOP_MARGIN`` clear for the title) when given, or centred
+    vertically otherwise."""
     _, _, crop_width, crop_height = crop
     scale = min(CANVAS[0] / crop_width, CANVAS[1] / crop_height)
     placed_width, placed_height = even(crop_width * scale), even(crop_height * scale)
+    if above_y is None:
+        placed_y = even((CANVAS[1] - placed_height) / 2)
+    else:
+        top_margin = even(CANVAS[1] * SCREEN_TOP_MARGIN)
+        placed_y = max(top_margin, even(above_y - placed_height))
+        placed_y = min(placed_y, max(0, CANVAS[1] - placed_height))
     return (
         even((CANVAS[0] - placed_width) / 2),
-        even((CANVAS[1] - placed_height) / 2),
+        placed_y,
         placed_width,
         placed_height,
     )
@@ -319,8 +354,18 @@ def background(shape: Placement) -> str:
     )
 
 
-def graph(shape: Placement, fps: str, *, frames: int | None = None) -> str:
-    """The filter graph: the centre crop as the picture, the cut-out character over its bottom.
+def graph(
+    shape: Placement,
+    fps: str,
+    *,
+    frames: int | None = None,
+    enhanced_character: bool = False,
+) -> str:
+    """The filter graph: the picture/background, the cut-out character over its bottom.
+
+    When ``enhanced_character`` is true, input ``[2:v]`` supplies the pre-enhanced character crop
+    (from ``replay.source_bust_sr``) at ``placed_w x placed_h`` instead of Lanczos-scaling from
+    ``[0:v]``.
 
     The masks arrive at ``MATTE_RATE`` per second and are resampled to the source's own ``fps``
     before they are merged as the window's alpha, so a mask is held until the next one rather than
@@ -328,16 +373,25 @@ def graph(shape: Placement, fps: str, *, frames: int | None = None) -> str:
     of the source's final ``1/MATTE_RATE`` seconds, so resampled they can outlast it, and an
     overlay whose second input is longer than the first repeats the first's last frame to the end
     of the second — one or two frames the source never had."""
-    crop_x, crop_y, crop_w, crop_h = shape.crop
     x, y, width, height = shape.inset
     placed_x, placed_y, placed_w, placed_h = shape.placed
     # The masks cover the measured window; the panel frames her silhouette inside it.
     mask_x, mask_y = x - shape.window[0], y - shape.window[1]
+    if enhanced_character:
+        prefix = (
+            f"[0:v]{background(shape)}[bg];"
+            f"[2:v]scale={placed_w}:{placed_h}:flags=lanczos,setsar=1,"
+            f"{ending(frames)}setpts=PTS-STARTPTS[window];"
+        )
+    else:
+        prefix = (
+            f"[0:v]split=2[a][b];"
+            f"[a]{background(shape)}[bg];"
+            f"[b]crop={width}:{height}:{x}:{y},"
+            f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
+        )
     return (
-        f"[0:v]split=2[a][b];"
-        f"[a]{background(shape)}[bg];"
-        f"[b]crop={width}:{height}:{x}:{y},"
-        f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
+        f"{prefix}"
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
         f"scale={placed_w}:{placed_h}:flags=bicubic,"
         f"fps={fps},{ending(frames)}setpts=PTS-STARTPTS[mask];"
@@ -347,22 +401,35 @@ def graph(shape: Placement, fps: str, *, frames: int | None = None) -> str:
 
 
 def layers_graph(
-    shape: Placement, fps: str, *, composite: bool = True, frames: int | None = None
+    shape: Placement,
+    fps: str,
+    *,
+    composite: bool = True,
+    frames: int | None = None,
+    enhanced_character: bool = False,
 ) -> str:
     """The same composition as ``graph``, but with each part left on its own output.
 
     ``[bg]`` is the picture the canvas is filled with, ``[char]`` her cut-out over black at the
     panel's size, and ``[alpha]`` the grey mask that cuts her out. A viewer lays the two over each
     other; ``composite`` adds the copy the pipeline reads, so both stay in step."""
-    crop_x, crop_y, crop_w, crop_h = shape.crop
     x, y, width, height = shape.inset
     placed_x, placed_y, placed_w, placed_h = shape.placed
     mask_x, mask_y = x - shape.window[0], y - shape.window[1]
-    picture = f"[a]{background(shape)}"
-    window = (
-        f"[b]crop={width}:{height}:{x}:{y},"
-        f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
-    )
+    if enhanced_character:
+        source_split = ""
+        picture = f"[0:v]{background(shape)}"
+        window = (
+            f"[2:v]scale={placed_w}:{placed_h}:flags=lanczos,setsar=1,"
+            f"{ending(frames)}setpts=PTS-STARTPTS[window];"
+        )
+    else:
+        source_split = "[0:v]split=2[a][b];"
+        picture = f"[a]{background(shape)}"
+        window = (
+            f"[b]crop={width}:{height}:{x}:{y},"
+            f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
+        )
     mask = (
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
         f"scale={placed_w}:{placed_h}:flags=bicubic,"
@@ -370,7 +437,7 @@ def layers_graph(
     )
     if not composite:
         return (
-            f"[0:v]split=2[a][b];"
+            f"{source_split}"
             f"{picture}[bg];"
             f"{window}"
             f"{mask}"
@@ -379,7 +446,7 @@ def layers_graph(
             f"[cut]format=yuv420p[char]"
         )
     return (
-        f"[0:v]split=2[a][b];"
+        f"{source_split}"
         f"{picture}[bga];"
         f"[bga]split=2[bg][bgmix];"
         f"{window}"
@@ -390,6 +457,65 @@ def layers_graph(
         f"[charmix]format=yuv420p[char];"
         f"[bgmix][cutmix]overlay={placed_x}:{placed_y}:eof_action=repeat,format=yuv420p[v]"
     )
+
+
+def masks_input(masks: Path, rate: int) -> list[str]:
+    """FFmpeg input arguments for either a single matte movie (``masks.mp4``) or a PNG directory."""
+    if masks.is_file():
+        return ["-i", str(masks)]
+    return ["-framerate", str(rate), "-start_number", "0", "-i", str(masks / "mask-%05d.png")]
+
+
+@functools.lru_cache(maxsize=4)
+def hardware_hevc_available(ffmpeg: str) -> bool:
+    """Whether hardware ``hevc_videotoolbox`` can open a compression session right now."""
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=30:d=0.1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "hevc_videotoolbox",
+                "-b:v",
+                "2M",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def video_encoder(ffmpeg: str, bitrate: str) -> list[str]:
+    """Hardware HEVC when VideoToolbox is available, else fast QuickTime-compatible libx264."""
+    if hardware_hevc_available(ffmpeg):
+        return ["-c:v", "hevc_videotoolbox", "-b:v", bitrate, "-tag:v", "hvc1"]
+    return [
+        "-c:v",
+        "libx264",
+        "-crf",
+        "16",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-tag:v",
+        "avc1",
+    ]
 
 
 def render_command(
@@ -403,6 +529,7 @@ def render_command(
     masks: Path,
     rate: int = MATTE_RATE,
     frames: int | None = None,
+    character: Path | None = None,
 ) -> list[str]:
     colour = [
         argument
@@ -417,13 +544,29 @@ def render_command(
     )
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
-        "-framerate", str(rate), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
-        "-filter_complex", graph(shape, str(stream["r_frame_rate"]), frames=frames),
+        *masks_input(masks, rate),
+        *(["-i", str(character)] if character is not None else []),
+        "-filter_complex",
+        graph(
+            shape,
+            str(stream["r_frame_rate"]),
+            frames=frames,
+            enhanced_character=character is not None,
+        ),
         "-map", "[v]", "-map", "0:a", "-fps_mode", "passthrough",
         "-enc_time_base", str(Fraction(str(stream["time_base"]))),
-        "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour, *audio_codec,
-        str(output),
+        *video_encoder(ffmpeg, BITRATE),
+        *colour, *audio_codec, str(output),
     ]  # fmt: skip
+
+
+def scaled_bitrate(bitrate: str, share: float) -> str:
+    """Scale an FFmpeg bitrate literal (``10M`` or ``10000k``) to kilobits per second."""
+    if bitrate.endswith("M"):
+        return f"{float(bitrate[:-1]) * 1000 * share:.0f}k"
+    if bitrate.endswith("k"):
+        return f"{float(bitrate[:-1]) * share:.0f}k"
+    return bitrate
 
 
 def layers_command(
@@ -438,6 +581,7 @@ def layers_command(
     copy: Path | None,
     rate: int = MATTE_RATE,
     frames: int | None = None,
+    character: Path | None = None,
 ) -> list[str]:
     """The copy, its two layers and the mask, all from one decode of the source.
 
@@ -457,28 +601,35 @@ def layers_command(
     frame_rate = str(stream["r_frame_rate"])
     time_base = str(Fraction(str(stream["time_base"])))
     timing = ["-fps_mode", "passthrough", "-enc_time_base", time_base]
-    panel = f"{int(BITRATE) * PANEL_BITRATE_SHARE:.0f}k" if BITRATE.endswith("k") else BITRATE
+    panel = scaled_bitrate(BITRATE, PANEL_BITRATE_SHARE)
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
-        "-framerate", str(rate), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
+        *masks_input(masks, rate),
+        *(["-i", str(character)] if character is not None else []),
         "-filter_complex",
-        layers_graph(shape, frame_rate, composite=copy is not None, frames=frames),
+        layers_graph(
+            shape,
+            frame_rate,
+            composite=copy is not None,
+            frames=frames,
+            enhanced_character=character is not None,
+        ),
         *(
             ["-map", "[v]", "-map", "0:a", *timing,
-             "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour,
-             *audio_codec, str(copy)]  # fmt: skip
+             *video_encoder(ffmpeg, BITRATE),
+             *colour, *audio_codec, str(copy)]  # fmt: skip
             if copy is not None
             else []
         ),
         "-map", "[bg]", *timing,
-        "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour,
-        str(directory / LAYER_BACKGROUND),
+        *video_encoder(ffmpeg, BITRATE),
+        *colour, str(directory / LAYER_BACKGROUND),
         "-map", "[char]", *timing,
-        "-c:v", "hevc_videotoolbox", "-b:v", panel, "-tag:v", "hvc1", *colour,
-        str(directory / LAYER_CHARACTER),
+        *video_encoder(ffmpeg, panel),
+        *colour, str(directory / LAYER_CHARACTER),
         "-map", "[alpha]", *timing,
-        "-c:v", "hevc_videotoolbox", "-b:v", "2500k", "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
-        str(directory / LAYER_ALPHA),
+        *video_encoder(ffmpeg, "2500k"),
+        "-pix_fmt", "yuv420p", str(directory / LAYER_ALPHA),
     ]  # fmt: skip
 
 
@@ -749,11 +900,13 @@ def seconds_of(source: Path, ffprobe: str) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Masks:
-    """The window's masks and the box her silhouette fills inside that window."""
+    """The window's masks (PNG directory or single ``masks.mp4``) and silhouette bounding box."""
 
     directory: Path
     bounds: tuple[int, int, int, int]  # x, y, width, height in window pixels
-    rate: int = MATTE_RATE  # masks per second; a remote matte reads them denser
+    rate: int = MATTE_RATE  # masks per second; anime-segmentation reads them denser
+    count: int | None = None  # recorded mask count (avoids globbing when masks is a single movie)
+    tool: str = MATTE
 
     @property
     def cut(self) -> bool:
@@ -904,13 +1057,136 @@ def bounds_of(masks: Path) -> tuple[int, int, int, int]:
     return x, y, w, h
 
 
+def extended(
+    masks: Path, receipt: Path, recorded: dict[str, object], needed: int, made: int
+) -> int:
+    """Hold the last silhouette for the fraction of a frame the rate leaves uncovered.
+
+    A rate that does not divide the duration ends the sequence a fraction of a frame before the
+    picture, and the copy's frame gate then throws its last frame away ("moved a source frame",
+    found 2026-12-06). The last mask is repeated for that fraction — the same picture the cut-out
+    would have drawn — and the receipt follows the sequence.
+    """
+    last = masks / f"mask-{made - 1:05d}.png"
+    if made < 1 or needed <= made or needed - made > MATTE_RATE or not last.is_file():
+        return made
+    held = last.read_bytes()
+    for index in range(made, needed):
+        (masks / f"mask-{index:05d}.png").write_bytes(held)
+    recorded["count"] = needed
+    receipt.write_text(json.dumps(recorded, indent=1) + "\n", encoding="utf-8")
+    return needed
+
+
+MATTE_HOSTS = "MATTE-HOSTS-v1.json"
+"""The hosts a matte may be read on, beside the pipeline's defaults.
+
+A game-screen recording is read by ``source_matte_remote`` at fifteen masks a second when this file
+names a host, and by the model service at five when it does not: the pattern then runs on a new
+recording without anyone choosing a window, a density or a machine (user, 2026-12-06)."""
+
+
+def chosen_host() -> source_matte_remote.Host | None:
+    """The first host the checkout's matte configuration names, else the model service."""
+    found = checkout_root() / "edits" / "work" / "recording-pipeline" / MATTE_HOSTS
+    if not found.is_file():
+        return None
+    named = record(json.loads(found.read_text(encoding="utf-8"))).get("hosts")
+    if not isinstance(named, list) or not named:
+        return None
+    first = named[0]
+    if not isinstance(first, dict):
+        raise ReplayError(f"{MATTE_HOSTS} names a host as an object, not {first!r}")
+    return source_matte_remote.Host(
+        alias=str(first["alias"]),
+        workspace=str(first["workspace"]),
+        model=str(first["model"]),
+        checkpoint=str(first["checkpoint"]),
+        ffmpeg=str(first["ffmpeg"]),
+        batch=int(str(first.get("batch", source_matte_remote.BATCH))),
+        python=str(first.get("python", "python3")),
+        windows=bool(first.get("windows", False)),
+    )
+
+
+# A PNG mask directory this large (tens of thousands of tiny files) hammers external SSDs when read
+# beside a simultaneous video encode; pack it once sequentially into ``masks.mp4`` first.
+PACK_PNG_THRESHOLD = 1000
+
+
+def pack_png_masks(
+    directory: Path,
+    masks: Path,
+    receipt: Path,
+    recorded: dict[str, object],
+    *,
+    rate: int,
+    ffmpeg: str,
+) -> Path:
+    """Pack an existing PNG mask sequence into one sequential ``masks.mp4`` and retire the PNGs."""
+    target = directory / source_matte_local.MASKS_MOVIE
+    partial = directory / f"partial-{source_matte_local.MASKS_MOVIE}"
+    partial.unlink(missing_ok=True)
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-framerate",
+            str(rate),
+            "-start_number",
+            "0",
+            "-i",
+            str(masks / "mask-%05d.png"),
+            "-c:v",
+            "libx264",
+            "-crf",
+            source_matte_local.MASK_CRF,
+            "-preset",
+            source_matte_local.MASK_PRESET,
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(partial),
+        ],
+        check=True,
+        stdin=subprocess.DEVNULL,
+    )
+    partial.replace(target)
+    updated = {**recorded, "movie": source_matte_local.MASKS_MOVIE}
+    receipt.write_text(json.dumps(updated, indent=1) + "\n", encoding="utf-8")
+    for old in list(masks.glob("mask-*.png")) + list(masks.glob("masks-bounds*.json")):
+        old.unlink()
+    masks.rmdir()
+    return target
+
+
+def chosen_local_model() -> Path | None:
+    """The checkout's pinned local anime-seg model directory when ready on Apple Silicon MPS."""
+    checkout = checkout_root()
+    if source_matte_local.available(checkout):
+        return checkout / source_matte_local.MODEL_DIR
+    return None
+
+
+def chosen_sr_runtime() -> tuple[Path, Path] | None:
+    """The checkout's local character super-resolution Python runtime and pinned model weights."""
+    return source_bust_sr.available(checkout_root())
+
+
 def masks_for(
     source: Path,
     directory: Path,
     inset: tuple[int, int, int, int],
     *,
     matte: str,
+    ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
+    remote: source_matte_remote.Host | None = None,
+    local_model: Path | None = None,
 ) -> Masks:
     """The window's foreground masks for the whole source, made once.
 
@@ -918,15 +1194,58 @@ def masks_for(
     prefix of the sequence, and a copy composed from a prefix holds the last mask still for the
     rest of the recording. Only a sequence whose receipt says it reached the source's end is
     reused; anything else is remade.
+
+    ``local_model`` runs the pinned anime-segmentation model locally on Apple Silicon MPS into one
+    sequential ``masks.mp4`` at fifteen masks a second (no Colab, no 95,000-file PNG directory).
+    ``remote`` reads the sequence on another machine (``source_matte_remote``) when explicitly
+    configured. Both are skipped when a valid sequence matching this window is already beside the
+    copy.
     """
     masks = directory / MASKS
     receipt = directory / MASKS_RECORD
+    if receipt.is_file():
+        recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
+        bounds = recorded.get("bounds")
+        held = recorded.get("rate")
+        rate = held if isinstance(held, int) and held >= 1 else MATTE_RATE
+        movie_name = recorded.get("movie")
+        if (
+            isinstance(movie_name, str)
+            and (directory / movie_name).is_file()
+            and recorded.get("window") == list(inset)
+            and isinstance(held, int)
+            and rate == held
+            and recorded.get("sourceSize") == source.stat().st_size
+            and isinstance(recorded.get("count"), int)
+            and isinstance(recorded.get("seconds"), (int, float))
+            and int(str(recorded["count"])) >= int(float(str(recorded["seconds"])) * rate) - 1
+            and isinstance(bounds, list)
+            and len(bounds) == 4
+        ):
+            box = [int(str(value)) for value in bounds]
+            backend = recorded.get("backend")
+            tool = str(backend) if isinstance(backend, str) and backend else MATTE
+            return Masks(
+                directory / movie_name,
+                (box[0], box[1], box[2], box[3]),
+                rate,
+                count=int(str(recorded["count"])),
+                tool=tool,
+            )
     if masks.is_dir() and receipt.is_file():
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         made = len(list(masks.glob("mask-*.png")))
         bounds = recorded.get("bounds")
         held = recorded.get("rate")
         rate = held if isinstance(held, int) and held >= 1 else MATTE_RATE
+        if isinstance(recorded.get("seconds"), float):
+            made = extended(
+                masks,
+                receipt,
+                recorded,
+                math.ceil(float(str(recorded["seconds"])) * rate),
+                made,
+            )
         if (
             recorded.get("window") == list(inset)
             and isinstance(held, int)
@@ -939,16 +1258,48 @@ def masks_for(
             and len(bounds) == 4
         ):
             box = [int(str(value)) for value in bounds]
-            return Masks(masks, (box[0], box[1], box[2], box[3]), rate)
+            if made >= PACK_PNG_THRESHOLD:
+                packed = pack_png_masks(
+                    directory, masks, receipt, recorded, rate=rate, ffmpeg=ffmpeg
+                )
+                return Masks(packed, (box[0], box[1], box[2], box[3]), rate, count=made)
+            return Masks(masks, (box[0], box[1], box[2], box[3]), rate, count=made)
+    if remote is not None:
+        read = source_matte_remote.read(
+            remote, source, directory, inset, seconds=seconds_of(source, ffprobe)
+        )
+        return Masks(read.directory, read.bounds, read.rate, count=read.count)
+    if local_model is not None:
+        local = source_matte_local.read(
+            source,
+            directory,
+            inset,
+            seconds=seconds_of(source, ffprobe),
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            model_dir=local_model,
+        )
+        return Masks(
+            local.path,
+            local.bounds,
+            local.rate,
+            count=local.count,
+            tool=source_matte_local.BACKEND,
+        )
     masks.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A sequence read at another density is not this one: the copy would play it at the wrong
-    # speed, and her silhouette would run ahead of the picture. It is thrown away, not reused.
+    # speed, and her silhouette would run ahead of the picture. It is not replayed, and it is not
+    # deleted either — an hour of another host's work is not a cache to drop on the way past
+    # (user, 2026-12-06: 87,440 masks were thrown away here). The copy stops and names both
+    # readings so the window can be put right.
     if receipt.is_file():
-        held = record(json.loads(receipt.read_text(encoding="utf-8"))).get("rate")
-        if held != MATTE_RATE:
-            for old in list(masks.glob("mask-*.png")) + list(masks.glob("masks-bounds*.json")):
-                old.unlink()
-            receipt.unlink()
+        held = record(json.loads(receipt.read_text(encoding="utf-8")))
+        if held.get("rate") != MATTE_RATE:
+            raise ReplayError(
+                f"The foreground matte in {masks} was read {held.get('rate')} times a second for"
+                f" {held.get('window')}; this copy reads {MATTE_RATE} for {list(inset)}. Move it"
+                " aside or read it again at this rate and window"
+            )
     duration = seconds_of(source, ffprobe)
     total = int(round(duration * MATTE_RATE))
     if total < 1:
@@ -997,7 +1348,7 @@ def masks_for(
         + "\n",
         encoding="utf-8",
     )
-    return Masks(masks, (box[0], box[1], box[2], box[3]))
+    return Masks(masks, (box[0], box[1], box[2], box[3]), count=count)
 
 
 def prepared(
@@ -1009,8 +1360,16 @@ def prepared(
     ffprobe: str,
     native: str,
     fitted: bool = False,
+    remote: source_matte_remote.Host | None = None,
+    layers: bool = True,
+    local_model: Path | None = None,
+    sr_runtime: tuple[Path, Path] | None = None,
 ) -> Path:
     """The verified bust copy of ``source``, made once: a later window makes another copy.
+
+    ``local_model`` runs the pinned anime-segmentation model locally on Apple Silicon MPS into one
+    sequential ``masks.mp4`` at fifteen masks a second (no Colab dependency). ``remote`` names a
+    remote matte host when explicitly configured; otherwise the model service reads five a second.
 
     ``fitted`` keeps the measured screen whole between bars instead of cropping it to 9:16, so a
     recording whose intent changed that way needs another copy and the record says which one it
@@ -1018,14 +1377,30 @@ def prepared(
     if directory.resolve() == source.resolve().parent:
         raise ReplayError("The bust copy needs a directory apart from its source")
     output, receipt = directory / source.name, directory / RECORD
-    # The masks say how densely they were read, and the copy is cut at that rate: a matte read on
-    # another host is denser than the model service's own five a second.
-    rate = MATTE_RATE
+    # The masks say how densely they were read, and the copy is cut at that rate: local MPS
+    # anime-segmentation and remote hosts read denser than the model service's five a second.
+    rate = source_matte_local.RATE if (remote is None and local_model is not None) else MATTE_RATE
+    tool = source_matte_local.BACKEND if (remote is None and local_model is not None) else MATTE
     recorded_masks = directory / MASKS_RECORD
     if recorded_masks.is_file():
-        found_rate = record(json.loads(recorded_masks.read_text(encoding="utf-8"))).get("rate")
+        mask_data = record(json.loads(recorded_masks.read_text(encoding="utf-8")))
+        found_rate = mask_data.get("rate")
         if isinstance(found_rate, int) and not isinstance(found_rate, bool) and found_rate >= 1:
             rate = found_rate
+        found_backend = mask_data.get("backend")
+        tool = str(found_backend) if isinstance(found_backend, str) and found_backend else MATTE
+    elif receipt.is_file():
+        # The copy remembers the density it was cut at. Its masks are retired once it holds them,
+        # so reading the default here made every later run call a fifteen-a-second copy a five and
+        # rebuild thirty-four minutes of video for nothing (found 2026-12-06, six times).
+        held = record(json.loads(receipt.read_text(encoding="utf-8"))).get("matte")
+        if isinstance(held, dict):
+            kept = held.get("rate")
+            if isinstance(kept, int) and not isinstance(kept, bool) and kept >= 1:
+                rate = kept
+            kept_tool = held.get("tool")
+            if isinstance(kept_tool, str) and kept_tool:
+                tool = kept_tool
     if receipt.exists():
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         picture = recorded.get("picture")
@@ -1056,7 +1431,7 @@ def prepared(
         "sourceSHA256": sha256(source),
         "window": list(inset),
         "picture": picture,
-        "matte": {"rate": rate, "tool": MATTE},
+        "matte": {"rate": rate, "tool": tool},
         "codeVersion": CODE_VERSION,
         "fitted": fitted,
         "fill": FILL if fitted else None,
@@ -1084,19 +1459,52 @@ def prepared(
         int(str(picture[3])),
     )
     reading = headroom(measured, inset)
-    masks = masks_for(source, directory, reading, matte=matte_tool(native), ffprobe=ffprobe)
+    masks = masks_for(
+        source,
+        directory,
+        reading,
+        matte=matte_tool(native),
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        remote=remote,
+        local_model=local_model,
+    )
     # Her silhouette, not the window, frames the panel: a window is measured from her face and
     # carries margin on every side, which would leave her small in the middle of the canvas. The
     # reading window is the one the masks were measured in, so her box is inside it.
     shape = placement(measured, found, reading, box=masks.bounds, screen=fitted)
-    layers = directory / LAYERS
-    layers.mkdir(mode=0o700, exist_ok=True)
+    character_sr_path: Path | None = None
+    character_sr_meta: dict[str, object] | None = None
+    if fitted and sr_runtime is not None:
+        character_sr_path = source_bust_sr.enhance_character(
+            source,
+            directory,
+            shape.inset,
+            (shape.placed[2], shape.placed[3]),
+            stream,
+            frames=len(pts),
+            ffmpeg=ffmpeg,
+            python=sr_runtime[0],
+            model=sr_runtime[1],
+            checkout=checkout_root(),
+        )
+        character_sr_meta = {
+            "model": sr_runtime[1].name,
+            "sha256": face_columns_sr.MODEL_SHA256,
+            "crop": list(shape.inset),
+            "size": [shape.placed[2], shape.placed[3]],
+        }
     partial = directory / f"partial-{output.name}"
     partial.unlink(missing_ok=True)
-    subprocess.run(
-        layers_command(
+    layer_directory = directory / LAYERS
+    if layers:
+        layer_directory.mkdir(mode=0o700, exist_ok=True)
+        # An interrupted encode leaves partial layer files that make ffmpeg refuse retries.
+        for stale in (LAYER_BACKGROUND, LAYER_CHARACTER, LAYER_ALPHA, LAYERS_RECORD):
+            (layer_directory / stale).unlink(missing_ok=True)
+        command = layers_command(
             source,
-            layers,
+            layer_directory,
             shape,
             stream,
             audio,
@@ -1105,9 +1513,22 @@ def prepared(
             copy=partial,
             rate=masks.rate,
             frames=len(pts),
-        ),  # fmt: skip
-        check=True,
-    )
+            character=character_sr_path,
+        )
+    else:
+        command = render_command(
+            source,
+            partial,
+            shape,
+            stream,
+            audio,
+            ffmpeg=ffmpeg,
+            masks=masks.directory,
+            rate=masks.rate,
+            frames=len(pts),
+            character=character_sr_path,
+        )
+    subprocess.run(command, check=True)
     if video_pts(partial, ffprobe) != pts:
         raise ReplayError("The bust copy moved a source frame; it is not used")
     line = bottom_line(partial, ffmpeg=ffmpeg, panel=shape.placed)
@@ -1117,25 +1538,39 @@ def prepared(
             " rows were not all taken off it"
         )
     partial.rename(output)
-    (layers / LAYERS_RECORD).write_text(
-        json.dumps(layers_record(shape, stream), indent=1) + "\n", encoding="utf-8"
+    if layers:
+        (layer_directory / LAYERS_RECORD).write_text(
+            json.dumps(layers_record(shape, stream), indent=1) + "\n", encoding="utf-8"
+        )
+    mask_count = (
+        masks.count if masks.count is not None else len(list(masks.directory.glob("mask-*.png")))
     )
     receipt.write_text(
-        json.dumps({**expected, "crop": list(shape.crop), "placed": list(shape.placed),
+        json.dumps({**expected,
+                    "matte": {"rate": masks.rate, "tool": masks.tool},
+                    "crop": list(shape.crop), "placed": list(shape.placed),
+                    "screenRect": list(shape.picture),
                     "box": list(masks.bounds),
                     "reading": list(reading),
+                    "characterSR": character_sr_meta,
                     "frames": len(pts), "seconds": seconds_of(source, ffprobe),
-                    "masks": len(list(masks.directory.glob("mask-*.png"))),
+                    "masks": mask_count,
                     "outputSHA256": sha256(output)}, indent=2) + "\n",
         encoding="utf-8",
     )  # fmt: skip
-    # The masks are regenerable from the source and the record names how: a 2-hour recording's
-    # sequence is gigabytes of intermediates that nothing reads again.
-    for old in list(masks.directory.glob("mask-*.png")) + list(
-        masks.directory.glob("masks-bounds*.json")
-    ):
-        old.unlink()
-    masks.directory.rmdir()
+    # The masks and pre-enhanced character stream are regenerable intermediates: retire them once
+    # the verified bust copy is safely in place.
+    if character_sr_path is not None:
+        character_sr_path.unlink(missing_ok=True)
+        (directory / source_bust_sr.RECORD).unlink(missing_ok=True)
+    if masks.directory.is_file():
+        masks.directory.unlink(missing_ok=True)
+    else:
+        for old in list(masks.directory.glob("mask-*.png")) + list(
+            masks.directory.glob("masks-bounds*.json")
+        ):
+            old.unlink()
+        masks.directory.rmdir()
     (directory / MASKS_RECORD).unlink(missing_ok=True)
     return output
 
@@ -1149,18 +1584,24 @@ def relaid(
     ffprobe: str,
     native: str,
     fitted: bool = False,
+    remote: source_matte_remote.Host | None = None,
+    layers: bool = True,
+    local_model: Path | None = None,
+    sr_runtime: tuple[Path, Path] | None = None,
 ) -> Path:
     """The picture to compose the recording from: ``source``, or a copy carrying ``inset``'s
     window when it changed after ``directory``'s copy was prepared."""
     original = record(json.loads((directory / RECORD).read_text(encoding="utf-8")))
-    if original.get("window") == list(inset):
+    if (
+        original.get("window") == list(inset)
+        and original.get("codeVersion") == CODE_VERSION
+        and bool(original.get("fitted")) == fitted
+    ):
         return source
     # The new copy is made from the recording's own original, never from a copy of it: a copy
     # already carries one window, and re-cutting it would compound the crop.
-    # shortcut: the copy is named by its window, not its filters; after changing graph, remove
-    # the layout directories made with the old filters, or they are reused.
     digest = hashlib.sha256(
-        json.dumps([list(inset), fitted, FILL if fitted else None]).encode()
+        json.dumps([list(inset), fitted, FILL if fitted else None, CODE_VERSION]).encode()
     ).hexdigest()[:12]
     return prepared(
         Path(str(original["source"])),
@@ -1170,4 +1611,8 @@ def relaid(
         ffprobe=ffprobe,
         native=native,
         fitted=fitted,
+        remote=remote,
+        layers=layers,
+        local_model=local_model,
+        sr_runtime=sr_runtime,
     )
