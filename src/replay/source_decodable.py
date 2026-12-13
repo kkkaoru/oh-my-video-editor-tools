@@ -100,8 +100,11 @@ def splices(source: Path, ffprobe: str) -> list[int]:
 
 def decoded_pts(movie: Path, ffprobe: str) -> list[int]:
     """Every decoded video frame's PTS, in the decoder's output order."""
+    # One decode thread: the HEVC frame-thread pool deadlocks under load (every av:hevc:df* thread
+    # parked in __psynch_cvwait, 12-03/12-04 both hung here on 12/06), and this scan is the only
+    # caller that needs every frame.
     result = subprocess.run(
-        [ffprobe, "-v", "error", "-threads", "0", "-select_streams", "v:0", "-show_entries",
+        [ffprobe, "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_entries",
          "frame=pts", "-of", "csv=p=0", str(movie)],
         capture_output=True, text=True, check=True,
     )  # fmt: skip
