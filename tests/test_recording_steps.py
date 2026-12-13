@@ -937,11 +937,10 @@ def test_asr_prepares_runs_and_excludes_silence(tmp_path: Path) -> None:
         "mono", str(tmp_path / "replay-123/separation-v1/pipeline/vocals.wav"), "/bin/ffmpeg",
         str(prepared / "mono.wav"), str(prepared / "mono-receipt.json"),
     ]  # fmt: skip
-    assert producers.commands[2][-6:] == [
-        "publish", str(prepared / "mono.wav"), str(tmp_path / "replay-123/model"),
-        str(prepared / "context-streams"), str(prepared / "labels.json"),
-        str(prepared / "asr/inputs.json"),
-    ]  # fmt: skip
+    # The default recognizer is Cohere transcribe 2, so the subcommand is publish-cohere.
+    assert "publish-cohere" in producers.commands[2]
+    assert str(prepared / "labels.json") in producers.commands[2]
+    assert str(prepared / "asr/inputs.json") in producers.commands[2]
     assert producers.commands[3][-5:] == [
         "--minimum-seconds",
         "5",
@@ -1637,6 +1636,90 @@ def test_asr_with_timing_moves_the_finished_labels_once(tmp_path: Path) -> None:
 def test_a_forced_asr_removes_the_timed_labels_and_their_recognition(tmp_path: Path) -> None:
     names = {path.name for path in steps.asr_outputs(tmp_path)}
     assert {"labels-dtw-v1.json", "dtw-timing"} <= names
+
+
+def test_warped_times_skips_dtw_when_labels_carry_native_word_clocks(tmp_path: Path) -> None:
+    path = timed_pipeline(tmp_path)
+    prepared = tmp_path / "replay-123/asr-v1/prepared"
+    prepared.mkdir(parents=True)
+    (prepared / "labels.json").write_text(
+        json.dumps({"recognition": {"engine": "cohere", "nativeWordClocks": True}, "labels": []}),
+        encoding="utf-8",
+    )
+    outputs = {"labels": {"path": str(prepared / "labels-glossary-v1.json")}}
+    producers = Producers(tmp_path)
+    assert steps.warped_times(steps.load(path), producers, outputs) == outputs
+    assert producers.commands == []
+
+
+def recognized_setup(tmp_path: Path, engine: str | None) -> tuple[steps.Pipeline, Path, Path]:
+    """A pipeline, its ASR config (with ``engine`` only when named) and the prepared directory."""
+    pipeline = steps.load(configure(tmp_path))
+    prepared = tmp_path / "replay-123/asr-v1/prepared"
+    config = tmp_path / "replay-123/asr-v1/CONFIG-v1.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    settings = {
+        "ffmpeg": {"path": "/usr/bin/ffmpeg"},
+        "model": {"config": {"path": str(tmp_path / "whisper/config.json")}},
+    }
+    config.write_text(
+        json.dumps({**settings, "engine": engine} if engine else settings), encoding="utf-8"
+    )
+    vocals = tmp_path / "replay-123/separation-v1/pipeline/vocals.wav"
+    vocals.parent.mkdir(parents=True, exist_ok=True)
+    vocals.write_bytes(b"v")
+    return pipeline, config, prepared
+
+
+def cohere_installed(tmp_path: Path) -> tuple[Path, Path]:
+    cohere_py = tmp_path / "edits/.venv-cohere/bin/python"
+    cohere_py.parent.mkdir(parents=True, exist_ok=True)
+    cohere_py.write_text("", encoding="utf-8")
+    cohere_model = tmp_path / "edits/models/cohere-transcribe-2.0"
+    cohere_model.mkdir(parents=True, exist_ok=True)
+    return cohere_py, cohere_model
+
+
+def test_recognized_uses_cohere_by_default_when_runtime_is_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohere_py, cohere_model = cohere_installed(tmp_path)
+    assert steps.cohere_runtime(tmp_path) == (cohere_py, cohere_model)
+    assert steps.cohere_runtime(tmp_path / "missing") is None
+    monkeypatch.setattr(steps, "cohere_runtime", lambda: (cohere_py, cohere_model))
+    pipeline, config, prepared = recognized_setup(tmp_path, None)
+    commands: list[list[str]] = []
+
+    def record_cmd(command: Sequence[str], _log: Path) -> None:
+        commands.append(list(command))
+
+    steps.recognized(pipeline, record_cmd, config, prepared, tmp_path / "asr.log")
+    assert any("publish-cohere" in cmd for cmd in commands)
+    assert not any("publish-parakeet" in cmd for cmd in commands)
+
+
+def test_a_named_engine_still_selects_its_own_recognizer(tmp_path: Path) -> None:
+    pipeline, config, prepared = recognized_setup(tmp_path, "parakeet")
+    data = json.loads(pipeline.path.read_text(encoding="utf-8"))
+    pipeline.path.write_text(json.dumps({**data, "asrTiming": TIMING}), encoding="utf-8")
+    pipeline = steps.load(pipeline.path)
+    commands: list[list[str]] = []
+
+    def record_cmd(command: Sequence[str], _log: Path) -> None:
+        commands.append(list(command))
+
+    steps.recognized(pipeline, record_cmd, config, prepared, tmp_path / "asr.log")
+    assert any("publish-parakeet" in cmd for cmd in commands)
+    assert not any("publish-cohere" in cmd for cmd in commands)
+
+
+def test_the_default_engine_never_falls_back_to_another_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, config, prepared = recognized_setup(tmp_path, None)
+    monkeypatch.setattr(steps, "cohere_runtime", lambda: None)
+    with pytest.raises(ReplayError, match="Cohere transcribe 2 is the default engine"):
+        steps.recognized(pipeline, lambda _c, _l: None, config, prepared, tmp_path / "asr.log")
 
 
 def test_a_missing_stage_executable_is_reported_not_raised_as_oserror(tmp_path: Path) -> None:

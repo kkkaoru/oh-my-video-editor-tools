@@ -57,7 +57,7 @@ from pathlib import Path
 from types import FrameType
 
 from replay import caption_absence as absence
-from replay import media_analysis, packet_clock, video_config
+from replay import local_asr, media_analysis, packet_clock, video_config
 from replay import replay_cleanup_plan as cleanup_plan
 from replay import source_bust as busted
 from replay import source_comment_clean as comments
@@ -974,15 +974,37 @@ def glossary_corrected(
     return {**outputs, "labels": pin(labels), "glossary": pin(receipt)}
 
 
+def cohere_runtime(root: Path | None = None) -> tuple[Path, Path] | None:
+    """The pinned Cohere side-venv python and local model directory when both are present."""
+    base = root if root is not None else Path.cwd().resolve()
+    python_path = base / local_asr.COHERE_PYTHON
+    model_path = base / local_asr.COHERE_MODEL
+    if python_path.is_file() and model_path.is_dir():
+        return (python_path, model_path)
+    return None
+
+
+def native_word_clocks(prepared: Path) -> bool:
+    """Whether ``prepared/labels.json`` carries measured native word clocks (Cohere)."""
+    labels = prepared / "labels.json"
+    if not labels.is_file():
+        return False
+    data = record(json.loads(labels.read_text(encoding="utf-8")))
+    return bool(record(data.get("recognition")).get("nativeWordClocks"))
+
+
 def warped_times(
     pipeline: Pipeline, run: Runner, outputs: Mapping[str, object]
 ) -> dict[str, object]:
     """With ``asrTiming``, the finished labels on whisper.cpp's warped times
-    (``replay.asr_dtw_timing``); the text stays. Without it, ``outputs`` unchanged."""
+    (``replay.asr_dtw_timing``); the text stays. Skipped when the recognizer already measured
+    native word clocks (Cohere transcribe 2.0)."""
     tools = timing_tools(pipeline.data)
     if tools is None:
         return dict(outputs)
     prepared = pipeline.work / "asr-v1" / "prepared"
+    if native_word_clocks(prepared):
+        return dict(outputs)
     labels = prepared / TIMED_LABELS
     if not labels.exists():
         run(
@@ -1019,10 +1041,34 @@ def recognized(pipeline: Pipeline, run: Runner, config: Path, prepared: Path, lo
     manifest.unlink(missing_ok=True)  # an interrupted publication left no labels
     arguments = [str(prepared / "mono.wav"), str(directory), str(pipeline_run), str(labels),
                  str(manifest)]  # fmt: skip
-    # Parakeet is the default engine; the whisper path stays selectable (``engine: turbo``) and is
-    # also what a replay without ``asrTiming`` gets, because parakeet's times come from that clock.
+    # Cohere transcribe 2.0 is the default engine (user, 2026-12-12: always run the latest default
+    # transcription across all layouts); parakeet and whisper (turbo) stay selectable by name.
+    raw_engine = settings.get("engine")
+    engine = str(raw_engine) if isinstance(raw_engine, str) and raw_engine else local_asr.COHERE
     tools = timing_tools(pipeline.data)
-    if str(settings.get("engine") or "parakeet") == "parakeet" and tools is not None:
+    if engine == local_asr.COHERE:
+        # A missing runtime is an error, never a silent fall back to another model.
+        cohere = cohere_runtime()
+        if cohere is None:
+            raise ReplayError(
+                f"Cohere transcribe 2 is the default engine: expected {local_asr.COHERE_PYTHON} "
+                f"and {local_asr.COHERE_MODEL}"
+            )
+        cohere_python, cohere_model = cohere
+        run(
+            module(
+                pipeline,
+                "asr_context_streams",
+                "publish-cohere",
+                *arguments,
+                "--cohere-python",
+                str(cohere_python),
+                "--cohere-model",
+                str(cohere_model),
+            ),
+            log,
+        )
+    elif engine == local_asr.PARAKEET and tools is not None:
         run(module(pipeline, "asr_context_streams", "publish-parakeet", *arguments,
                    "--timing-binary", str(tools["binary"]),
                    "--timing-model", str(tools["model"])), log)  # fmt: skip
@@ -1129,7 +1175,8 @@ def asr_outputs(work: Path) -> tuple[Path, ...]:
              "dtw-timing")  # fmt: skip
     return (root / "CONFIG-v1.json", *(prepared / name for name in names),
             prepared / "context-streams" / "labels.json",
-            prepared / "context-streams" / "parakeet")  # fmt: skip
+            prepared / "context-streams" / "parakeet",
+            prepared / "context-streams" / "cohere")  # fmt: skip
 
 
 def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
