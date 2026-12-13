@@ -408,10 +408,50 @@ def test_a_short_run_of_subframe_cues_moves_the_next_one_within_the_budget() -> 
     assert shown[-1].cue.end == 0.5
 
 
-def test_final_subframe_cannot_be_extended_beyond_duration() -> None:
+def test_a_final_cue_on_the_last_frame_is_shown_there() -> None:
+    # A CTC-aligned last character can land on the segment's last frame; the caption shows on
+    # that frame instead of refusing the segment, and its start moves by under one frame.
     caption = PositionedCue(CaptionCue("last", 0.99, 1), 540, 300)
+    shown, count = fcp_measured.ensure_display_frames([caption], rate=30, duration=Fraction(1))
+    assert count == 1
+    assert shown[0].cue.start == 29 / 30
+    assert shown[0].cue.end == 1
+
+
+def test_a_cue_ending_past_the_segment_is_clamped_to_it() -> None:
+    # The aligner placed the last character 12 ms past the segment end.
+    caption = PositionedCue(CaptionCue("overhang", 0.5, 1.012), 540, 300)
+    shown, _ = fcp_measured.ensure_display_frames([caption], rate=30, duration=Fraction(1))
+    assert shown[0].cue.end == 1
+
+
+def test_a_last_cue_with_no_room_after_the_previous_one_still_refuses() -> None:
+    captions = [
+        PositionedCue(CaptionCue("full", 0.0, 1.0), 540, 300),
+        PositionedCue(CaptionCue("last", 0.99, 1), 540, 300),
+    ]
     with pytest.raises(ValueError, match="no frame support"):
-        fcp_measured.ensure_display_frames([caption], rate=30, duration=Fraction(1))
+        fcp_measured.ensure_display_frames(captions, rate=30, duration=Fraction(1))
+
+
+def test_a_lone_mark_past_the_segment_end_is_dropped_not_refused() -> None:
+    # The refined alignment put a sentence mark one frame past the segment end, where it can
+    # never be displayed; it carries no speech, so the segment survives without it.
+    captions = [
+        PositionedCue(CaptionCue("ないか、", 0.0, 1.0), 540, 300),
+        PositionedCue(CaptionCue("。", 31 / 30, 1.0), 540, 300),
+    ]
+    shown, _ = fcp_measured.ensure_display_frames(captions, rate=30, duration=Fraction(1))
+    assert [item.cue.text for item in shown] == ["ないか、"]
+
+
+def test_text_past_the_segment_end_still_refuses() -> None:
+    captions = [
+        PositionedCue(CaptionCue("full", 0.0, 1.0), 540, 300),
+        PositionedCue(CaptionCue("まだ", 31 / 30, 1.0), 540, 300),
+    ]
+    with pytest.raises(ValueError, match="no frame support"):
+        fcp_measured.ensure_display_frames(captions, rate=30, duration=Fraction(1))
 
 
 def test_a_delay_of_one_display_frame_is_allowed_near_a_frame_boundary() -> None:

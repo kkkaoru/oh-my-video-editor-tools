@@ -146,6 +146,11 @@ def _prefixes(earlier: str, later: str) -> bool:
     return later.replace("\n", "").startswith(earlier.replace("\n", ""))
 
 
+def _punctuation_only(text: str) -> bool:
+    """Whether ``text`` is only marks and space, so it has no speech to display."""
+    return not any(char.isalnum() for char in text) and any(not char.isspace() for char in text)
+
+
 def ensure_display_frames(
     captions: list[PositionedCue], *, rate: int, duration: Fraction
 ) -> tuple[list[PositionedCue], int]:
@@ -179,12 +184,28 @@ def ensure_display_frames(
             previous_end = display_time(result[-1].cue.end) if result else Fraction(0)
             start = max(display_time(item.cue.start), previous_end)
             first = Fraction(math.ceil(start * rate), rate)
-        end = display_time(item.cue.end)
+        # A caption never outlives the segment it belongs to: an alignment can place its last
+        # character a few milliseconds past the segment end.
+        end = min(display_time(item.cue.end), duration)
         widened = end <= first
         if widened:
             end = min(first + Fraction(1, rate), duration)
+        if end <= first:
+            # The recognized start lands on the segment's last frame, so the caption is shown
+            # there instead of refusing the segment; its start moves by under one frame.
+            start = max(previous_end, end - Fraction(1, rate))
+            first = Fraction(math.ceil(start * rate), rate)
+            widened = True
         if end > duration or end <= first or end <= start:
-            raise ValueError("Caption has no frame support inside the declared duration")
+            if _punctuation_only(item.cue.text):
+                # A lone mark aligned past the segment end cannot be displayed and carries no
+                # speech, so it is dropped instead of refusing the whole segment.
+                continue
+            raise ValueError(
+                "Caption has no frame support inside the declared duration: "
+                f"{item.cue.text!r} at {item.cue.start}..{item.cue.end}, "
+                f"frame {first}..{end} of {duration} at {rate} fps"
+            )
         if start != display_time(item.cue.start) or end != display_time(item.cue.end):
             cue = replace(item.cue, start=float(start), end=float(end))
             item = replace(item, cue=cue)
