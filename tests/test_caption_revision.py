@@ -91,7 +91,7 @@ def as_paged(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_a_carried_word_is_removed_and_the_title_keeps_its_own_onsets() -> None:
     new, pairs = caption_revision.upgraded(CARRIED, "無理ってなったイリアムは")
-    assert new["captionRevision"] == 7
+    assert new["captionRevision"] == caption_plan.REVISION
     assert pairs == []
     assert pages(new)[1]["text"] == "イリアムは"
     assert pages(new)[1]["graphemeFrames"] == [30, 34, 38, 42, 46]
@@ -198,7 +198,7 @@ def test_a_join_that_would_outgrow_the_longest_line_is_left() -> None:
 
 def test_burned_and_multi_speaker_plans_only_get_the_number() -> None:
     new, _ = caption_revision.upgraded({**CARRIED, "burned": True}, "", silences=[(0.0, 9.0)])
-    assert new["captionRevision"] == 7
+    assert new["captionRevision"] == caption_plan.REVISION
     assert pages(new)[0]["graphemeFrames"] == [0, 2, 4, 6, 8, 10, 12]
     assert pages(new)[1]["text"] == "なったイリアムは"
 
@@ -216,7 +216,8 @@ def test_upgrade_replaces_the_plan_and_srt_and_leaves_no_backup(tmp_path: Path) 
     path = written(tmp_path, SPLIT, SRT)
     message = caption_revision.upgrade(path, [("合わない配信は", "あわない配信は")])
     assert message == (
-        f"{path}: revision 0 to 7, 3 to 2 titles, 1 joined, SRT changed: regenerate its summary"
+        f"{path}: revision 0 to {caption_plan.REVISION}, 3 to 2 titles, 1 joined,"
+        " SRT changed: regenerate its summary"
     )
     assert json.loads(path.read_text(encoding="utf-8"))["titles"][1]["text"] == "あわない配信は"
     assert (tmp_path / "movie.srt").read_text(encoding="utf-8") == (
@@ -228,7 +229,7 @@ def test_upgrade_replaces_the_plan_and_srt_and_leaves_no_backup(tmp_path: Path) 
         "movie.srt",
         "synthetic-review.mp4",
     ]
-    assert caption_revision.upgrade(path) == f"{path}: already revision 7"
+    assert caption_revision.upgrade(path) == f"{path}: already revision {caption_plan.REVISION}"
 
 
 def test_a_dry_run_changes_nothing_and_no_srt_is_refused(tmp_path: Path) -> None:
@@ -243,8 +244,10 @@ def test_a_dry_run_changes_nothing_and_no_srt_is_refused(tmp_path: Path) -> None
 
 def test_a_burned_plan_needs_no_srt_because_its_titles_stay(tmp_path: Path) -> None:
     path = written(tmp_path, {**SPLIT, "burned": True}, None)
-    assert caption_revision.upgrade(path) == f"{path}: revision 0 to 7, 3 to 3 titles, 0 joined"
-    assert json.loads(path.read_text(encoding="utf-8"))["captionRevision"] == 7
+    assert caption_revision.upgrade(path) == (
+        f"{path}: revision 0 to {caption_plan.REVISION}, 3 to 3 titles, 0 joined"
+    )
+    assert json.loads(path.read_text(encoding="utf-8"))["captionRevision"] == caption_plan.REVISION
 
 
 def test_scan_lists_only_old_plans_and_all_walks_only_when_asked(
@@ -253,16 +256,18 @@ def test_scan_lists_only_old_plans_and_all_walks_only_when_asked(
     old = written(tmp_path, SPLIT, SRT)
     other = tmp_path / "other"
     other.mkdir()
-    new = written(other, {**SPLIT, "captionRevision": 7}, SRT)
+    new = written(other, {**SPLIT, "captionRevision": caption_plan.REVISION}, SRT)
     assert caption_revision.main(["scan", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert f"0\t{old}\n" in out
     assert str(new) not in out
-    assert out.endswith("1 plans older than revision 7\n")
+    assert out.endswith(f"1 plans older than revision {caption_plan.REVISION}\n")
     assert caption_revision.main(["upgrade", "--all", str(tmp_path)]) == 0
-    assert json.loads(old.read_text(encoding="utf-8"))["captionRevision"] == 7
+    assert json.loads(old.read_text(encoding="utf-8"))["captionRevision"] == caption_plan.REVISION
     assert caption_revision.main(["scan", str(tmp_path)]) == 0
-    assert capsys.readouterr().out.endswith("0 plans older than revision 7\n")
+    assert capsys.readouterr().out.endswith(
+        f"0 plans older than revision {caption_plan.REVISION}\n"
+    )
 
 
 def test_words_running_into_a_silence_close_up_before_it() -> None:
@@ -329,6 +334,31 @@ def test_words_failure_names_words_out_of_order() -> None:
     assert caption_revision.words_failure(CARRIED, "無理ってなったイリアムは") is None
     assert caption_revision.words_failure(CARRIED, "別の言葉") == (
         "'無理ってなった' is not the next spoken words"
+    )
+    # A title made solely of terminal punctuation has no spoken words once both sides drop marks.
+    first, second = pages(CARRIED)
+    mark_only = {**CARRIED, "titles": [first, {**first, "text": "、"}, second]}
+    assert caption_revision.words_failure(mark_only, "無理ってなった、イリアムは") is None
+
+
+def test_a_restated_page_is_checked_against_the_users_words() -> None:
+    """A restatement is the user's ground truth, so the gate checks their words, not the ASR."""
+    page = title("無理だった", 0, 30, [0, 2, 4, 6, 8])
+    recorded = {
+        **CARRIED,
+        "titles": [page],
+        caption_plan.RESTATEMENTS_KEY: [
+            {"asr": "無理ってなった", "text": "無理だった", "startFrame": 0}
+        ],
+    }
+    # Without the record the transcription's own words are what the page has to show.
+    assert caption_revision.words_failure({**CARRIED, "titles": [page]}, "無理ってなった") == (
+        "'無理だった' is not the next spoken words"
+    )
+    assert caption_revision.words_failure(recorded, "無理ってなった") is None
+    # A record whose words this transcription no longer holds corrects nothing.
+    assert caption_revision.words_failure(recorded, "別の言葉") == (
+        "'無理だった' is not the next spoken words"
     )
 
 
@@ -450,6 +480,29 @@ def test_a_space_is_a_break_unless_a_mark_follows_it() -> None:
     assert caption_revision.break_costs(list("ね ?"), "") == [40.0, 40.0, 40.0, 40.0]
 
 
+def test_a_sentence_end_is_a_clause_break_whatever_the_dictionary_calls_the_mark() -> None:
+    # "?" tokenizes as 名詞/サ変接続 and a leaning word after "。" returns LEANING_COST before
+    # phrase_cost can see the 記号 tail, so a break after a sentence end needs its own rule.
+    assert (
+        caption_revision.break_costs(list("してる?してない"), "")[4] == caption_revision.CLAUSE_COST
+    )
+    assert (
+        caption_revision.break_costs(list("だけど。なんか"), "")[4] == caption_revision.CLAUSE_COST
+    )
+    # Never at the end of the text, and never before a mark that may not start a line.
+    assert caption_revision.break_costs(list("だけど。"), "")[4] == caption_revision.INSIDE_COST
+    assert caption_revision.break_costs(list("あ。、い"), "")[2] == caption_revision.INSIDE_COST
+
+
+def test_a_slurred_word_tail_the_dictionary_calls_a_filler_is_no_place_to_end_a_page() -> None:
+    # 「痛え」 is 痛い said slurred; IPADIC tags its tail フィラー, and a break there used to cost
+    # 0.3 — cheaper than the clause break after 「分かってんの、」 — so a page ended inside the word
+    # (replay-7716546155349953332, 28:14).
+    costs = caption_revision.break_costs(list("いや、わかってるよ、痛えのは分かってんの"), "痛え")
+    assert costs[10] == caption_revision.CLAUSE_COST  # after 「、」, where the page now ends
+    assert costs[11] == caption_revision.WORD_COST  # before え, inside 「痛え」
+
+
 @pytest.mark.parametrize(
     ("previous", "item", "cost"),
     [
@@ -463,6 +516,8 @@ def test_a_space_is_a_break_unless_a_mark_follows_it() -> None:
         (["助詞", "格助詞"], ["名詞", "一般"], 1.2),
         (["名詞", "一般"], ["名詞", "一般"], 4.0),
         (["名詞", "一般"], ["名詞", "代名詞"], 2.0),
+        (["形容詞", "自立", "*", "*", "*", "ガル接続"], ["フィラー", "*"], 15.0),
+        (["記号", "読点"], ["フィラー", "*"], 0.0),
     ],
 )
 def test_a_phrase_break_costs_by_what_it_separates(
@@ -482,6 +537,32 @@ def test_an_onset_shared_with_the_next_grapheme_is_no_place_to_end_a_page() -> N
     )
     assert caption_revision.break_cost(run, 1) == math.inf
     assert caption_revision.break_cost(run, 5) == 0.0
+
+
+def test_a_page_ending_inside_a_word_costs_more_than_a_short_page() -> None:
+    # A page boundary inside a word cost 15, under FLASH_COST 30, so a page ended in the word
+    # rather than adding a short page (replay-7716546155349953332, 96:56 「コミュニティ|ガイド
+    # ライン」). A line break there already cost SPLIT_LINE_COST, and the boundary now costs more
+    # than every other page shape, so it is taken only when no pagination avoids it.
+    run = caption_revision.speech_run(
+        [title("いや、わかってるよ、痛えのは分かってんの", 0, 30, list(range(0, 40, 2)))],
+        "痛え",
+        (),
+        size=83.0,
+        width=972.0,
+        rate=30,
+    )
+    assert caption_revision.break_cost(run, 11) == caption_revision.WORD_SPLIT_COST
+    assert caption_revision.WORD_SPLIT_COST > caption_revision.OVERLONG_PAGE_COST
+    assert caption_revision.break_cost(run, 10) < caption_revision.WORD_COST  # after 「、」
+
+
+def test_a_phrase_boundary_is_never_a_word_the_video_says_as_one() -> None:
+    # 「、どうしよう」 measured as one word, so a page break after 「、」 read as a word split
+    # (replay-7716546155349953332, 47:22).
+    assert caption_revision.break_costs(list("どうしよう、どうしよう、"), "")[6] < (
+        caption_revision.WORD_COST
+    )
 
 
 def test_the_upgrade_pages_a_plan_with_the_glossary_terms(
@@ -517,6 +598,23 @@ def test_a_stray_line_is_avoided_when_another_break_fits() -> None:
     assert [page["text"] for page in new] == ["お風呂は\n好きなんです"]
 
 
+def test_a_sentence_break_a_page_cannot_end_at_is_not_forced() -> None:
+    marks, frames = list("あ。い"), [0, 3, 3]
+    assert caption_revision.forced_breaks(marks, frames, [], 30) == frozenset()
+    assert caption_revision.forced_breaks(marks, frames, [], 30, frozenset({2})) == frozenset({2})
+    assert caption_revision.forced_breaks(marks, [0, 3, 6], [], 30) == frozenset({2})
+
+
+def test_a_run_nothing_pages_keeps_its_titles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(caption_revision, "page_spans", lambda _run: [])
+    said = [spoken("ラムネはねー、なんだっけ。", 0)]
+    assert [page["text"] for page in NATURAL_PAGES(said, STYLE, width=972.0, rate=30)] == [
+        "ラムネはねー、なんだっけ。"
+    ]
+
+
 def test_a_leaning_word_does_not_measure_as_one_with_what_it_follows() -> None:
     assert caption_revision.break_costs(list("ですよね"), "ですよねですよねですよね") == [
         40.0, 40.0, 6.0, 6.0, 40.0,
@@ -534,7 +632,7 @@ def test_the_findings_name_each_unnatural_break() -> None:
     ) == [
         (0, "line", "長い/んだよ"),
         (0, "stray line", "長い/んだよ"),
-        (30, "line", "いやスキンケアとか/する"),
+        (30, "inside word", "いやスキンケアとか/する"),
         (30, "stray line", "いやスキンケアとか/する"),
         (87, "page", "コントロールをする|のもね"),
     ]
@@ -586,12 +684,20 @@ def test_a_sentence_end_is_cheap_and_what_reads_on_is_not() -> None:
 
 def test_a_page_with_a_sentence_end_inside_is_found() -> None:
     found = caption_revision.sentence_findings(
-        [title("いやわかるーそう髪髪乾かしたり", 0, 30, list(range(15)))], "", (), 30
+        [title("いやわかるーそう。髪髪乾かしたり", 0, 32, list(range(16)))], "", (), 30
     )
     assert found == [
-        (0, "sentence inside", "いやわかるーそう髪髪乾かしたり"),
-        (0, "repeat", "いやわかるーそう髪髪乾かしたり"),
+        (0, "sentence inside", "いやわかるーそう。髪髪乾かしたり"),
+        (0, "repeat", "いやわかるーそう。髪髪乾かしたり"),
     ]
+
+
+def test_a_page_holds_no_sentence_end_it_does_not_say() -> None:
+    """A morpheme boundary is not a sentence end: every readable page holds several."""
+    found = caption_revision.sentence_findings(
+        [title("いやわかるーそう髪髪乾かしたり", 0, 30, list(range(15)))], "", (), 30
+    )
+    assert found == [(0, "repeat", "いやわかるーそう髪髪乾かしたり")]
 
 
 def test_a_first_grapheme_in_a_silence_waits_for_its_voice() -> None:
@@ -691,18 +797,13 @@ def test_a_movie_with_no_loudness_is_refused(monkeypatch: pytest.MonkeyPatch) ->
         caption_revision.speech_loudness("ff", Path("m.mp4"))
 
 
-def test_a_later_revision_keeps_the_pages_of_an_edited_plan(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def refuse(*_args: object, **_fields: object) -> None:
-        raise AssertionError("repaged")
-
-    monkeypatch.setattr(caption_revision, "natural_pages", refuse)
+def test_a_later_revision_keeps_the_pages_of_an_edited_plan() -> None:
+    # Revision 8 repages with part of speech, and still keeps the graphemes on their onsets.
     voice = caption_revision.VoiceMap(quiet=[(1.95, 3.0)])
     old = {**plan(title("風呂", 60, 120, [60, 92])), "captionRevision": 5}
     new, _ = caption_revision.upgraded(old, "風呂", voice=voice)
     assert pages(new)[0]["graphemeFrames"] == [90, 92]
-    assert new["captionRevision"] == 7
+    assert new["captionRevision"] == caption_plan.REVISION
 
 
 def test_respaced_keeps_what_matches_and_spaces_the_rest() -> None:
@@ -1035,3 +1136,208 @@ def test_a_run_that_includes_a_particle_is_no_contraction() -> None:
     """Grammar glues particles to words everywhere ("です|よ"); that is no invented word."""
     words = "ですよねですよねですよね"
     assert caption_revision.break_costs(list("ですよね"), words) == [40.0, 40.0, 6.0, 6.0, 40.0]
+
+
+def test_a_long_vowel_or_a_small_kana_never_starts_a_line() -> None:
+    """No word begins with ー or a small kana, so a break before one splits a word."""
+    text = "コミュニティーガイド"
+    plan = [title(text, 0, len(text), list(range(len(text))))]
+    run = caption_revision.speech_run(plan, "", (), size=100.0, width=400.0, rate=30, lines=2)
+    assert run.costs[len("コミュニティ")] == caption_revision.INSIDE_COST
+    assert run.costs[len("コミ")] == caption_revision.INSIDE_COST
+    assert run.costs[len("コミュニティー")] == caption_revision.KATAKANA_COST
+
+
+def test_a_katakana_boundary_is_not_a_split_inside_a_word() -> None:
+    """Only "no boundary at all" and "a word the video says as one" split a word."""
+    assert not caption_revision.inside_word(caption_revision.CLOSING_COST)
+    assert caption_revision.inside_word(caption_revision.WORD_COST)
+    assert not caption_revision.inside_word(caption_revision.KATAKANA_COST)
+    assert caption_revision.inside_word(caption_revision.INSIDE_COST)
+
+
+def test_a_comma_break_stays_cheap_when_the_phrase_repeats() -> None:
+    """The measured-word rule saw the repeated phrase as one word and priced the comma as one."""
+    said = "どうしよう、どうしよう、どうしよう"
+    plan = [title(said, 0, len(said), list(range(len(said))))]
+    run = caption_revision.speech_run(plan, said, (), size=100.0, width=800.0, rate=30, lines=2)
+    assert run.costs[said.index("、") + 1] == caption_revision.CLOSING_COST
+
+
+def test_a_split_inside_a_word_prices_above_a_word_the_video_says_as_one() -> None:
+    """Both yield to any other wrap, but the one with no boundary at all yields harder."""
+
+    class Costs:
+        costs = [0.0, caption_revision.WORD_COST, caption_revision.INSIDE_COST]
+
+    said = caption_revision.line_break_cost(Costs(), 1)  # type: ignore[arg-type]
+    split = caption_revision.line_break_cost(Costs(), 2)  # type: ignore[arg-type]
+    assert caption_revision.WORD_COST < said < split <= caption_revision.WORD_SPLIT_COST
+
+
+def test_a_word_split_by_a_silence_is_joined_when_the_line_still_fits() -> None:
+    """A page never reads across a silence, so a pause inside a word ends one page there."""
+    value = plan(
+        title("十分に長い行の字幕", 0, 30, [0, 3, 6, 9, 12, 15, 18, 21, 24]),
+        title("ロゴが入", 60, 84, [60, 63, 66, 69]),
+        title("っ", 84, 90, [84]),
+        captionRevision=caption_plan.REVISION,
+    )
+    new, pairs = caption_revision.upgraded(value, "十分に長い行の字幕ロゴが入っ")
+    assert [page["text"] for page in pages(new)] == ["十分に長い行の字幕", "ロゴが入っ"]
+    assert pairs == [("ロゴが入", "っ")]
+
+
+def test_a_word_two_speakers_split_keeps_each_speakers_own_page() -> None:
+    """A page carries its speaker's icon, so joining across speakers would move it."""
+    value = plan(
+        {**title("十分に長い行の字幕", 0, 30, [0, 3, 6, 9, 12, 15, 18, 21, 24]), "speaker": "あ"},
+        {**title("ロゴが入", 60, 84, [60, 63, 66, 69]), "speaker": "あ"},
+        {**title("っ", 84, 90, [84]), "speaker": "い"},
+        captionRevision=caption_plan.REVISION,
+    )
+    new, pairs = caption_revision.upgraded(value, "十分に長い行の字幕ロゴが入っ")
+    assert [page["text"] for page in pages(new)][-2:] == ["ロゴが入", "っ"]
+    assert pairs == []
+
+
+def test_a_run_of_graphemes_on_one_frame_is_reported() -> None:
+    """A word lands whole on one character's time: it cannot be read in sequence (5/47)."""
+    value = plan(
+        title("あと眠れる", 0, 30, [0, 3, 6, 9, 12]),
+        title("ハンモックが", 30, 60, [30, 33, 33, 33, 33, 36]),
+    )
+    found = caption_revision.crowded_findings(value)
+    assert found == [(33, "same time", "4 at once ンモック")]
+    assert (
+        caption_revision.crowded_findings(plan(title("ハンモック", 0, 20, [0, 4, 8, 12, 16]))) == []
+    )
+
+
+def test_a_break_timed_at_the_pages_end_does_not_collapse_the_line_after_it() -> None:
+    """A break's own word can be timed at the page's end. A newline is not said, so it must not
+    drag the graphemes after it onto that one frame (measured 2026-12-11: 10 at one frame)."""
+    run = caption_revision.SpeechRun(
+        titles=[title("あいうえおかきくけこ", 0, 12, [0, 1, 2, 3, 4, 9, 9, 9, 9, 9])],
+        marks=list("あいうえお\nかきくけこ"),
+        frames=[0, 1, 2, 3, 4, 9, 9, 9, 9, 9, 9],
+        source=[0] * 11,
+        costs=[0.0] * 11,
+        widths=[0.0] * 11,
+        starts=frozenset({0}),
+        size=1.0,
+        width=1.0,
+        rate=30,
+    )
+    page = caption_revision.shown_page(run, (0, 11), (5,))
+    frames = [
+        frame
+        for mark, frame in zip(
+            str(page["text"]), caption_plan.rows_of(page["graphemeFrames"]), strict=True
+        )
+        if mark != "\n"
+    ]
+    assert len(set(frames)) == len(frames)
+
+
+def test_a_wrap_point_that_leaves_only_spaces_does_not_write_a_blank_row() -> None:
+    """A page must never contain an empty line: the SRT reader rejects the block, so the whole
+    recording leaves the catalog (measured 2026-12-11: 'こぽこファームに\\n\\nひとりで')."""
+    run = caption_revision.SpeechRun(
+        titles=[title("あいうえお かきくけこ", 0, 11, list(range(11)))],
+        marks=list("あいうえお かきくけこ"),
+        frames=list(range(11)),
+        source=[0] * 11,
+        costs=[0.0] * 11,
+        widths=[0.0] * 11,
+        starts=frozenset({0}),
+        size=1.0,
+        width=1.0,
+        rate=30,
+    )
+    page = caption_revision.shown_page(run, (0, 11), (5, 6))
+    text = str(page["text"])
+    assert "\n\n" not in text
+    assert text == "あいうえお\nかきくけこ"
+    assert len(caption_plan.rows_of(page["graphemeFrames"])) == len(text)
+
+
+def test_a_page_whose_tail_is_timed_before_its_start_keeps_its_onsets_inside_it() -> None:
+    """The ASR can time a title's graphemes before its own start. The page must still span a frame,
+    or every onset lands outside it and the plan fails validation (measured 2026-12-11: 40..7)."""
+    run = caption_revision.SpeechRun(
+        titles=[
+            title("あいうえお", 0, 30, [0, 6, 12, 18, 24]),
+            title("かきくけこ", 40, 60, [40, 44, 48, 52, 56]),
+        ],
+        marks=list("あいうえおかきくけこ"),
+        frames=[0, 6, 12, 18, 24, 3, 4, 5, 6, 7],
+        source=[0] * 5 + [1] * 5,
+        costs=[0.0] * 10,
+        widths=[0.0] * 10,
+        starts=frozenset({0, 5}),
+        size=1.0,
+        width=1.0,
+        rate=30,
+    )
+    page = caption_revision.shown_page(run, (5, 9), ())
+    start = int(str(page["startFrame"]))
+    end = int(str(page["endFrame"]))
+    frames = [int(str(frame)) for frame in caption_plan.rows_of(page["graphemeFrames"])]
+    assert start < end
+    assert all(start <= frame < end for frame in frames)
+    assert frames == sorted(frames)
+
+
+def test_a_plan_is_placed_on_the_measured_onsets(tmp_path: Path) -> None:
+    """A measured onsets document moves the graphemes onto its token times."""
+    onsets = tmp_path / "onsets.json"
+    onsets.write_text(
+        json.dumps(
+            {"tokens": [{"text": "た", "start": 1.0}, {"text": "だ", "start": 1.1}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    moved = caption_revision.plan_on_onsets(plan(title("ただ", 0, 100, [0, 1]), frames=300), onsets)
+    assert caption_revision.onset_frames(pages(moved)[0]) == [30, 33]
+    caption_plan.validate(moved)
+
+
+def test_an_onsets_document_without_tokens_is_rejected(tmp_path: Path) -> None:
+    """No tokens is no evidence, so the plan is not silently left unmoved."""
+    onsets = tmp_path / "onsets.json"
+    onsets.write_text(json.dumps({"tokens": []}), encoding="utf-8")
+    with pytest.raises(ReplayError, match="no speech tokens"):
+        caption_revision.plan_on_onsets(plan(title("ただ", 0, 100, [0, 1]), frames=300), onsets)
+
+
+def test_a_line_break_with_no_following_onset_takes_the_one_before_it() -> None:
+    """A break the ASR left unplaced at the very end holds the previous character's onset."""
+    assert caption_revision._filled(["あ", "\n"], [5, -1]) == [5, 5]
+
+
+def test_a_page_split_at_a_silence_keeps_every_onset_inside_it() -> None:
+    """A page cut at a silence holds its tail at the voice's stop; an onset landing exactly on
+    ``endFrame`` is outside the page's half-open span and made the plan refuse every caption
+    (measured 2026-12-11: youtube-P05S89Dwhws stopped at caption-plan)."""
+    title = {
+        "text": "あいうえおかきくけこ",
+        "startFrame": 100,
+        "endFrame": 200,
+        "graphemeFrames": [100, 110, 120, 130, 140, 150, 160, 170, 180, 190],
+        "x": 0.0,
+        "y": 0.0,
+    }
+    parts = caption_revision._silence_parts(title, [(4.0, 5.0)], 30)
+    assert [part["text"] for part in parts] == ["あいうえ", "おかきくけこ"]
+    for part in parts:
+        opens, closes = int(str(part["startFrame"])), int(str(part["endFrame"]))
+        frames = [int(str(frame)) for frame in caption_plan.rows_of(part["graphemeFrames"])]
+        assert all(opens <= frame < closes for frame in frames)
+
+
+def test_onsets_are_clamped_into_the_pages_own_span() -> None:
+    """The guard the silence split uses: never below the page's start, never at its end."""
+    assert caption_revision.in_span([99, 100, 150, 200], 100, 200) == [100, 100, 150, 199]
+    assert caption_revision.in_span([7], 40, 7) == [40]
