@@ -167,9 +167,13 @@ public struct CaptionPlan: Codable, Equatable, Sendable {
     let shape = try JSONShape.of(data)
     let speakers = shape.has("speakers")
     let required = speakers ? keys.union(["speakers"]) : keys
+    // "restatements" is the user's ground truth for pages the pipeline misheard, recorded for the
+    // completion gate; the drawn words are already in "titles", so it is accepted and not decoded.
     try shape.requireKeys(
       required,
-      allowed: required.union(safeKeys).union(["captionRevision", "iconsHidden", "iconSpans"]),
+      allowed: required.union(safeKeys).union([
+        "captionRevision", "iconsHidden", "iconSpans", "restatements",
+      ]),
       in: "A caption plan")
     for speaker in shape["speakers"].items {
       try speaker.requireKeys(

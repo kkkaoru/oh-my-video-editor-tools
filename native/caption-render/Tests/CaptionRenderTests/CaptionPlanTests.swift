@@ -113,6 +113,19 @@ struct CaptionPlanTests {
     #expect(throws: CaptionRenderError.self) { try CaptionPlan.decode(Data("{}".utf8)) }
   }
 
+  @Test func acceptsTheRestatementsTheCompletionGateRecords() throws {
+    // A plan restated in `replay.caption_plan` carries the words it corrects; the drawn words are
+    // already in `titles`, so the key is accepted and not decoded. Refusing it drew no captions.
+    let data = Data(
+      String(decoding: Self.plan(), as: UTF8.self).replacingOccurrences(
+        of: #""version": 1,"#,
+        with:
+          #""version": 1, "restatements": [{"asr": "寝れるだけ寝れる", "text": "寝れるだけいい", "startFrame": 2410}],"#
+      ).utf8)
+    let decoded = try CaptionPlan.decode(data)
+    #expect(decoded.titles.count == 2)
+  }
+
   @Test func recognisesLowercaseDigests() {
     #expect(CaptionNameplate.isDigest(String(repeating: "0f", count: 32)))
     #expect(!CaptionNameplate.isDigest(String(repeating: "0g", count: 32)))
