@@ -740,16 +740,20 @@ is refused). Example (a YouTube recording):
   canvas rather than the picture's scale, so she keeps the crop layout's size, and hangs past the
   bottom edge. The rows the decorated page reaches into the measurement's bottom edge are measured
   and taken off (`picture_bottom`); a copy whose receipt was made before the fill was blurred is
-  made again (`fill`). A cut-out read on another host (`scripts/matte_remote_worker.py`, driven
-  over ssh to `my-win` or `colab-replay`) is denser — 15 a second — and `masks.json` carries the
-  rate, so the copy is cut at the rate its masks were read at; a sequence whose rate differs is
-  thrown away rather than replayed (`masks_for`). That worker must be given the window the copy
-  itself measures (`headroom`, e.g. 1406,446,490,612 — taller than the intake `inset`) and the
-  whole frame as `--context`: asked about the bust window alone, the model returns her pale
-  backdrop as foreground (74 % of the window against her 37 %), and `--black 0.35 --white 0.65`
-  then makes the edge crisp. `--display bust|screen` on `youtube_intake` writes the intent, and
+  made again (`fill`). `--display bust|screen` on `youtube_intake` writes the intent, and
   `--caption-preset` puts the Viewer's chosen subtitle combination beside the recording for its
   caption plan.
+- A cut-out read on another host (`replay.source_matte_remote`, over ssh to `my-win` or
+  `colab-replay`) is denser than the Mac's own: `masks_for(..., remote=Host(...))` reads 15 masks a
+  second where `foreground-matte` reads 5, and the copy is cut at the rate `masks.json` names. The
+  worker (`scripts/matte_remote_worker.py`) gets the window the copy itself measures (`headroom`,
+  e.g. 1406,446,490,612 — taller than the intake `inset`) and its default whole-frame
+  `--context`: asked about the bust window alone, the model returns her pale backdrop as
+  foreground (74 % of the window against her 37 %), and `--black 0.35 --white 0.65` makes the edge
+  crisp. A read resumes: masks already beside the copy are kept and only the missing contiguous
+  ranges are asked for (`--start`/`--count`), each fetched back as a tar over scp, with
+  `masks-bounds.json` and `masks.json` written last so an interrupted read never claims a complete
+  sequence.
 - `speakers`: one speaker (several use the multi-speaker flow); `name` and `icon` feed the nameplate.
 - `captions.fill`: the caption face in that one colour (`#RRGGBB`) instead of style 20's gradient,
   keeping its white and black edges and its shadow. Only the caption plan reads it, so the viewers
