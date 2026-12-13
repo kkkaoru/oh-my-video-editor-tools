@@ -368,8 +368,8 @@ def chunk_text(rows: Sequence[Mapping[str, object]], indices: Sequence[int]) -> 
 
 def _rewritten(
     rows: Sequence[Mapping[str, object]], indices: Sequence[int], edits: Sequence[Edit]
-) -> list[dict[str, object]]:
-    """One chunk's labels with its non-overlapping edits applied."""
+) -> list[tuple[int, dict[str, object]]]:
+    """One chunk's labels with its non-overlapping edits applied, each with its row index."""
     labels = [dict(rows[index]) for index in indices]
     bounds, offset = [], 0
     for label in labels:
@@ -399,7 +399,7 @@ def _rewritten(
         labels[first]["end"] = labels[last]["end"]
         for at in touched[1:]:
             merged_into[at] = first
-    return [label for at, label in enumerate(labels) if at not in merged_into]
+    return [(indices[at], label) for at, label in enumerate(labels) if at not in merged_into]
 
 
 def apply(rows: Sequence[Mapping[str, object]], edits: Sequence[Edit]) -> list[dict[str, object]]:
@@ -419,15 +419,16 @@ def apply(rows: Sequence[Mapping[str, object]], edits: Sequence[Edit]) -> list[d
         for name, indices in groups.items()
         if name in by_chunk
     }
+    # Chunks interleave (parakeet, whisper-fallback, gap-recovery), so every label keeps its own
+    # row: emitting a chunk at its first row moved its later labels ahead of other chunks' labels.
+    replaced = {index: label for name in rewritten for index, label in rewritten[name]}
+    dropped = {index for name in rewritten for index in groups[name]}
     result: list[dict[str, object]] = []
-    emitted: set[str] = set()
-    for row in rows:
-        name = str(row["provenance"]).split(":", 1)[0]
-        if name not in rewritten:
+    for index, row in enumerate(rows):
+        if index in replaced:
+            result.append(replaced[index])
+        elif index not in dropped:
             result.append(dict(row))
-        elif name not in emitted:
-            emitted.add(name)
-            result.extend(rewritten[name])
     return result
 
 

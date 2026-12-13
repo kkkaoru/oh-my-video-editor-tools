@@ -364,3 +364,17 @@ def test_matching_cost_does_not_grow_with_the_list(synthetic_dictionary: Vibrato
     )
     # A per-entry scan would be ~100x slower at 10k entries; the tries walk the same paths.
     assert fastest_large < 2.0 * fastest_small
+
+
+def test_an_interleaved_chunk_keeps_every_label_in_its_own_place() -> None:
+    rows = [
+        label("同説", 0.0, 0.2, "c:0"),
+        label("あ", 0.2, 0.4, "d:0"),
+        label("い", 0.4, 0.6, "c:1"),
+    ]
+    edits = [glossary.Edit("c", 0, 2, "同説", "同接", "glossary")]
+    assert glossary.apply(rows, edits) == [
+        label("同接", 0.0, 0.2, "c:0"),
+        label("あ", 0.2, 0.4, "d:0"),
+        label("い", 0.4, 0.6, "c:1"),
+    ]
