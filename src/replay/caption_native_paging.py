@@ -161,16 +161,38 @@ def _monotonic_cues(
                     # own texts keep their order, the later one on the next display frame, and
                     # the closing loop trims the earlier cue to it. Publishing the joined text
                     # instead made the measurement pass list a line it could not size.
-                    ordered.append(replace(cue, start=max(cue.start, last.start + 1 / rate)))
+                    # The onset moves, so its end moves with it: a cue shorter than a frame kept
+                    # its old end and became empty, and a run of them (12-03 segment 21) made the
+                    # display-frame gate refuse the whole segment as too dense.
+                    start = max(cue.start, last.start + 1 / rate)
+                    ordered.append(replace(cue, start=start, end=cue.end + start - cue.start))
                 else:
                     ordered[-1:] = paged
             continue
         ordered.append(cue)
-    for index in range(len(ordered) - 1):
-        cue, following = ordered[index], ordered[index + 1]
-        if display_time(following.start) < display_time(cue.end):
-            ordered[index] = replace(cue, end=following.start)
-    return tuple(ordered)
+    # One normalization at the exit, because every branch above can break the display clock: a
+    # merged page, a recognizer inversion and the trim below can each leave a page that starts
+    # before its predecessor or holds no frame at all, and the display-frame gate refuses the
+    # whole segment instead of repairing it (12-03 segment 21: fourteen such pages in a row).
+    # Text order stays fixed, so a page only ever moves later, keeping its own duration.
+    frame = Fraction(1, rate)
+    normalized: list[CaptionCue] = []
+    for cue in ordered:
+        start, end = cue.start, cue.end
+        if normalized:
+            previous = normalized[-1]
+            earliest = display_time(previous.start) + frame
+            if display_time(start) < earliest:
+                shift = float(earliest - display_time(start))
+                start, end = start + shift, end + shift
+            if display_time(previous.end) > display_time(start):
+                normalized[-1] = replace(previous, end=start)
+        if display_time(end) < display_time(start) + frame:
+            end = float(display_time(start) + frame)
+        normalized.append(
+            cue if (start, end) == (cue.start, cue.end) else replace(cue, start=start, end=end)
+        )
+    return tuple(normalized)
 
 
 def paged_cues(
@@ -299,13 +321,18 @@ def split_pages(cue: CaptionCue, pages: tuple[str, ...], *, rate: int) -> tuple[
     """Consecutive pages over the cue's display time, each lasting in proportion to its length.
 
     Page boundaries fall on the frame grid so every page owns at least one display frame. A cue
-    with fewer frames than pages keeps its whole text on one page: running it on would push every
-    following caption off its own frame, and that accumulated delay is refused downstream.
+    with fewer frames than pages keeps its whole text on one page, because running it on would
+    push every following caption off its own frame and that accumulated delay is refused
+    downstream. That whole text was assembled without a layout, so it is kept only when it fits
+    the page line limit; otherwise splitting is the only valid page and the display-frame pass
+    covers the missing frames within its delay budget.
     """
     start, end = display_time(cue.start), display_time(cue.end)
     first = math.ceil(start * rate)
     natural = math.ceil(end * rate) - first
-    if natural < len(pages):
+    if natural < len(pages) and len(cue.text.split("\n")) <= (
+        caption_style_defaults.MAX_CAPTION_LINES
+    ):
         return (cue,)
     frames = natural
     sizes = [len(page.replace("\n", "")) for page in pages]
@@ -459,6 +486,7 @@ def run(
     token_sources: Path | None = None,
     resume_evidence: tuple[tuple[Path, Path], ...] = (),
     measurement_cache: Path | None = None,
+    measurement_store: Path | None = None,
     cache_segments: tuple[int, ...] = (),
     collect_layout_failures: bool = False,
     long_executable: Path | None = None,
@@ -612,6 +640,7 @@ def run(
                 height=4096,
                 evidence=(*evidence, combined, *map(Path, token_pins)),
                 expected_point_size=point_size,
+                store=measurement_store,
             )
             layout = (
                 reuse_measurements(
@@ -625,6 +654,7 @@ def run(
             limited, clipped = limit_durations(tokens)
             outcome: tuple[tuple[caption_timing.CaptionCue, ...], int, int] | None = None
             error: ValueError | None = None
+            refined_error: ValueError | None = None
             try:
                 outcome = paged_cues(
                     limited, layout=layout, rate=rate, duration=duration,
@@ -677,7 +707,11 @@ def run(
                             )  # fmt: skip
                             error = None
                         except ValueError as retried:
-                            error = retried
+                            # The refined retry failed as well; keep the native refusal, which
+                            # names the remedy. Reporting the retry's consequence ("no frame
+                            # support") classified the segment unknown and killed the whole run.
+                            refined_error = retried
+                            error = raised
             if outcome is None:
                 if error is None:
                     raise ReplayError("Paging produced neither cues nor a refusal")
@@ -698,6 +732,9 @@ def run(
                         "version": 1,
                         "segment": number,
                         "error": str(error),
+                        # The retry's own refusal, kept as evidence although the native one is
+                        # what the segment reports.
+                        "refinedError": None if refined_error is None else str(refined_error),
                         "candidateOnly": True,
                         "settings": settings,
                         "inputs": layout.verify_inputs()
@@ -715,7 +752,10 @@ def run(
                 )
                 coverage_start = offset if coverage_start is None else min(coverage_start, offset)
                 coverage_end = max(coverage_end, offset + duration)
-                print(f"FAILED_PAGING_SEGMENT {number}: {error}", flush=True)
+                # The retry's refusal is the only evidence of why refinement did not help;
+                # the native error alone cannot say. The native error stays the segment's.
+                note = "" if refined_error is None else f" (refined retry: {refined_error})"
+                print(f"FAILED_PAGING_SEGMENT {number}: {error}{note}", flush=True)
                 continue
             cues, hidden, widened = outcome
             pins = (
@@ -947,6 +987,7 @@ def main() -> None:
     parser.add_argument("--segment", type=int, action="append", default=[])
     parser.add_argument("--token-sources", type=Path)
     parser.add_argument("--measurement-cache", type=Path)
+    parser.add_argument("--measurement-store", type=Path)
     parser.add_argument("--long-executable", type=Path)
     parser.add_argument("--measurement-cache-segment", type=int, action="append", default=[])
     parser.add_argument("--collect-layout-failures", action="store_true")
@@ -978,6 +1019,7 @@ def main() -> None:
         source_media=args.source_media,
         token_sources=args.token_sources,
         measurement_cache=args.measurement_cache,
+        measurement_store=args.measurement_store,
         cache_segments=tuple(args.measurement_cache_segment),
         collect_layout_failures=args.collect_layout_failures,
         long_executable=args.long_executable,

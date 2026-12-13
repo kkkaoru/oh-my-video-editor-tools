@@ -744,6 +744,69 @@ def test_refined_stream_is_duration_limited_like_native(
     assert record(record(clipped[0])["clipped"])["text"] == "ぼ"
 
 
+def test_failed_segment_names_why_refinement_did_not_help(
+    tmp_path: Path,
+    exact: NativeCaptionLayout,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A segment that still fails after refinement must say why the retry refused.
+
+    The native refusal stays the segment's error, but on its own it hides the retry's reason,
+    which is the only evidence of why measured finer alignment did not resolve it.
+    """
+    media = fixture_index(tmp_path)
+    (tmp_path / "segments.json").write_text(
+        json.dumps(
+            {"rate": 30, "segments": [{"segment": 0, "offsetFrame": 0, "frames": 150, "jobs": [0]}]}
+        )
+    )
+    calls: list[tuple[SpokenToken, ...]] = []
+
+    def paged(tokens: tuple[SpokenToken, ...], **kwargs: object) -> object:
+        calls.append(tuple(tokens))
+        if len(calls) == 1:
+            raise ValueError(
+                "Native token exceeds display budget; finer alignment is required: 'ab' at 0.1..0.5"
+            )
+        raise ValueError("Native token timing is too coarse for focused captions: 'b'")
+
+    monkeypatch.setattr(paging, "NativeCaptionLayout", lambda **kwargs: exact)
+    monkeypatch.setattr(paging, "paged_cues", paged)
+    prepared = tmp_path / "paged" / "prepared" / "tempo" / "candidate.wav"
+    prepared.parent.mkdir(parents=True)
+    prepared.write_bytes(b"stage audio")
+
+    def refined(
+        directory: object,
+        entries: object,
+        rate: object,
+        audio: object,
+        scratch: Path,
+        **kwargs: object,
+    ) -> dict[int, tuple[SpokenToken, ...]]:
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / caption_ctc_refine.REFINED_NAME).write_text("{}")
+        return {0: (SpokenToken("a", 0.1, 0.2, "u"), SpokenToken("b", 0.2, 0.3, "u"))}
+
+    monkeypatch.setattr(caption_ctc_refine, "refine", refined)
+    with pytest.raises(ReplayError, match="failures collected"):
+        paging.run(
+            tmp_path,
+            tmp_path / "paged",
+            executable=exact.executable,
+            style=exact.style,
+            point_size=10,
+            width=24,
+            evidence=(),
+            source_media=media,
+            collect_layout_failures=True,
+        )
+    printed = capsys.readouterr().out
+    assert "FAILED_PAGING_SEGMENT 0: Native token exceeds display budget" in printed
+    assert "(refined retry: Native token timing is too coarse" in printed
+
+
 def test_split_pages_keep_frame_grid_boundaries_in_proportion() -> None:
     pages = paging.split_pages(CaptionCue("x", 1.0, 2.0), ("ああ", "あああああああ\nあ"), rate=30)
     assert [(p.text, p.start, p.end) for p in pages] == [
@@ -1011,6 +1074,28 @@ def test_a_merged_crowded_cue_is_paged_instead_of_published_over_wide() -> None:
     ordered = paging._monotonic_cues(cues, rate=30, spread=spread)
 
     assert [cue.text for cue in ordered] == ["あい\nうえ", "おか"]
+
+
+def test_a_pushed_onset_takes_its_end_with_it_so_a_crowded_cue_keeps_its_span() -> None:
+    """Cues shorter than a frame stay non-empty when a recognizer crowds them.
+
+    12-03 segment 21: fourteen such cues in a row each lost their span, and the display-frame
+    gate refused the whole segment as too dense instead of showing them.
+    """
+    cues = (
+        CaptionCue("あい", 10.5, 10.52),
+        CaptionCue("うえ", 10.51, 10.53),
+        CaptionCue("おか", 10.52, 10.54),
+    )
+
+    def spread(cue: CaptionCue) -> tuple[CaptionCue, ...]:
+        raise ValueError("the joined text cannot be laid out")
+
+    ordered = paging._monotonic_cues(cues, rate=30, spread=spread)
+
+    assert [cue.text for cue in ordered] == ["あい", "うえ", "おか"]
+    assert all(cue.end > cue.start for cue in ordered)
+    assert [cue.start for cue in ordered] == sorted({cue.start for cue in ordered})
 
 
 def test_measured_pages_splits_a_merged_cue_and_refuses_a_line_that_cannot_fit() -> None:
