@@ -2088,7 +2088,7 @@ final class ExportModel {
     /// Why the ranges cannot be exported with these captions now; nil when they can.
     func problem(captions: CaptionsModel) -> String? {
         if isExporting { return "書き出し中です" }
-        if movie == nil { return "動画が開かれていません" }
+        guard let movie else { return "動画が開かれていません" }
         let group = groups.indices.contains(selectedGroupIndex) ? groups[selectedGroupIndex] : nil
         if ranges.isEmpty && group?.movies.isEmpty != false { return "書き出す範囲がありません" }
         if let missing = (group?.movies ?? []).first(where: {
@@ -2100,6 +2100,16 @@ final class ExportModel {
             return "開始が終了より前でない範囲があります"
         }
         if let missing = linkedProblem() { return missing }
+        // A plan that is beside the movie but not read yet writes an empty SRT that looks like a
+        // delivered one: the export waits for it and says why instead (user, 2026-12-13). Only
+        // the panel's own movie: a caller that hands in a fresh model writes no captions on
+        // purpose.
+        if captions.movie == movie, captions.captions == nil,
+            FileManager.default.fileExists(
+                atPath: DeliveryCaptions.planURL(for: movie).path(percentEncoded: false))
+        {
+            return captions.issue.map { "字幕プランを読めません: \($0)" } ?? "字幕を読み込み中です"
+        }
         if captions.isShown, captions.captions?.plan.burned == true, !allowsBurned {
             return "この動画には字幕が焼き込み済みです。二重に書き込むなら「二重焼き込みを許可」をオンにしてください"
         }
