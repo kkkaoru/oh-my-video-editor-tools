@@ -48,10 +48,12 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from itertools import chain, islice
 from multiprocessing.connection import Connection, wait
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
@@ -135,6 +137,9 @@ WIRE_LENGTH = 4  # bytes of each sent frame's length
 WIRE_LEVEL = 1  # zlib: 2.6 x smaller at 70 frames a second on one core
 RATE = 30  # the deliveries' frames a second: a job's segment starts are seconds on this grid
 GROUP = (64, 4, 1)  # threads per group: 64 output columns by 4 rows
+# How much slower than the quickest an engine may be and still be kept: a frame is written in
+# order, so an engine slower than the rest only holds the writer behind it.
+ENGINE_MATCH = 1.15
 
 
 @dataclass(frozen=True)
@@ -356,14 +361,52 @@ def received(job: Job, stream: BinaryIO) -> Iterator[Pixels]:
         yield np.frombuffer(data, np.uint8).reshape(shape)
 
 
+def calibrated(engines: Sequence[Engine], windows: Iterable[Pixels],
+               done: dict[int, Pixels]) -> tuple[list[Engine], Iterable[Pixels]]:  # fmt: skip
+    """The engines as fast as the quickest, and the frames after the ones they were measured on.
+
+    Each engine runs two frames: the first only warms its program up (a Metal shader compiles
+    on the frame that first runs it, which made every engine look alike), the second is timed.
+    A clip with fewer than two frames cannot be measured, and keeping every engine is what it
+    did before.
+    """
+    stream = iter(windows)
+    warm = list(islice(stream, 2))
+    if len(warm) < 2:
+        return list(engines), chain(warm, stream)
+    timed: list[tuple[float, Engine, list[Pixels]]] = []
+    for engine in engines:
+        try:
+            first = engine(warm[0])
+            start = time.perf_counter()
+            second = engine(warm[1])
+        except Exception as error:  # the writer raised this as before
+            raise ReplayError("Upscaling failed") from error
+        timed.append((time.perf_counter() - start, engine, [first, second]))
+    quickest = min(each for each, _, _ in timed)
+    kept = [(engine, columns) for each, engine, columns in timed
+            if each <= quickest * ENGINE_MATCH]  # fmt: skip
+    done[0], done[1] = kept[0][1]
+    return [engine for engine, _ in kept], stream
+
+
 def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
             write: Callable[[bytes], object]) -> None:  # fmt: skip
-    """Every frame's canvas, written in order; the engines share the frames' windows."""
+    """Every frame's canvas, written in order; the engines share the frames' windows.
+
+    Engines are measured on the first frame and only those as fast as the quickest are kept.
+    A frame is written in order, so a slower engine holds the writer behind its own frame:
+    the Neural Engine at 421 ms a frame beside the GPU's 124 made the pair 351 ms a frame
+    instead of 124 (user, 2026-12-15). An engine can only help if it keeps up with the rest.
+    """
     todo: queue.Queue[tuple[int, Pixels] | None] = queue.Queue()
     done: dict[int, Pixels] = {}
     failures: list[BaseException] = []
     ready = threading.Condition()
     slots = threading.Semaphore(IN_FLIGHT)
+    kept, stream = engines, windows
+    if len(engines) > 1:
+        kept, stream = calibrated(engines, windows, done)
 
     def fail(error: BaseException) -> None:
         with ready:
@@ -372,9 +415,12 @@ def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
 
     def work(engine: Engine) -> None:
         while (item := todo.get()) is not None:
-            index, windows = item
+            index, found = item
+            with ready:
+                if index in done:  # the frame the engines were measured on
+                    continue
             try:
-                columns = engine(windows)
+                columns = engine(found)
             except Exception as error:  # handed to the writer, which raises it
                 fail(error)
                 return
@@ -383,19 +429,20 @@ def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
                 ready.notify_all()
 
     def feed() -> None:
-        count = 0
+        count = len(done)
         try:
-            for count, found in enumerate(windows, 1):
+            for index, found in enumerate(stream, count):
                 slots.acquire()
-                todo.put((count - 1, found))
+                todo.put((index, found))
+                count = index + 1
         except Exception as error:  # handed to the writer, which raises it
             fail(error)
         if count != job.frames:
             fail(ReplayError(f"The source gave {count} of {job.frames} frames"))
-        for _ in engines:
+        for _ in kept:
             todo.put(None)
 
-    threads = [threading.Thread(target=work, args=(engine,), daemon=True) for engine in engines]
+    threads = [threading.Thread(target=work, args=(engine,), daemon=True) for engine in kept]
     threads.append(threading.Thread(target=feed, daemon=True))
     for thread in threads:
         thread.start()
