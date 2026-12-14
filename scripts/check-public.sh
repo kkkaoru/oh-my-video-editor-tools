@@ -29,7 +29,9 @@ check_path() {
         native/apple-pro-apps/Sources/ProAppsCore/*.swift|native/apple-pro-apps/Sources/AppleProApps/*.swift) ;;
         native/apple-pro-apps/Tests/ProAppsCoreTests/*.swift|native/apple-pro-apps/Tests/ProAppsNativeTests/*.swift|native/apple-pro-apps/Tests/AppleProAppsTests/*.swift|native/apple-pro-apps/Tests/UIFixture/main.swift) ;;
         native/caption-render/Package.swift|native/caption-render/Sources/CaptionRender/*.swift|native/caption-render/Sources/CaptionBurn/*.swift|native/caption-render/Tests/CaptionRenderTests/*.swift) ;;
-        native/music-generate-editor/Package.swift|native/music-generate-editor/.swift-format|native/music-generate-editor/README.md|native/music-generate-editor/build-app.sh) ;;
+        native/music-generate-editor/Package.swift|native/music-generate-editor/.swift-format|native/music-generate-editor/README.md|native/music-generate-editor/build-app.sh|native/music-generate-editor/launch-debug.sh) ;;
+        native/music-generate-editor/docs/*.md) ;;
+        native/music-generate-editor/verify/README.md|native/music-generate-editor/verify/lakefile.toml|native/music-generate-editor/verify/lake-manifest.json|native/music-generate-editor/verify/lean-toolchain|native/music-generate-editor/verify/*.lean) ;;
         native/music-generate-editor/App/Info.plist|native/music-generate-editor/App/GenerateIcon.swift|native/music-generate-editor/backend/*.sh) ;;
         native/music-generate-editor/Sources/MusicGenerateCore/*.swift|native/music-generate-editor/Sources/MusicGenerateEditor/*.swift|native/music-generate-editor/Sources/MusicGenerateCLI/*.swift) ;;
         native/music-generate-editor/Tests/MusicGenerateCoreTests/*.swift) ;;
