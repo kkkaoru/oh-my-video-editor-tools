@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -45,8 +46,10 @@ HTTP_TIMEOUT = httpx.Timeout(600.0, connect=30.0)
 HTTP_OK_LIMIT = 300
 HTTP_NOT_FOUND = 404
 DOWNLOAD_BLOCK_BYTES = 1 << 20
-# Readbacks go in ranges so a dropped or stalled stream resumes where it stopped.
-RANGE_BYTES = 1 << 30
+# Readbacks go in ranges so a dropped or stalled stream resumes where it stopped, and a few
+# ranges are fetched at once: one stream reaches only about 18 MiB/s while the link is faster.
+RANGE_BYTES = 32 * 1024 * 1024
+READ_PARTS = 8
 RANGE_ATTEMPTS = 8
 # A read that yields no bytes for this long is a stall and is retried from the current offset.
 STALL_TIMEOUT = httpx.Timeout(60.0, connect=30.0)
@@ -305,8 +308,49 @@ class WorkerStore:
         raise ReplayError(f"R2 Worker /get of {key} stopped at byte {offset} of {size}")
 
     def _read(self, key: str, size: int, sink: Sink) -> int:
-        for start in range(0, size, RANGE_BYTES):
-            self._read_range(key, (start, min(start + RANGE_BYTES, size) - 1, size), sink)
+        """Pass the whole object to `sink` in order, fetching a few ranges at a time."""
+        spans = [
+            (start, min(start + RANGE_BYTES, size) - 1, size)
+            for start in range(0, size, RANGE_BYTES)
+        ]
+        if len(spans) < 2:
+            for span in spans:
+                self._read_range(key, span, sink)
+            return size
+        ready: dict[int, bytes] = {}
+        failure: list[BaseException] = []
+        arrived = threading.Condition()
+
+        def fetch(index: int, span: tuple[int, int, int]) -> None:
+            buffer = bytearray()
+            try:
+                self._read_range(key, span, buffer.extend)
+            except BaseException as error:  # noqa: BLE001 - raised by the reading thread
+                with arrived:
+                    failure.append(error)
+                    arrived.notify_all()
+                return
+            with arrived:
+                ready[index] = bytes(buffer)
+                arrived.notify_all()
+
+        # Only READ_PARTS ranges are in flight, so peak memory stays at that many ranges.
+        pool = ThreadPoolExecutor(max_workers=READ_PARTS)
+        try:
+            submitted = 0
+            for index in range(len(spans)):
+                while submitted < len(spans) and submitted < index + READ_PARTS:
+                    pool.submit(fetch, submitted, spans[submitted])
+                    submitted += 1
+                with arrived:
+                    while index not in ready and not failure:
+                        arrived.wait()
+                    if failure:
+                        raise failure[0]
+                    block = ready.pop(index)
+                sink(block)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return size
 
     def digest(self, key: str) -> tuple[int, str]:
