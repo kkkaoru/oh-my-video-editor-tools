@@ -495,11 +495,12 @@ def pipeline_config(
     defaults: dict[str, object], layout: Layout, replay_id: str, edit_root: Path
 ) -> dict[str, object]:
     glossary = video_config.value(edit_root, steps.GLOSSARY, defaults.get(steps.GLOSSARY))
+    source = zero_origin_source(defaults, edit_root)
     return {
         "version": 1,
         "recording": replay_id,
         "editRoot": str(edit_root),
-        "source": str(zero_origin_source(defaults, edit_root)),
+        "source": str(source),
         "work": str(layout.directory / steps.recording_name(replay_id)),
         "steps": str(layout.steps),
         "python": defaults["python"],
