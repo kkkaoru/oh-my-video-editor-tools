@@ -55,6 +55,9 @@ SR_PYTHON = Path("edits/.venv-face-sr/bin/python")
 SR_MODEL = Path("edits/models/realesr-animevideov3/realesr-animevideov3.pth")
 LEASE_STEP = "export-upscale"
 LOCAL = "mac"
+# The source columns both windows hold, so each side of the seam has real context: the model's
+# columns are then joined across the same ramp the face-columns clip uses (user, 2026-12-15).
+COLUMN_OVERLAP = 64
 # A job nobody has written to for this long is not progressing, and ``status`` says so.
 STALL_SECONDS = 900
 PARENT_POLL_SECONDS = 5
@@ -177,19 +180,34 @@ def parts_of(folder: Path, frames: int, size: int,
     return parts
 
 
-def job_for(movie: Movie, part: Part, model: Path) -> dict[str, object]:
-    """What ``replay.face_columns_sr`` upscales for one part: the whole frame, both sides alike.
+def geometry(movie: Movie) -> tuple[int, tuple[int, int], tuple[int, int]]:
+    """One window's source columns, its x4 panel and the canvas both panels make.
 
-    The canvas is exactly one panel wide and both windows start at the frame's left edge, so the
-    column join blends a window with itself and the panel *is* the upscaled frame.
+    The whole frame was given to both windows, which made the model do the same picture twice
+    for a canvas one panel wide (user, 2026-12-15). Two columns that overlap by
+    ``COLUMN_OVERLAP`` cover the frame once, so the network runs on half the pixels and the
+    join blends two real neighbourhoods instead of a window with itself.
+
+    The canvas is the frame at x4, not one panel: the upscaler writes the joined canvas, so
+    the encoder's input size is the canvas (telling it the panel's size mis-framed the raw
+    stream into 57 frames of 30, user 2026-12-15).
     """
-    panel = (movie.width * SCALE, movie.height * SCALE)
+    column = min(movie.width, movie.width // 2 + COLUMN_OVERLAP // 2)
+    return (column, (column * SCALE, movie.height * SCALE),
+            (movie.width * SCALE, movie.height * SCALE))  # fmt: skip
+
+
+def job_for(movie: Movie, part: Part, model: Path) -> dict[str, object]:
+    """What ``replay.face_columns_sr`` upscales for one part: the frame as two overlapping
+    columns, the right one fading in across their overlap."""
+    column, panel, canvas = geometry(movie)
     return {
         "source": str(movie.path),
         "segments": [[part.first / float(movie.rate), part.frames]],
-        "sourceSize": [movie.width, movie.height], "column": movie.width,
-        "panel": list(panel), "canvasWidth": panel[0], "model": str(model),
-        "windows": {"left": [0] * part.frames, "right": [0] * part.frames},
+        "sourceSize": [movie.width, movie.height], "column": column,
+        "panel": list(panel), "canvasWidth": canvas[0], "model": str(model),
+        "windows": {"left": [0] * part.frames,
+                    "right": [movie.width - column] * part.frames},
     }  # fmt: skip
 
 
@@ -202,7 +220,7 @@ def scaled(size: tuple[int, int], rate: Fraction, threads: int | None = None) ->
     ]  # fmt: skip
 
 
-def part_command(frames: int, panel: tuple[int, int], size: tuple[int, int], rate: Fraction,
+def part_command(frames: int, canvas: tuple[int, int], size: tuple[int, int], rate: Fraction,
                  output: Path) -> list[str]:  # fmt: skip
     """A host's whole ffmpeg line: the upscaler's raw frames on stdin into its part.
 
@@ -211,7 +229,7 @@ def part_command(frames: int, panel: tuple[int, int], size: tuple[int, int], rat
     """
     return [
         "ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{panel[0]}x{panel[1]}", "-framerate", f"{rate.numerator}/{rate.denominator}",
+        "-s", f"{canvas[0]}x{canvas[1]}", "-framerate", f"{rate.numerator}/{rate.denominator}",
         "-i", "pipe:0",
         "-frames:v", str(frames), *scaled(size, rate), str(output),
     ]  # fmt: skip
@@ -223,9 +241,10 @@ def make_local(movie: Movie, part: Part, *, model: Path, size: tuple[int, int],
     part.job.write_text(json.dumps(job_for(movie, part, model)) + "\n", encoding="utf-8")
     environment = {**os.environ, "PYTHONPATH": str(checkout / "src")}
     upscale = [str(checkout / SR_PYTHON), "-B", "-m", "replay.face_columns_sr", str(part.job)]
+    canvas = geometry(movie)[2]
     encode = [
         "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{movie.width * SCALE}x{movie.height * SCALE}",
+        "-s", f"{canvas[0]}x{canvas[1]}",
         "-framerate", f"{movie.rate.numerator}/{movie.rate.denominator}",
         "-i", "-", *scaled(size, movie.rate, worker_budget.threads()), str(part.movie),
     ]  # fmt: skip
@@ -248,9 +267,9 @@ def make_remote(part: Part, host: str, *, movie: Movie, model: Path, size: tuple
         download.unlink(missing_ok=True)
         sender = [str(checkout / SR_PYTHON), "-B", "-m", "replay.face_columns_sr",
                   str(part.job), "--send-windows"]  # fmt: skip
-        panel = (movie.width * SCALE, movie.height * SCALE)
+        canvas = geometry(movie)[2]
         remote.make(host, name=part.movie.stem, job=part.job, sender=sender,
-                    encoder=part_command(part.frames, panel, size, movie.rate, part.movie),
+                    encoder=part_command(part.frames, canvas, size, movie.rate, part.movie),
                     frames=part.frames, size=size, download=download, stream=STREAM)  # fmt: skip
         if not part.movie.exists():  # this machine may have got there first
             download.replace(part.movie)

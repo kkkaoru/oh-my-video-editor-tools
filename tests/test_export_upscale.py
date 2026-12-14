@@ -132,15 +132,29 @@ def test_a_config_may_name_its_ranges_and_backends(tmp_path: Path) -> None:
     assert config["backends"] == ["my-win", "mac"]
 
 
-def test_a_part_shows_the_whole_frame_to_both_sides(tmp_path: Path) -> None:
+def test_a_part_splits_the_frame_into_two_overlapping_columns(tmp_path: Path) -> None:
+    """The whole frame was given to both windows, so the model made the same picture twice
+    (user, 2026-12-15): two columns that overlap cover it once."""
     movie = up.Movie(Path("m.mp4"), 64, 112, 30, Fraction(30))
     part = up.parts_of(tmp_path, 30, 300)[0]
     job = up.job_for(movie, part, Path("model.pth"))
-    assert job["panel"] == [256, 448]
-    assert job["canvasWidth"] == 256
-    assert job["column"] == 64
-    assert job["windows"] == {"left": [0] * 30, "right": [0] * 30}
+    column = 64 // 2 + up.COLUMN_OVERLAP // 2
+    assert job["column"] == column
+    assert job["panel"] == [column * up.SCALE, 112 * up.SCALE]
+    assert job["canvasWidth"] == 64 * up.SCALE
+    assert job["windows"] == {"left": [0] * 30, "right": [64 - column] * 30}
     assert job["segments"] == [[0.0, 30]]
+
+
+def test_the_encoder_reads_the_canvas_the_upscaler_writes() -> None:
+    """The upscaler writes the joined canvas, so the raw stream's size is the canvas: the
+    panel's size mis-framed 30 frames into 57 (user, 2026-12-15)."""
+    movie = up.Movie(Path("m.mp4"), 1280, 720, 30, Fraction(30))
+    column, panel, canvas = up.geometry(movie)
+    assert canvas == (1280 * up.SCALE, 720 * up.SCALE)
+    assert canvas != panel
+    command = up.part_command(30, canvas, (1920, 1080), Fraction(30), Path("p.mp4"))
+    assert command[command.index("-s") + 1] == f"{canvas[0]}x{canvas[1]}"
 
 
 def test_the_encoder_resamples_the_panel_to_the_target() -> None:
