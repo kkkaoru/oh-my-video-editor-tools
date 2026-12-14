@@ -608,34 +608,49 @@ def write_pipeline(path: Path, config: dict[str, object]) -> None:
     write_once(path, config)
 
 
-def without_compose_workers(value: dict[str, object]) -> dict[str, object]:
-    """``value`` without the compose render concurrency: it is a runtime knob, not a recording
-    setting, so a changed default applies instead of blocking the relaunch."""
-    compose = value.get("compose")
-    if not isinstance(compose, dict):
-        return value
-    return {**value, "compose": {key: item for key, item in compose.items() if key != "workers"}}
+# Pins that move whenever the shared tooling is rebuilt: they name an artefact, not a recording
+# setting, so a rebuilt renderer or server must not hold a recording prepared before it.
+REBUILD_PINS: dict[str, tuple[str, ...]] = {
+    "nativeRender": ("binary", "binarySha256"),
+    "compose": ("server", "serverSha256"),
+}
+# A recording keeps the delivery loudness it was prepared with: a changed default applies to new
+# recordings, not by silently rewriting an old one's delivered audio.
+KEEPS_EXISTING: frozenset[str] = frozenset({"voiceLoudness"})
+
+
+def without_runtime_knobs(value: dict[str, object]) -> dict[str, object]:
+    """``value`` without the runtime knobs and rebuild pins: they are not recording settings, so a
+    changed default or a rebuilt binary applies instead of blocking the relaunch."""
+    result = dict(value)
+    compose = result.get("compose")
+    if isinstance(compose, dict):
+        result["compose"] = {key: item for key, item in compose.items() if key != "workers"}
+    for name, pins in REBUILD_PINS.items():
+        section = result.get(name)
+        if isinstance(section, dict):
+            result[name] = {key: item for key, item in section.items() if key not in pins}
+    return result
 
 
 def write_captions(path: Path, settings: dict[str, object]) -> None:
     """``write_once``, except that an existing captions.json lacking optional keys the defaults
-    gained later (``captions.DEFAULT_OPTIONAL``) is kept as it is: a recording keeps its settings.
+    gained later (``captions.DEFAULT_OPTIONAL``) is kept as it is and a recording keeps its own
+    ``voiceLoudness``: a recording keeps its settings.
     """
     if path.exists():
         existing = record(json.loads(path.read_text(encoding="utf-8")))
         # shortcut: only youtube-n9aJ72etN0Q was prepared with this key, drop it with that recording
         existing.pop("plainFill", None)
         kept = {
-            key: value
+            key: existing[key] if key in KEEPS_EXISTING and key in existing else value
             for key, value in settings.items()
             if key not in captions.DEFAULT_OPTIONAL or key in existing
         }
         if existing == kept:
             return
-        if without_compose_workers(existing) == without_compose_workers(kept):
-            path.write_text(
-                json.dumps(settings, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-            )
+        if without_runtime_knobs(existing) == without_runtime_knobs(kept):
+            path.write_text(json.dumps(kept, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             return
     write_once(path, settings)
 

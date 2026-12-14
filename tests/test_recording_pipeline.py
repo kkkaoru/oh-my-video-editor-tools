@@ -1451,6 +1451,30 @@ def test_write_captions_applies_a_changed_compose_workers(tmp_path: Path) -> Non
     assert json.loads(path.read_text(encoding="utf-8"))["compose"]["workers"] == 3
 
 
+def test_write_captions_applies_a_rebuilt_native_renderer(tmp_path: Path) -> None:
+    """A rebuilt renderer names an artefact, not a recording setting: it must not hold a
+    recording prepared before the rebuild (this held three recordings as `captions.json exists
+    with different content`)."""
+    path = tmp_path / "captions.json"
+    pipeline.write_captions(
+        path, {"version": 1, "nativeRender": {"binary": "a", "binarySha256": "1", "sample": 2}}
+    )
+    pipeline.write_captions(
+        path, {"version": 1, "nativeRender": {"binary": "b", "binarySha256": "2", "sample": 2}}
+    )
+    native = json.loads(path.read_text(encoding="utf-8"))["nativeRender"]
+    assert native == {"binary": "b", "binarySha256": "2", "sample": 2}
+
+
+def test_write_captions_keeps_the_prepared_voice_loudness(tmp_path: Path) -> None:
+    """A changed loudness default applies to new recordings, not by rewriting an old one's
+    delivered audio behind its back."""
+    path = tmp_path / "captions.json"
+    pipeline.write_captions(path, {"version": 1, "voiceLoudness": {"targetLufs": -18}})
+    pipeline.write_captions(path, {"version": 1, "voiceLoudness": {"targetLufs": -14}})
+    assert json.loads(path.read_text(encoding="utf-8"))["voiceLoudness"]["targetLufs"] == -18
+
+
 def test_write_captions_refuses_another_changed_setting(tmp_path: Path) -> None:
     """Any other difference still refuses, so a real setup conflict is not silently overwritten."""
     path = tmp_path / "captions.json"
