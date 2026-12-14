@@ -37,6 +37,9 @@ for arg in "$@"; do
       esac
       exit 0 ;;
     stream=codec_name) printf '%s\\n' "${CODEC:-h264}"; exit 0 ;;
+    stream=width,height)
+      printf '%s' '{"streams": [{"width": 1920, "height": 1080}]}'
+      exit 0 ;;
     format=duration)
       printf '{"format": {"duration": "%s"}}' "$(cat "$AVAILABLE_FILE" 2>/dev/null || printf 0)"
       exit 0 ;;
@@ -69,6 +72,16 @@ def _tool(path: Path, body: str) -> Path:
     path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+WIDE_FRAME = """\
+printf '%s' '{"streams": [{"width": 1920, "height": 1080}]}'
+"""
+
+
+def _publish_probe(tmp_path: Path) -> Path:
+    """A probe that reports a wide frame, the case ``publish`` writes a crop intent for."""
+    return _tool(tmp_path / "publish-ffprobe", WIDE_FRAME)
 
 
 def _chunks(state: dict[str, object]) -> list[dict[str, object]]:
@@ -486,11 +499,13 @@ def test_publish_reuses_a_recording_a_restart_already_cut(tmp_path: Path) -> Non
     second.write_bytes(b"\x00" * 16)
 
     recording = youtube_live.publish(
-        state, window, first, metadata=METADATA, root=root, queue=queue, checkout=checkout
-    )
+        state, window, first, metadata=METADATA, root=root, queue=queue, checkout=checkout,
+        ffprobe=_publish_probe(tmp_path),
+    )  # fmt: skip
     again = youtube_live.publish(
-        state, window, second, metadata=METADATA, root=root, queue=queue, checkout=checkout
-    )
+        state, window, second, metadata=METADATA, root=root, queue=queue, checkout=checkout,
+        ffprobe=_publish_probe(tmp_path),
+    )  # fmt: skip
 
     assert again == recording
     # The window is already published: the second cut is dropped, not published twice.
@@ -532,6 +547,7 @@ def test_publish_copies_when_the_originals_sit_on_another_volume(
         root=root,
         queue=queue,
         checkout=checkout,
+        ffprobe=_publish_probe(tmp_path),
     )
 
     original = youtube_live.original_of(root, recording)
@@ -587,6 +603,7 @@ def test_publish_reports_an_error_other_than_a_cross_volume_move(
             root=root,
             queue=queue,
             checkout=checkout,
+            ffprobe=_publish_probe(tmp_path),
         )
 
 

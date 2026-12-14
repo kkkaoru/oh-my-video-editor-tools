@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from replay import edit_completion, recording_queue, repository
+from replay import edit_completion, recording_queue, repository, video_config
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -478,6 +478,19 @@ def stamp_of(metadata: dict[str, object], start: float) -> str:
     return datetime.fromtimestamp(float(released) + start, JST).strftime(STAMP_FORMAT)
 
 
+def portrait(ffprobe: Path, media: Path) -> bool:
+    """Whether the chunk's own picture is already taller than it is wide."""
+    probe = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height", "-of", "json", str(media)],
+        capture_output=True, text=True, start_new_session=True,
+    )  # fmt: skip
+    if probe.returncode != 0:
+        raise ReplayError(f"Probing the chunk's frame failed: {probe.stderr.strip()[-400:]}")
+    stream = record(json.loads(probe.stdout)["streams"][0])
+    return int(str(stream["height"])) > int(str(stream["width"]))
+
+
 def publish(
     state: dict[str, object],
     window: Window,
@@ -487,6 +500,7 @@ def publish(
     root: Path,
     queue: Path,
     checkout: Path,
+    ffprobe: Path,
 ) -> str:
     """Make the chunk a recording of its own: its dated original, evidence and edit config."""
     video_id = str(state["videoId"])
@@ -540,9 +554,12 @@ def publish(
     # still measures, but its cuts are not applied (2026-12-05).
     settings = edit_root / "video-config.json"
     if not settings.is_file():
-        settings.write_text(
-            json.dumps({"version": 1, "cut": {"nonSpeech": False}}) + "\n", encoding="utf-8"
-        )
+        # A wide stream is cropped around the tracked character, the same intent the intake writes
+        # for a wide original: a portrait chunk keeps its own frame (user, 2026-12-14).
+        data: dict[str, object] = {"version": 1, "cut": {"nonSpeech": False}}
+        if not portrait(ffprobe, original):
+            data["orientation"] = dict(video_config.REFRAME)
+        settings.write_text(json.dumps(data) + "\n", encoding="utf-8")
     # A restarted capture cuts the same window again; its recording is already bound.
     if not (edit_root / "edit-config.json").is_file():
         edit_completion.create_youtube_config(
@@ -613,8 +630,9 @@ def capture(
         media = directory / f"chunk-{window.index:04d}.mp4"
         cut(ffmpeg, ffprobe, video=video, audio=audio, window=window, out=media)
         recording = publish(
-            state, window, media, metadata=metadata, root=root, queue=queue, checkout=checkout
-        )
+            state, window, media, metadata=metadata, root=root, queue=queue,
+            checkout=checkout, ffprobe=ffprobe,
+        )  # fmt: skip
         print(f"{recording}: {window.start:.0f}s-{window.end:.0f}s queued", flush=True)
         state = load(state_path)
         state["chunks"] = [

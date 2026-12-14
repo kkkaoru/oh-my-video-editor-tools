@@ -206,7 +206,9 @@ def test_spools_name_the_growing_capture_files(tmp_path: Path) -> None:
     assert sorted(youtube_live.spools(tmp_path)) == ["f140", "f299"]
 
 
-def test_publish_binds_the_chunk_as_its_own_recording(tmp_path: Path) -> None:
+def test_publish_binds_the_chunk_as_its_own_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     checkout = tmp_path / "checkout"
     (checkout / "src" / "replay").mkdir(parents=True)
     root, queue = tmp_path / "originals", tmp_path / "queue.json"
@@ -220,6 +222,8 @@ def test_publish_binds_the_chunk_as_its_own_recording(tmp_path: Path) -> None:
         "release_timestamp": 1796393132,
         "channel": "Rua",
     }
+    # A portrait chunk keeps its own frame, so no orientation is written for it.
+    monkeypatch.setattr(youtube_live, "portrait", lambda *_: True)
     recording = youtube_live.publish(
         state,
         youtube_live.Window(0, 0.0, 600.0),
@@ -228,6 +232,7 @@ def test_publish_binds_the_chunk_as_its_own_recording(tmp_path: Path) -> None:
         root=root,
         queue=queue,
         checkout=checkout,
+        ffprobe=tmp_path / "ffprobe",
     )
     assert recording == f"youtube-{VIDEO_ID}-c0000"
     directory = next(root.glob(f"*_JST_{recording}"))
@@ -243,3 +248,30 @@ def test_publish_binds_the_chunk_as_its_own_recording(tmp_path: Path) -> None:
     settings = json.loads((checkout / "edits" / recording / "video-config.json").read_text())
     assert settings == {"version": 1, "cut": {"nonSpeech": False}}
     assert json.loads(queue.read_text())["recordings"] == [recording]
+
+
+def test_publish_crops_a_wide_chunk_around_the_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / "src" / "replay").mkdir(parents=True)
+    root, queue = tmp_path / "originals", tmp_path / "queue.json"
+    root.mkdir()
+    queue.write_text(json.dumps({"version": 1, "slots": 1, "paused": False, "recordings": []}))
+    media = tmp_path / "chunk-0000.mp4"
+    media.write_bytes(b"\x00" * 64)
+    # A wide stream is the case the vertical crop exists for.
+    monkeypatch.setattr(youtube_live, "portrait", lambda *_: False)
+    recording = youtube_live.publish(
+        {"videoId": VIDEO_ID},
+        youtube_live.Window(0, 0.0, 600.0),
+        media,
+        metadata={"id": VIDEO_ID, "release_timestamp": 1796393132, "channel": "Rua"},
+        root=root,
+        queue=queue,
+        checkout=checkout,
+        ffprobe=tmp_path / "ffprobe",
+    )
+    settings = json.loads((checkout / "edits" / recording / "video-config.json").read_text())
+    assert settings["orientation"] == {"aspect": [9, 16], "follow": "character"}
+    assert settings["cut"] == {"nonSpeech": False}
