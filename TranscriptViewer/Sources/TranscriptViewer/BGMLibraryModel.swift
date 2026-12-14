@@ -106,8 +106,21 @@ final class BGMLibraryModel {
     var playing: BGMTrack? { tracks.first { $0.id == playingID } }
 
     func reload() {
-        guard let root else { return }
-        (tracks, issues) = BGMLibrary.load(in: root)
+        var loaded: [BGMTrack] = []
+        var problems: [String] = []
+        if let root {
+            let (tracks, issues) = BGMLibrary.load(in: root)
+            loaded += tracks
+            problems += issues
+        }
+        // Songs made in MusicGenerateEditor sit beside the downloaded library.
+        if let generated = MusicGenerateLibrary.root() {
+            let (tracks, issues) = MusicGenerateLibrary.load(in: generated)
+            loaded += tracks
+            problems += issues
+        }
+        tracks = loaded
+        issues = problems
     }
 
     /// Starts the track, or pauses it when it is already playing.
