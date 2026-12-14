@@ -433,9 +433,9 @@ def joined(parts: Sequence[Part], movie: Movie, output: Path, *, folder: Path,
     )
     silent = folder / "picture.mp4"
     for arguments in (
-        [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
-         "-c", "copy", str(silent)],
-        [ffmpeg, "-y", "-v", "error", "-i", str(silent), "-i", str(movie.path),
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i",
+         str(listing), "-c", "copy", str(silent)],
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(silent), "-i", str(movie.path),
          "-map", "0:v:0", "-map", "1:a?", "-c", "copy", "-movflags", "+faststart",
          str(output)],
     ):  # fmt: skip
