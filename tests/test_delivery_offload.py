@@ -411,7 +411,7 @@ def test_offload_refuses_when_the_reported_etag_differs(tmp_path: Path) -> None:
     root, movie, candidate = delivery(tmp_path)
     store = Store({"media/m.mp4": MOVIE}, etag="other-1")
     sent = delivery_offload.Uploaded(21, hashlib.sha256(MOVIE).hexdigest(), "abc-1")
-    with pytest.raises(delivery_offload.ReplayError, match="differs"):
+    with pytest.raises(ReplayError, match="differs"):
         delivery_offload.offload(
             root, role="delivery", path=movie, key="media/m.mp4", store=store,
             links=[candidate], sent=sent, clock=clock,
