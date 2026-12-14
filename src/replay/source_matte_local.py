@@ -521,19 +521,61 @@ def reusable(
     return float(diff.mean()) < mean_limit and float(np.percentile(diff, 99)) < p99_limit
 
 
+def frame_bounds(
+    mask: NDArray[np.uint8], *, level: int = MASK_LEVEL
+) -> tuple[int, int, int, int] | None:
+    """Return ``(left, top, right, bottom)`` of opaque pixels in one mask, or ``None`` if empty."""
+    opaque = mask >= level
+    rows = np.any(opaque, axis=1)
+    if not bool(rows.any()):
+        return None
+    cols = np.any(opaque, axis=0)
+    y_indices = np.flatnonzero(rows)
+    x_indices = np.flatnonzero(cols)
+    return (int(x_indices[0]), int(y_indices[0]), int(x_indices[-1]) + 1, int(y_indices[-1]) + 1)
+
+
+def robust_bounds(
+    samples: Sequence[tuple[int, int, int, int]],
+    *,
+    percentile: float = 2.0,
+    top_margin: int = 4,
+    min_samples: int = 30,
+) -> tuple[int, int, int, int] | None:
+    """Compute ``(x, y, width, height)`` rejecting brief intro/outro/transition outlier frames.
+
+    A 2-hour stream often includes a 1-2 minute intro graphic or scene transition where the entire
+    window lights up; taking a raw min/max union expands ``top`` to 0 and leaves a large empty band
+    above the character for the entire recording. For streams with at least ``min_samples`` opaque
+    frames, taking the ``percentile`` / ``100 - percentile`` envelope with ``top_margin`` keeps
+    normal head motion inside the box while ignoring transient full-window frames.
+    """
+    if not samples:
+        return None
+    if len(samples) < min_samples:
+        left = min(box[0] for box in samples)
+        top = min(box[1] for box in samples)
+        right = max(box[2] for box in samples)
+        bottom = max(box[3] for box in samples)
+    else:
+        arr = np.asarray(samples, dtype=np.float64)
+        left = max(0, int(np.floor(np.percentile(arr[:, 0], percentile))))
+        top = max(0, int(np.floor(np.percentile(arr[:, 1], percentile))) - top_margin)
+        right = int(np.ceil(np.percentile(arr[:, 2], 100.0 - percentile)))
+        bottom = int(np.ceil(np.percentile(arr[:, 3], 100.0 - percentile)))
+    if right - left < 2 or bottom - top < 2:
+        return None
+    return (left, top, right - left, bottom - top)
+
+
 def update_bounds(
     bounds: list[int] | None, mask: NDArray[np.uint8], *, level: int = MASK_LEVEL
 ) -> list[int] | None:
     """Expand ``[left, top, right, bottom]`` to cover every opaque pixel in ``mask``."""
-    opaque = mask >= level
-    rows = np.any(opaque, axis=1)
-    if not bool(rows.any()):
+    found = frame_bounds(mask, level=level)
+    if found is None:
         return bounds
-    cols = np.any(opaque, axis=0)
-    y_indices = np.flatnonzero(rows)
-    x_indices = np.flatnonzero(cols)
-    left, right = int(x_indices[0]), int(x_indices[-1]) + 1
-    top, bottom = int(y_indices[0]), int(y_indices[-1]) + 1
+    left, top, right, bottom = found
     if bounds is None:
         return [left, top, right, bottom]
     return [
@@ -821,7 +863,7 @@ def read(
     last_raw_prob: NDArray[np.float32] | None = None
     last_mask: NDArray[np.uint8] | None = None
     reused_streak = 0
-    bounds: list[int] | None = None
+    per_frame_bounds: list[tuple[int, int, int, int]] = []
     written = 0
     inferred_count = 0
     reused_count = 0
@@ -833,9 +875,11 @@ def read(
     post_errors: list[BaseException] = []
 
     def emit_prob(frame: NDArray[np.uint8], prob: NDArray[np.float32]) -> None:
-        nonlocal last_mask, bounds, written
+        nonlocal last_mask, written
         mask = finalize_mask(prob, window_size, rgb=frame if stabilize else None)
-        bounds = update_bounds(bounds, mask)
+        found = frame_bounds(mask)
+        if found is not None:
+            per_frame_bounds.append(found)
         last_mask = mask
         assert writer.stdin is not None
         writer.stdin.write(mask.tobytes())
@@ -952,11 +996,10 @@ def read(
         raise ReplayError(
             f"Local matte wrote only {written} masks for {seconds:.2f}s at {rate} fps"
         )
-    if bounds is None or bounds[2] - bounds[0] < 2 or bounds[3] - bounds[1] < 2:
+    box = robust_bounds(per_frame_bounds)
+    if box is None:
         partial.unlink(missing_ok=True)
         raise ReplayError("Local matte found no character silhouette in the window")
-
-    box = (bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1])
     partial.replace(target)
     (directory / MASKS_RECORD).write_text(
         json.dumps(

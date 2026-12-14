@@ -351,3 +351,14 @@ def test_read_rejects_bad_inputs_and_empty_silhouette(tmp_path: Path) -> None:
             reuse=False,
             stabilize=False,
         )
+
+
+def test_robust_bounds_ignores_brief_intro_outliers() -> None:
+    """Brief full-window intro/transition frames must not pull top to 0 and shrink the bust."""
+    # 1 outlier frame at top=0 out of 100 frames where the character sits at top=110..628
+    samples = [(0, 0, 502, 628)] + [(10, 110, 500, 628)] * 99
+    box = local.robust_bounds(samples, percentile=2.0, top_margin=4)
+    assert box == (10, 106, 490, 522)
+    # Short clips (< min_samples) keep exact union
+    assert local.robust_bounds([(0, 0, 502, 628), (10, 110, 500, 628)]) == (0, 0, 502, 628)
+    assert local.robust_bounds([]) is None
