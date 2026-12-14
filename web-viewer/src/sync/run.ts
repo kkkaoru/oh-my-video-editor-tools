@@ -279,10 +279,13 @@ function selectChanges(changes: Change[], options: SyncOptions): Change[] {
     : scoped;
 }
 
-function requireListed(catalog: Catalog, only: string | undefined): void {
-  if (only !== undefined && !catalog.videos.some((video) => video.id === only)) {
-    throw new Error(`--only ${only} is not in the catalog`);
+function requireListed(catalog: Catalog, only: string | undefined): boolean {
+  if (only === undefined || catalog.videos.some((video) => video.id === only)) {
+    return true;
   }
+  // An original outside every configured root (a capture whose --root split it into
+  // edits/work/recordings) has no catalog entry to send; a later full sync still lists it.
+  return false;
 }
 
 const catalogFileSchema = z
@@ -338,7 +341,11 @@ async function syncOnce({ request, config, roots }: Attempt): Promise<void> {
   const { options, services } = request;
   const { fs, runner, logger, projectDirectory } = services;
   const built = await timed(services, "build", () => build(services, config));
-  requireListed(built.catalog, options.only);
+  if (!requireListed(built.catalog, options.only)) {
+    await fs.removeTree(built.nextDirectory);
+    logger.info(`nothing to send: --only ${options.only ?? ""} is not in the catalog`);
+    return;
+  }
   const statePath = join(projectDirectory, STATE_FILE);
   const state = await loadState({ fs, path: statePath });
   const measured = await timed(services, "measure", () => measure({ services, built, state }));

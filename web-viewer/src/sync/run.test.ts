@@ -552,11 +552,10 @@ it("publishes the whole catalog with --only when every other movie is in the buc
   expect(run.fsHandle.files.has("/p/data/catalog.scoped.json")).toBe(false);
 });
 
-it("refuses --only for a video the catalog does not list", async () => {
+it("sends nothing for --only when the catalog does not list that video", async () => {
+  // A capture whose original sits outside every configured root still runs its pipeline.
   const { services, runs } = scenario(base);
-  await expect(
-    runSync({ options: { dryRun: true, dataOnly: false, only: "z-review" }, services }),
-  ).rejects.toThrow("--only z-review is not in the catalog");
+  await runSync({ options: { dryRun: true, dataOnly: false, only: "z-review" }, services });
   expect(cfSteps(runs)).toStrictEqual([
     "python3 /p/tools/build_catalog.py --streamer s",
     "uv run --no-sync python",
