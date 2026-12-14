@@ -1,3 +1,4 @@
+import AppKit
 import MusicGenerateCore
 import SwiftUI
 
@@ -11,10 +12,32 @@ struct PianoRollView: View {
     let trackID: UUID?
     @Binding var selectedNote: UUID?
     var player: ScorePlayer
+    /// The words the song will sing, laid under the melody as a guess at which note each syllable lands on.
+    var lyrics: String = ""
+    var sections: [SongSection] = []
 
+    /// Every note being worked on. Shift-click adds one, so a chord or a whole bar moves together.
+    @State private var selection: Set<UUID> = []
+    /// Notes taken with ⌘C, waiting to be put down at the playhead with ⌘V.
+    @State private var clipboard: [Note] = []
     @State private var drag: DragState?
     @State private var zoom: CGFloat = 1.0
-    @State private var follow = true
+    /// Remembered between launches: some people want the grid to move with the music, others want
+    /// it to stay where they left it.
+    @AppStorage("pianoRollFollowsPlayhead") private var follow = true
+    /// Where the grid was last scrolled to, so following moves a page at a time instead of
+    /// fighting a manual scroll on every tick.
+    @State private var followedPosition = -1
+    /// What a click on the grid does. Kept between launches, because the tool in use is a habit.
+    @AppStorage("pianoRollTool") private var tool = NoteTool.select
+    /// The on-screen keys, for typing a line in with the mouse instead of drawing it.
+    @AppStorage("pianoRollKeys") private var showKeys = false
+    @State private var octave = 4
+    /// Where the mouse is over the grid, so the status row can name the bar, beat and note there.
+    @State private var showKeysHelp = false
+    @State private var showNotesHelp = false
+    @State private var hoverTick: Int?
+    @State private var hoverPitch: Int?
 
     private enum DragState {
         case move(id: UUID, originStart: Int, originPitch: Int, start: CGPoint)
@@ -22,7 +45,7 @@ struct PianoRollView: View {
     }
 
     private let gutter: CGFloat = 44
-    private let ruler: CGFloat = 16
+    private let ruler: CGFloat = 30
     private let anchor = "playhead"
 
     private var track: Track? {
@@ -44,35 +67,81 @@ struct PianoRollView: View {
             let width = CGFloat(Double(beats * score.ppq) / ticksPerPixel)
 
             VStack(spacing: 0) {
-                rulerBar(width: width, beats: beats)
                 HStack(alignment: .top, spacing: 0) {
-                    pitchGutter(rows: rows, range: range, row: row)
+                    VStack(spacing: 0) {
+                        Color.clear.frame(width: gutter, height: ruler)
+                        pitchGutter(rows: rows, range: range, row: row)
+                    }
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal) {
-                            ZStack(alignment: .topLeading) {
-                                grid(
-                                    width: width, height: height, rows: rows, range: range,
-                                    beats: beats, row: row)
-                                if let track {
-                                    notes(track, range: range, row: row)
+                            // The ruler scrolls with the grid: a ruler that stays put while the
+                            // bars move underneath it names the wrong bar.
+                            VStack(spacing: 0) {
+                                rulerBar(width: width, beats: beats)
+                                ZStack(alignment: .topLeading) {
+                                    grid(
+                                        width: width, height: height, rows: rows, range: range,
+                                        beats: beats, row: row)
+                                    if let track {
+                                        notes(track, range: range, row: row)
+                                    }
+                                    playhead(height: height)
                                 }
-                                playhead(height: height)
-                                    .id(anchor)
+                                .frame(width: width, height: height, alignment: .topLeading)
+                                .contentShape(Rectangle())
+                                .onContinuousHover { phase in
+                                    switch phase {
+                                    case .active(let point):
+                                        hoverTick = max(0, Int((point.x - gutter) * ticksPerPixel))
+                                        let index = Int(point.y / row)
+                                        hoverPitch = min(
+                                            range.upperBound,
+                                            max(range.lowerBound, range.upperBound - index))
+                                    case .ended:
+                                        hoverTick = nil
+                                        hoverPitch = nil
+                                    }
+                                }
+                                .gesture(doubleClickToAdd(range: range, row: row))
+                                .simultaneousGesture(singleClick(range: range, row: row))
+                                .simultaneousGesture(dragGesture(range: range, row: row))
+                                lyricsRow(width: width)
                             }
-                            .frame(width: width, height: height, alignment: .topLeading)
-                            .contentShape(Rectangle())
-                            .gesture(doubleClickToAdd(range: range, row: row))
-                            .simultaneousGesture(dragGesture(range: range, row: row))
                         }
-                        .onChange(of: player.position) { _, _ in
-                            guard follow, player.isPlaying else { return }
-                            withAnimation(.linear(duration: 0.08)) {
+                        .onChange(of: player.position) { _, position in
+                            // A seek is followed whether or not the music is running, so the grid
+                            // never sits on a stale page after the playhead was moved.
+                            guard follow else { return }
+                            // Move only once the playhead has travelled half a screen: a scroll per
+                            // tick makes the notes swim, and a half screen still keeps the playhead
+                            // in view because it is centred when the page turns.
+                            let page = Double(geometry.size.width - gutter) / 2 * ticksPerPixel
+                            guard
+                                PianoRollFollow.shouldTurn(
+                                    from: followedPosition, to: position, pageTicks: page,
+                                    playing: player.isPlaying)
+                            else { return }
+                            followedPosition = position
+                            withAnimation(.easeOut(duration: 0.12)) {
                                 proxy.scrollTo(anchor, anchor: UnitPoint(x: 0.5, y: 0))
                             }
                         }
                     }
                 }
                 .overlay(alignment: .topTrailing) { zoomControls }
+                .overlay(alignment: .bottom) {
+                    if selection.count > 1 {
+                        selectionBar
+                    } else if let note = selectedNote.flatMap({ id in
+                        track?.notes.first { $0.id == id }
+                    }) {
+                        noteBar(note)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if showKeys { keys }
+                }
+                statusRow
                 Spacer(minLength: 0)
             }
         }
@@ -86,14 +155,403 @@ struct PianoRollView: View {
             player.nudge(score.ppq / 4)
             return .handled
         }
+        .onKeyPress(.space) {
+            player.toggle()
+            return .handled
+        }
+        .onKeyPress(.home) {
+            player.seek(to: 0)
+            return .handled
+        }
+        .onKeyPress(keys: ["c", "v"], phases: .down) { press in
+            guard press.modifiers.contains(.command) else { return .ignored }
+            if press.key == "c" { copySelection() } else { pasteClipboard() }
+            return .handled
+        }
+        // One letter handler for both jobs: with the keys open the piano row wins, so a melody is
+        // typed; with them shut the same letters pick tools and quantize.
+        .onKeyPress(characters: .alphanumerics) { press in
+            guard let character = press.characters.first else { return .ignored }
+            if showKeys, let pitch = StepInput.keyPitch(for: character, base: (octave + 1) * 12) {
+                write(pitch)
+                return .handled
+            }
+            guard let command = EditorCommand.command(for: character) else { return .ignored }
+            run(command)
+            return .handled
+        }
         .onDeleteCommand { deleteSelection() }
+        .sheet(isPresented: $showNotesHelp) { NotesHelpView() }
+    }
+
+    /// The same bar for a group: what a chord or a phrase needs, not one note at a time.
+    private var selectionBar: some View {
+        HStack(spacing: 6) {
+            Text("\(selection.count) notes")
+                .font(.caption)
+                .monospacedDigit()
+            Divider().frame(height: 14)
+            Button {
+                bulk { NoteSelection.transpose($0, ids: selection, semitones: -1) }
+            } label: {
+                Image(systemName: "minus")
+            }
+            .help(Loc.t("One semitone down"))
+            Button {
+                bulk { NoteSelection.transpose($0, ids: selection, semitones: 1) }
+            } label: {
+                Image(systemName: "plus")
+            }
+            .help(Loc.t("One semitone up"))
+            Button {
+                bulk { NoteSelection.transpose($0, ids: selection, semitones: -12) }
+            } label: {
+                Text("−8ve")
+            }
+            Button {
+                bulk { NoteSelection.transpose($0, ids: selection, semitones: 12) }
+            } label: {
+                Text("+8ve")
+            }
+            Menu(Loc.t("Length")) {
+                ForEach(
+                    [score.ppq / 8, score.ppq / 4, score.ppq / 2, score.ppq, score.ppq * 2],
+                    id: \.self
+                ) { ticks in
+                    Button("\(ticks) ticks") {
+                        bulk { NoteSelection.setLength($0, ids: selection, ticks: ticks) }
+                    }
+                }
+            }
+            .frame(width: 92)
+            velocityMenu(current: nil) { level in
+                bulk { NoteSelection.setVelocity($0, ids: selection, velocity: level) }
+            }
+            Button(Loc.t("Quantize")) {
+                bulk { NoteSelection.quantize($0, ids: selection, grid: score.ppq / 4) }
+            }
+            .help(Loc.t("Line the starts up on the beat grid"))
+            Button(Loc.t("Duplicate")) {
+                mutateTrack { track in
+                    let result = NoteSelection.duplicate(track, ids: selection)
+                    track = result.track
+                    selection = result.ids
+                }
+            }
+            Button(Loc.t("Copy")) { copySelection() }
+                .disabled(selection.isEmpty)
+                .help(Loc.t("Copy the chosen notes"))
+            Button(Loc.t("Paste")) { pasteClipboard() }
+                .disabled(clipboard.isEmpty)
+                .help(Loc.t("Paste at the playhead"))
+            Button(role: .destructive) {
+                deleteSelection()
+            } label: {
+                Image(systemName: "trash")
+            }
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(8)
+    }
+
+    /// The cheat sheet: every key the grid answers to, read from the same table the handler uses.
+    private var keysHelp: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(Loc.t("Which key does what")).font(.headline)
+            ForEach(EditorCommand.allCases, id: \.key) { command in
+                keyRow(command)
+            }
+            Divider()
+            Text(Loc.t("A W S E D F T G Y H U J K type notes at the playhead"))
+                .font(.caption)
+                .foregroundStyle(A11y.secondary)
+            Text(Loc.t("← → move the playhead, ⌫ deletes the chosen notes"))
+                .font(.caption)
+                .foregroundStyle(A11y.secondary)
+        }
+        .padding(12)
+        .frame(width: 320, alignment: .leading)
+    }
+
+    private func keyRow(_ command: EditorCommand) -> some View {
+        HStack(spacing: 8) {
+            Text(command.key)
+                .font(.caption.monospaced())
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                .frame(width: 62, alignment: .leading)
+            Text(Loc.t(command.label))
+                .font(.callout)
+        }
+    }
+
+    /// The letter keys, on the same paths the buttons take.
+    private func run(_ command: EditorCommand) {
+        switch command {
+        case .select: tool = .select
+        case .draw: tool = .draw
+        case .erase: tool = .erase
+        case .quantize:
+            let ids = selection.isEmpty ? Set(track?.notes.map(\.id) ?? []) : selection
+            bulk { NoteSelection.quantize($0, ids: ids, grid: score.ppq / 4) }
+        case .selectAll:
+            selection = Set(track?.notes.map(\.id) ?? [])
+            selectedNote = selection.first
+        case .copy: copySelection()
+        case .paste: pasteClipboard()
+        case .duplicate, .playPause, .toStart: break
+        }
+    }
+
+    /// Takes the chosen notes, so the same phrase can be laid down again later in the song.
+    private func copySelection() {
+        guard let track, !selection.isEmpty else { return }
+        clipboard = NoteSelection.copying(track, ids: selection)
+    }
+
+    /// Puts them down so the first copied note lands on the playhead, and follows them there.
+    private func pasteClipboard() {
+        guard !clipboard.isEmpty else { return }
+        mutateTrack { track in
+            let result = NoteSelection.pasting(clipboard, into: track, at: player.position)
+            track = result.track
+            selection = result.ids
+            selectedNote = result.ids.first
+        }
+    }
+
+    /// One bulk edit through the same mutate path the single-note bar uses, so undo sees one step.
+    private func bulk(_ body: @escaping (Track) -> Track) {
+        mutateTrack { track in track = body(track) }
+    }
+
+    /// What the selected note is and what can be done to it without reaching for the mouse.
+    private func noteBar(_ note: Note) -> some View {
+        HStack(spacing: 6) {
+            Text("\(note.name) · bar \(note.start / score.barTicks + 1) · \(note.length) ticks")
+                .font(.caption)
+                .monospacedDigit()
+            Divider().frame(height: 14)
+            Button {
+                shift(note, semitones: -1)
+            } label: {
+                Image(systemName: "minus")
+            }
+            .help(Loc.t("One semitone down"))
+            Button {
+                shift(note, semitones: 1)
+            } label: {
+                Image(systemName: "plus")
+            }
+            .help(Loc.t("One semitone up"))
+            Button {
+                shift(note, semitones: -12)
+            } label: {
+                Text("−8ve")
+            }
+            .help(Loc.t("An octave down"))
+            Button {
+                shift(note, semitones: 12)
+            } label: {
+                Text("+8ve")
+            }
+            .help(Loc.t("An octave up"))
+            Menu(Loc.t("Length")) {
+                ForEach(
+                    [score.ppq / 8, score.ppq / 4, score.ppq / 2, score.ppq, score.ppq * 2],
+                    id: \.self
+                ) { ticks in
+                    Button("\(ticks) ticks") {
+                        mutateNote(note.id) { $0.length = ticks }
+                    }
+                }
+            }
+            .frame(width: 92)
+            velocityMenu(current: note.velocity) { level in
+                mutateNote(note.id) { $0.velocity = level }
+            }
+            Button(Loc.t("Duplicate")) { duplicate(note) }
+                .help(Loc.t("Put a copy right after it"))
+            Button(role: .destructive) {
+                deleteSelection()
+            } label: {
+                Image(systemName: "trash")
+            }
+            .help(Loc.t("Remove the note"))
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(8)
+    }
+
+    /// How hard the notes are played. A menu rather than a slider, so a level is one click away and
+    /// the chosen value reads in the label.
+    private func velocityMenu(current: Int?, apply: @escaping (Int) -> Void) -> some View {
+        Menu(current.map { "\(Loc.t("Velocity")) \($0)" } ?? Loc.t("Velocity")) {
+            ForEach([40, 64, 96, 112, 127], id: \.self) { level in
+                Button("\(level)") { apply(level) }
+            }
+        }
+        .frame(width: 96)
+        .help(Loc.t("How hard the chosen notes are played"))
+    }
+
+    private func shift(_ note: Note, semitones: Int) {
+        mutateNote(note.id) { $0.pitch = min(127, max(0, $0.pitch + semitones)) }
+    }
+
+    private func duplicate(_ note: Note) {
+        var copy = note
+        copy = Note(
+            pitch: note.pitch, start: note.start + note.length, length: note.length,
+            velocity: note.velocity)
+        mutateTrack { $0.notes.append(copy) }
+        selectedNote = copy.id
+    }
+
+    /// Two octaves of keys: a press writes that pitch at the playhead and moves the playhead on,
+    /// so a line is typed in one note at a time.
+    private var keys: some View {
+        HStack(spacing: 1) {
+            Button {
+                octave = max(0, octave - 1)
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .help(Loc.t("An octave down"))
+            ForEach(0..<24, id: \.self) { step in
+                let pitch = (octave + 1) * 12 + step
+                Button(Pitch.name(for: pitch)) { write(pitch) }
+                    .buttonStyle(.borderless)
+                    .frame(width: 30)
+                    .background(
+                        [1, 3, 6, 8, 10].contains(step % 12)
+                            ? Color.primary.opacity(0.22) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 3))
+            }
+            Button {
+                octave = min(8, octave + 1)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .help(Loc.t("An octave up"))
+        }
+        .controlSize(.small)
+        .padding(4)
+        .overlay(alignment: .topLeading) {
+            Text(Loc.t("A W S E D F T G Y H U J K type notes at the playhead"))
+                .font(.caption2)
+                .foregroundStyle(A11y.secondary)
+                .padding(2)
+                .offset(y: -14)
+        }
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(8)
+    }
+
+    /// Writes one note at the playhead on the open track, then leaves the playhead where the next
+    /// note starts.
+    private func write(_ pitch: Int) {
+        guard trackID != nil else { return }
+        let grid = score.ppq / 4
+        let note = StepInput.note(
+            pitch: pitch, at: player.position, length: grid, grid: grid)
+        mutateTrack { $0.notes.append(note) }
+        selectedNote = note.id
+        player.seek(to: StepInput.nextCursor(after: note, grid: grid))
     }
 
     // MARK: Ruler and playhead
 
+    /// What the grid says under the music: where the mouse is (bar, beat, note) or what is chosen,
+    /// then the state of follow and zoom — so a hover answers "what note is this" without a click.
+    private var statusRow: some View {
+        HStack(spacing: 10) {
+            if let tick = hoverTick, let pitch = hoverPitch {
+                Text(
+                    RollReadout.describe(
+                        tick: tick, pitch: pitch, ppq: score.ppq,
+                        beatsPerBar: score.beatsPerBar)
+                )
+                .monospacedDigit()
+            } else if selection.count > 1 {
+                Text("\(selection.count) " + Loc.t("notes chosen"))
+                    .monospacedDigit()
+            } else if let note = selectedNote.flatMap({ id in
+                track?.notes.first { $0.id == id }
+            }) {
+                Text(
+                    RollReadout.describe(
+                        tick: note.start, pitch: note.pitch, ppq: score.ppq,
+                        beatsPerBar: score.beatsPerBar)
+                )
+                .monospacedDigit()
+            } else {
+                Text(Loc.t("Point at the grid to read the bar, beat and note"))
+            }
+            Divider().frame(height: 12)
+            Text(Loc.t(tool.help))
+            Spacer(minLength: 0)
+            Text("\(Int(zoom * 100))%")
+                .monospacedDigit()
+            Text(follow ? Loc.t("following") : Loc.t("still"))
+        }
+        .font(.caption)
+        .foregroundStyle(A11y.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
+    }
+
     /// Stretches the time axis so short notes become wide enough to carry their names.
     private var zoomControls: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
+            Picker("", selection: $tool) {
+                ForEach(NoteTool.allCases) { item in
+                    Image(systemName: item.symbol).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 96)
+            .help(tool.help)
+            Button {
+                showKeys.toggle()
+            } label: {
+                Image(systemName: "pianokeys")
+            }
+            .help(showKeys ? Loc.t("Hide the keys") : Loc.t("Type notes in from the keys"))
+            Button {
+                showKeysHelp.toggle()
+            } label: {
+                Image(systemName: "keyboard")
+            }
+            .help(Loc.t("Which key does what"))
+            .popover(isPresented: $showKeysHelp, arrowEdge: .bottom) { keysHelp }
+            Button {
+                showNotesHelp = true
+            } label: {
+                Image(systemName: "questionmark.circle")
+            }
+            .accessibilityLabel(Loc.t("Notes help"))
+            .help(Loc.t("How to draw a melody, in plain words"))
+            Button {
+                selection = Set(track?.notes.map(\.id) ?? [])
+                selectedNote = selection.first
+            } label: {
+                Label("Select all", systemImage: "square.dashed")
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption)
+            }
+            .disabled(track?.notes.isEmpty ?? true)
+            .help(Loc.t("Choose every note in this lane, then move or quantize them together"))
             Button {
                 zoom = max(0.5, zoom / 1.5)
             } label: {
@@ -106,18 +564,62 @@ struct PianoRollView: View {
                 Image(systemName: "plus.magnifyingglass")
             }
             .help("Widen the notes so their names fit")
+            // Labelled, because an icon alone did not say what it switched.
             Button {
                 follow.toggle()
             } label: {
-                Image(systemName: follow ? "arrow.right.to.line" : "arrow.left.and.right")
+                Label(
+                    "Follow", systemImage: follow ? "arrow.right.to.line" : "arrow.left.and.right"
+                )
+                .labelStyle(.titleAndIcon)
+                .font(.caption)
             }
-            .help(follow ? "The grid follows the playhead" : "The grid stays where you scroll")
+            .help(
+                follow
+                    ? "The grid scrolls with the music — click to keep it still"
+                    : "The grid stays where you scroll — click to follow the music")
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
         .padding(4)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
         .padding(6)
+    }
+
+    /// The words under the melody: one ribbon per sung line, placed where its notes are, tinted
+    /// when the line has more syllables than notes to sing them on. It is the editor's guess at the
+    /// split, not what the engine will sing, so it is marked with ≈.
+    private func lyricsRow(width: CGFloat) -> some View {
+        let lines = LyricsMap.lines(
+            score: score, lyrics: lyrics, sections: sections, vocalTrackID: trackID)
+        return Canvas { context, size in
+            guard !lines.isEmpty else { return }
+            context.draw(
+                Text("≈").font(.system(size: 10)).foregroundStyle(A11y.secondary),
+                at: CGPoint(x: gutter / 2, y: size.height / 2), anchor: .center)
+            for line in lines {
+                let start = gutter + CGFloat(Double(line.start) / ticksPerPixel)
+                let length = CGFloat(Double(line.end - line.start) / ticksPerPixel)
+                let box = CGRect(x: start, y: 2, width: max(40, length), height: size.height - 4)
+                context.fill(
+                    Path(roundedRect: box, cornerRadius: 3),
+                    with: .color(
+                        line.isShort ? A11y.warning.opacity(0.2) : Color.primary.opacity(0.06)))
+                let words =
+                    line.syllables.isEmpty
+                    ? line.text : line.syllables.joined(separator: " ")
+                context.draw(
+                    Text(words).font(.system(size: 10))
+                        .foregroundStyle(line.isShort ? A11y.warning : Color.primary),
+                    at: CGPoint(x: box.minX + 5, y: box.midY), anchor: .leading)
+            }
+        }
+        .frame(width: width, height: 22)
+        .background(Color.primary.opacity(0.03))
+        .help(
+            lines.isEmpty
+                ? Loc.t("Add lyrics and the words appear under the notes")
+                : Loc.t("Which notes each line of the words is sung on"))
     }
 
     private func rulerBar(width: CGFloat, beats: Int) -> some View {
@@ -138,9 +640,18 @@ struct PianoRollView: View {
                 )
                 if isBar {
                     context.draw(
-                        Text("\(beat / 4 + 1)").font(.system(size: 8)).foregroundStyle(.secondary),
+                        Text("\(beat / 4 + 1)").font(.system(size: 8)).foregroundStyle(
+                            A11y.secondary),
                         at: CGPoint(x: x + 2, y: 8), anchor: .leading
                     )
+                    // The harmony sits above its bar, so the grid reads like a lead sheet.
+                    if let chord = score.chords[beat / 4] {
+                        context.draw(
+                            Text(chord).font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.accentColor),
+                            at: CGPoint(x: x + 3, y: 22), anchor: .leading
+                        )
+                    }
                 }
             }
             let x = gutter + CGFloat(Double(player.position) / ticksPerPixel)
@@ -161,11 +672,18 @@ struct PianoRollView: View {
 
     private func playhead(height: CGFloat) -> some View {
         let x = gutter + CGFloat(Double(player.position) / ticksPerPixel)
-        return Rectangle()
-            .fill(Color.accentColor)
-            .frame(width: 2, height: height)
-            .shadow(color: .accentColor.opacity(0.7), radius: 4)
-            .offset(x: x - 1)
+        // The line is placed with a real leading gap rather than an offset, because a scroll
+        // target is found by layout: an offset line reports the same frame wherever it is drawn.
+        // The id sits on the two-pixel line itself, so `scrollTo` centres the playhead instead of
+        // the whole span from the first bar to it.
+        return HStack(spacing: 0) {
+            Color.clear.frame(width: max(0, x - 1), height: height)
+            Rectangle()
+                .fill(Color.accentColor)
+                .frame(width: 2, height: height)
+                .shadow(color: .accentColor.opacity(0.7), radius: 4)
+                .id(anchor)
+        }
     }
 
     // MARK: Layers
@@ -185,7 +703,7 @@ struct PianoRollView: View {
                     context.draw(
                         Text(Pitch.name(for: pitch))
                             .font(.system(size: 8, weight: isBlack ? .regular : .semibold))
-                            .foregroundStyle(.secondary),
+                            .foregroundStyle(A11y.secondary),
                         at: CGPoint(x: size.width - 4, y: y + row / 2), anchor: .trailing
                     )
                 }
@@ -232,7 +750,11 @@ struct PianoRollView: View {
                 let sounding =
                     player.isPlaying && player.position >= note.start && player.position < note.end
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(color(for: note, selected: note.id == selectedNote, sounding: sounding))
+                    .fill(
+                        color(
+                            for: note, selected: selection.contains(note.id),
+                            sounding: sounding)
+                    )
                     .frame(width: max(3, rect.width), height: max(3, row - 1))
                     .overlay(alignment: .leading) {
                         if rect.width > 22, row >= 8 {
@@ -247,7 +769,24 @@ struct PianoRollView: View {
                         Rectangle().fill(.white.opacity(0.25)).frame(width: 3)
                     }
                     .offset(x: rect.minX, y: rect.minY)
-                    .onTapGesture { selectedNote = note.id }
+                    .onTapGesture {
+                        if tool == .erase {
+                            mutateTrack { $0.notes.removeAll { $0.id == note.id } }
+                            selection.remove(note.id)
+                            if selectedNote == note.id { selectedNote = nil }
+                        } else if NSEvent.modifierFlags.contains(.shift) {
+                            // Shift adds to the selection instead of replacing it.
+                            if selection.contains(note.id) {
+                                selection.remove(note.id)
+                            } else {
+                                selection.insert(note.id)
+                            }
+                            selectedNote = note.id
+                        } else {
+                            selection = [note.id]
+                            selectedNote = note.id
+                        }
+                    }
             }
         }
     }
@@ -275,6 +814,7 @@ struct PianoRollView: View {
                     let note = track.notes.first(where: { $0.id == noteID })
                 else { return }
                 if drag == nil {
+                    if !selection.contains(noteID) { selection = [noteID] }
                     selectedNote = noteID
                     let resizing =
                         frame(for: note, range: range, row: row).maxX - value.startLocation.x < 6
@@ -305,6 +845,25 @@ struct PianoRollView: View {
             .onEnded { _ in drag = nil }
     }
 
+    /// One click adds a note while the draw tool is in hand; other tools leave the click alone.
+    private func singleClick(range: ClosedRange<Int>, row: CGFloat) -> some Gesture {
+        SpatialTapGesture()
+            .onEnded { value in
+                guard tool == .draw, let track, trackID != nil else { return }
+                let point = value.location
+                guard point.x > gutter,
+                    noteID(at: point, in: track, range: range, row: row) == nil
+                else { return }
+                let tick = snap(Int((point.x - gutter) * ticksPerPixel))
+                let index = Int(point.y / row)
+                let pitch = min(range.upperBound, max(range.lowerBound, range.upperBound - index))
+                let note = Note(pitch: pitch, start: tick, length: score.ppq / 4)
+                mutateTrack { $0.notes.append(note) }
+                selection = [note.id]
+                selectedNote = note.id
+            }
+    }
+
     private func doubleClickToAdd(range: ClosedRange<Int>, row: CGFloat) -> some Gesture {
         SpatialTapGesture(count: 2)
             .onEnded { value in
@@ -317,6 +876,7 @@ struct PianoRollView: View {
                 let pitch = min(range.upperBound, max(range.lowerBound, range.upperBound - index))
                 let note = Note(pitch: pitch, start: tick, length: score.ppq / 4)
                 mutateTrack { $0.notes.append(note) }
+                selection = [note.id]
                 selectedNote = note.id
             }
     }
@@ -352,8 +912,34 @@ struct PianoRollView: View {
     }
 
     private func deleteSelection() {
-        guard let selectedNote else { return }
-        mutateTrack { $0.notes.removeAll { $0.id == selectedNote } }
-        self.selectedNote = nil
+        guard !selection.isEmpty else { return }
+        mutateTrack { $0.notes.removeAll { selection.contains($0.id) } }
+        selection = []
+        selectedNote = nil
+    }
+}
+
+/// What a click on the note grid does.
+enum NoteTool: String, CaseIterable, Identifiable {
+    case select
+    case draw
+    case erase
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .select: "cursorarrow"
+        case .draw: "pencil"
+        case .erase: "eraser"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .select: Loc.t("Drag notes to move them, double-click to add one")
+        case .draw: Loc.t("Click to write a note")
+        case .erase: Loc.t("Click a note to remove it")
+        }
     }
 }

@@ -140,6 +140,37 @@ public enum AudioAssembly {
         return try concat(Array(repeating: part, count: max(1, copies)), crossfade: 0)
     }
 
+    /// Cuts or pads `buffer` to exactly `seconds`, so a song is always as long as it was asked
+    /// for. A loop is repeated first: the asked-for length is filled with the loop rather than
+    /// with silence, and the seam the fold made stays at the wrap.
+    public static func fit(_ buffer: AVAudioPCMBuffer, toSeconds seconds: Double, loop: Bool)
+        throws -> AVAudioPCMBuffer
+    {
+        let wanted = Int((seconds * format.sampleRate).rounded())
+        guard wanted > 0 else { return buffer }
+        var source = buffer
+        if loop, Int(source.frameLength) < wanted {
+            source = try repeatPart(source, toCover: seconds)
+        }
+        let frames = Int(source.frameLength)
+        guard frames != wanted,
+            let out = AVAudioPCMBuffer(
+                pcmFormat: format, frameCapacity: AVAudioFrameCount(wanted)),
+            let target = out.floatChannelData, let data = source.floatChannelData
+        else { return source }
+        let copied = min(frames, wanted)
+        for channel in 0..<2 {
+            for index in 0..<copied {
+                target[channel][index] = data[channel][index]
+            }
+            for index in copied..<wanted {
+                target[channel][index] = 0
+            }
+        }
+        out.frameLength = AVAudioFrameCount(wanted)
+        return out
+    }
+
     /// The new audio before or after the recording, or alone.
     public static func place(
         generated: AVAudioPCMBuffer,

@@ -96,6 +96,17 @@ public final class ScorePlayer {
     /// Rewind / fast-forward, as the arrow keys do.
     public func nudge(_ ticks: Int) { seek(to: position + ticks) }
 
+    /// Sounds one note on its own, for a note played on a keyboard or clicked in the roll.
+    public func audition(pitch: Int, velocity: Int = 96, channel: UInt8 = 0) {
+        sampler.startNote(
+            UInt8(min(127, max(0, pitch))), withVelocity: UInt8(min(127, max(1, velocity))),
+            onChannel: channel)
+    }
+
+    public func release(pitch: Int, channel: UInt8 = 0) {
+        sampler.stopNote(UInt8(min(127, max(0, pitch))), onChannel: channel)
+    }
+
     public func rewind() { seek(to: 0) }
 
     public func stop() {

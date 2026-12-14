@@ -12,6 +12,12 @@ public enum AbcScore {
 
     /// The last score ACE streamed into a generation session's event log.
     public static func score(inSessionAt events: URL, ppq: Int = 480) throws -> Score? {
+        guard let last = abcText(inSessionAt: events) else { return nil }
+        return try decode(last, ppq: ppq)
+    }
+
+    /// The last score ACE streamed into a session's event log, exactly as it wrote it.
+    public static func abcText(inSessionAt events: URL) -> String? {
         guard let text = try? String(contentsOf: events, encoding: .utf8) else { return nil }
         var last: String?
         for line in text.split(separator: "\n") where line.contains("\"abc\"") {
@@ -23,8 +29,7 @@ public enum AbcScore {
             else { continue }
             last = abc
         }
-        guard let last else { return nil }
-        return try decode(last, ppq: ppq)
+        return last
     }
 
     public static func decode(_ text: String, ppq: Int = 480) throws -> Score {

@@ -37,7 +37,7 @@ public actor SongBuilder {
 
         let settings = project.settings
         let tempo = project.score.tempoBPM
-        let total = settings.duration(tempo: tempo)
+        let total = settings.duration(tempo: tempo, beatsPerBar: project.score.beatsPerBar)
         let segments = max(1, min(8, settings.segments))
 
         var caption = project.prompt.isEmpty ? project.title : project.prompt
@@ -51,16 +51,27 @@ public actor SongBuilder {
             caption = caption.isEmpty ? analysis.caption : "\(caption), \(analysis.caption)"
             note("audio: \(analysis.summary)")
         }
+        if let key = KeyScale.parse(settings.keyScale) {
+            caption = caption.isEmpty ? key.caption : "\(caption), \(key.caption)"
+            note("key: \(key.text) -> \(key.engineKey)")
+        }
         let captionText = caption.isEmpty ? "Instrumental" : caption
+        note("quality: \(settings.quality.label) (\(settings.quality.bits)-bit)")
 
-        // A MIDI score is handed to ACE as the score to sing, instead of a caption it invents from.
+        // A MIDI score, or "sing these notes", is handed to ACE as the score to sing instead of a
+        // caption it invents from. With no words to sing the vocal part is left out, so the engine
+        // plays the score rather than laying a wordless vocalise over it.
         var cover: URL?
-        if settings.source == .midi, !project.score.tracks.isEmpty {
+        if settings.source == .midi || settings.singNotes, !project.score.tracks.isEmpty {
+            let wordless = NotesDrift.comparedLines(project.lyrics).isEmpty
+            let score = wordless ? project.score.silencingVocal() : project.score
             let url = bundle.appending(path: "cover.abc")
-            try AbcWriter.encode(project.score, title: project.title)
+            try AbcWriter.encode(score, title: project.title)
                 .write(to: url, atomically: true, encoding: .utf8)
             cover = url
-            note("score: \(project.score.noteCount) notes handed to ACE")
+            note(
+                "score: \(score.noteCount) notes handed to ACE"
+                    + (wordless ? ", vocal part left out (no words)" : ""))
         }
 
         var parts: [AVAudioPCMBuffer] = []
@@ -75,6 +86,10 @@ public actor SongBuilder {
                 destination: bundle,
                 score: cover,
                 wholeSong: segments > 1 || settings.loop,
+                bits: settings.quality.bits,
+                steps: settings.steps,
+                cfgScale: settings.cfgScale,
+                backend: settings.backend,
                 log: log
             )
             parts.append(try AudioAssembly.read(produced))
@@ -86,6 +101,28 @@ public actor SongBuilder {
         if settings.loop {
             audio = try AudioAssembly.fold(audio, crossfade: max(0.02, settings.crossfade))
             note(String(format: "loop: folded %.2f s", settings.crossfade))
+        }
+        // The asked-for length is the length written, whatever the engine returned: a loop fills
+        // it by repeating, anything else is cut to it or padded with silence.
+        if let total {
+            let produced = AudioAssembly.seconds(audio)
+            audio = try AudioAssembly.fit(audio, toSeconds: total, loop: settings.loop)
+            if settings.loop {
+                note(
+                    String(
+                        format: "length: %.1f s asked, looped to %.1f s", total,
+                        AudioAssembly.seconds(audio)))
+            } else if produced + 0.05 < total {
+                note(
+                    String(
+                        format: "length: %.1f s asked, engine gave %.1f s, padded with silence",
+                        total, produced))
+            } else {
+                note(
+                    String(
+                        format: "length: %.1f s asked, %.1f s written", total,
+                        AudioAssembly.seconds(audio)))
+            }
         }
         if settings.source == .audio, let name = project.sourceAudio, settings.placement != .replace
         {

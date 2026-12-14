@@ -10,10 +10,13 @@ public enum AbcWriter {
     public static func encode(_ score: Score, title: String = "Score") -> String {
         let ppq = score.ppq
         let unitTicks = Double(ppq) * 4 * unit
-        let barTicks = max(1, ppq * 4)
+        let barTicks = score.barTicks
         let bars = max(1, Int(ceil(Double(score.extent) / Double(barTicks))))
 
-        var lines = ["X:1", "T:\(title)", "M:4/4", "L:1/32", "Q:1/4=\(number(score.tempoBPM))"]
+        var lines = [
+            "X:1", "T:\(title)", "M:\(score.meter)", "L:1/32",
+            "Q:1/4=\(number(score.tempoBPM))",
+        ]
         for (index, track) in score.tracks.enumerated() {
             lines.append(
                 "V: \(index + 1) clef=treble name=\"\(safe(track.name))\" snm=\"\(safe(track.name))\""
@@ -22,21 +25,25 @@ public enum AbcWriter {
         lines.append("K:C")
         for (index, track) in score.tracks.enumerated() {
             lines.append("V: \(index + 1)")
+            // The harmony goes on the first voice only, as a lead sheet does, so a cover reads
+            // one chord per bar instead of one per voice.
+            let chords = index == 0 ? score.chords : [:]
             lines.append(
-                contentsOf: body(track, bars: bars, barTicks: barTicks, unitTicks: unitTicks))
+                contentsOf: body(
+                    track, bars: bars, barTicks: barTicks, unitTicks: unitTicks, chords: chords))
         }
         return lines.joined(separator: "\n") + "\n"
     }
 
     /// One voice, bar by bar, each bar closed with `|` so ACE can cut a complete prefix.
-    private static func body(_ track: Track, bars: Int, barTicks: Int, unitTicks: Double)
-        -> [String]
-    {
+    private static func body(
+        _ track: Track, bars: Int, barTicks: Int, unitTicks: Double, chords: [Int: String]
+    ) -> [String] {
         var lines: [String] = []
         for bar in 0..<bars {
             let start = bar * barTicks
             let end = start + barTicks
-            var line = ""
+            var line = chordSymbol(chords[bar])
             var cursor = start
             for note in track.notes.sorted(by: { ($0.start, $0.pitch) < ($1.start, $1.pitch) })
             where note.start < end && note.end > start {
@@ -50,6 +57,13 @@ public enum AbcWriter {
             lines.append(line + "|")
         }
         return lines
+    }
+
+    /// `"Am"` in front of the bar, which is how this dialect carries a chord.
+    private static func chordSymbol(_ chord: String?) -> String {
+        guard let chord else { return "" }
+        let cleaned = chord.filter { !"\"\n".contains($0) }.trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "" : "\"\(cleaned)\""
     }
 
     private static func rest(_ ticks: Int, unitTicks: Double) -> String {

@@ -37,15 +37,35 @@ public actor EngineRunner {
         destination: URL,
         score: URL? = nil,
         wholeSong: Bool = false,
+        bits: Int = 8,
+        steps: Int? = nil,
+        cfgScale: Double? = nil,
+        backend: GenerationBackend = .aceMusicFlash,
         log: @escaping @Sendable (String) -> Void
     ) async throws -> URL {
-        guard paths.missingPieces.isEmpty else {
+        let status = paths.status(of: backend)
+        guard status.isAvailable else {
             throw Failure(
                 stage: "generation",
-                message: "runtime incomplete: \(paths.missingPieces.joined(separator: ", "))")
+                message:
+                    "\(backend.label) is not installed here: \(status.missing.joined(separator: ", "))"
+            )
+        }
+        guard backend == .aceMusicFlash else {
+            throw Failure(
+                stage: "generation",
+                message: "\(backend.label) has no runner in this app yet")
         }
         let work = destination.appending(path: "generation", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        // The width is a folder, so a width that is not installed would fail the run; take the
+        // nearest installed one and say so instead of letting the engine die on a missing path.
+        let installed = paths.installedLanguageModelWidths
+        let width =
+            installed.contains(bits)
+            ? bits
+            : installed.min { abs($0 - bits) < abs($1 - bits) } ?? bits
+        if width != bits { log("quality: \(bits)-bit model is not installed; using \(width)-bit") }
         var arguments = [
             "-m", "acemusic.generate",
             "--models", paths.models.path,
@@ -53,17 +73,67 @@ public actor EngineRunner {
             "--out", work.path,
             "--caption", caption,
             "--abc",
+            "--bits", String(width),
             "--quiet",
         ]
         if !lyrics.isEmpty { arguments += ["--lyrics", lyrics] }
         if let duration { arguments += ["--duration", String(duration)] }
         if let seed { arguments += ["--seed", String(seed)] }
+        if let steps { arguments += ["--steps", String(steps)] }
+        if let cfgScale { arguments += ["--cfg-scale", String(cfgScale)] }
         if let score { arguments += ["--score", score.path] }
         if wholeSong { arguments += ["--whole-song"] }
         try await run(arguments, stage: "generation", log: log)
 
         let produced = newestFile(named: "music.wav", under: work)
         guard let produced else {
+            throw Failure(
+                stage: "generation", message: "no music.wav was written under \(work.path)")
+        }
+        return produced
+    }
+
+    /// Redoes a saved engine session from a byte-exact prefix of the score it wrote: the opening of
+    /// the take's own score is kept and the rest is written again (`acemusic` `fork_score`).
+    public func retake(
+        session: URL,
+        prefix: String,
+        destination: URL,
+        seed: Int? = nil,
+        bits: Int = 8,
+        steps: Int? = nil,
+        cfgScale: Double? = nil,
+        log: @escaping @Sendable (String) -> Void
+    ) async throws -> URL {
+        let status = paths.status(of: .aceMusicFlash)
+        guard status.isAvailable else {
+            throw Failure(
+                stage: "generation",
+                message:
+                    "ACE Music V1 Flash is not installed here: \(status.missing.joined(separator: ", "))"
+            )
+        }
+        let work = destination.appending(path: "generation", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let installed = paths.installedLanguageModelWidths
+        let width =
+            installed.contains(bits)
+            ? bits : installed.min { abs($0 - bits) < abs($1 - bits) } ?? bits
+        var arguments = [
+            "-m", "acemusic.generate",
+            "--models", paths.models.path,
+            "--backend", "mlx",
+            "--out", work.path,
+            "--retake", session.path,
+            "--abc-prefix", prefix,
+            "--bits", String(width),
+            "--quiet",
+        ]
+        if let seed { arguments += ["--seed", String(seed)] }
+        if let steps { arguments += ["--steps", String(steps)] }
+        if let cfgScale { arguments += ["--cfg-scale", String(cfgScale)] }
+        try await run(arguments, stage: "generation", log: log)
+        guard let produced = newestFile(named: "music.wav", under: work) else {
             throw Failure(
                 stage: "generation", message: "no music.wav was written under \(work.path)")
         }
@@ -79,7 +149,7 @@ public actor EngineRunner {
         try FileManager.default.createDirectory(
             at: output.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        let model = paths.hasMuscriptor ? paths.muscriptorWeights.path : "medium"
+        let model = paths.hasMuscriptorWeights ? paths.muscriptorWeights.path : "medium"
         try await run(
             [
                 "-m", "muscriptor", "transcribe", audio.path, "--output", output.path,
@@ -105,6 +175,8 @@ public actor EngineRunner {
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HOME"] = paths.runtimeRoot.appending(path: "hf").path
         environment["TOKENIZERS_PARALLELISM"] = "false"
+        // A gated repository (MuScriptor's weights) needs the user's own token to download.
+        if let token = RuntimePaths.hfToken { environment["HF_TOKEN"] = token }
         process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe
