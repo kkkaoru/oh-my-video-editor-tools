@@ -291,14 +291,24 @@ def ramp(job: Job) -> npt.NDArray[np.float32]:
 
 
 def joined(columns: Pixels, job: Job, alpha: npt.NDArray[np.float32]) -> Pixels:
-    """Both columns on the canvas, the right one fading in across the overlap."""
+    """Both columns on the canvas, the right one fading in across the overlap.
+
+    The ramp is 0..256 in whole numbers, so the blend is one unsigned 16-bit multiply-add per
+    channel. The float32 version made four copies of the whole canvas per frame and cost as
+    much as the network itself (27 ms of a 53 ms frame at 640 x 360, user 2026-12-15).
+    """
     left, right = columns
     canvas = np.empty((job.panel_height, job.canvas_width, 3), np.uint8)
     at = job.canvas_width - job.panel_width
     canvas[:, :at] = left[:, :at]
     canvas[:, job.panel_width :] = right[:, job.overlap :]
-    mixed = left[:, at:] * (1 - alpha) + right[:, : job.overlap] * alpha
-    canvas[:, at : job.panel_width] = np.rint(mixed).astype(np.uint8)
+    weight = np.rint(alpha * 256).astype(np.uint16)
+    mixed = (
+        left[:, at:].astype(np.uint16) * (256 - weight)
+        + right[:, : job.overlap].astype(np.uint16) * weight
+        + 128
+    ) >> 8
+    canvas[:, at : job.panel_width] = mixed.astype(np.uint8)
     return canvas
 
 
