@@ -39,7 +39,9 @@ def configure(tmp_path: Path) -> Path:
     for name in ("separation-v1/pipeline", "asr-v1/prepared/state", "asr-v1/prepared/asr", "state"):
         (work / name).mkdir(parents=True, exist_ok=True)
     (work / "audio-clock.json").write_text("{}", encoding="utf-8")
-    (work / "source.sha256").write_text(f"{'b' * 64}  {source}\n", encoding="utf-8")
+    (work / "source.sha256").write_text(
+        f"{hashlib.sha256(b'video').hexdigest()}  {source}\n", encoding="utf-8"
+    )
     (work / "separation-v1/pipeline/vocals.wav").write_bytes(b"v")
     data = {
         "version": 1, "recording": "123", "editRoot": str(tmp_path / "edit"),
@@ -232,7 +234,7 @@ def test_the_cut_plan_rebinds_every_reference_role_and_runs_the_workflow(tmp_pat
     assert written["stages"][0]["command"][-1] == str(tmp_path / "source.mp4")
     assert written["stages"][0]["outputs"] == [str(plan / "out.json")]
     native = json.loads((plan / "native-template.json").read_text(encoding="utf-8"))
-    assert native["expectedInputs"]["source"]["sha256"] == "b" * 64
+    assert native["expectedInputs"]["source"]["sha256"] == hashlib.sha256(b"video").hexdigest()
     assert modules(producers) == ["replay.workflow"]
     data = json.loads(receipt.read_text(encoding="utf-8"))
     assert sorted(data["inputs"]) == sorted(
@@ -545,6 +547,20 @@ def test_a_source_digest_for_another_file_is_refused(tmp_path: Path) -> None:
     (tmp_path / "replay-123/source.sha256").write_text(f"{'b' * 64}  /other\n", "utf-8")
     with pytest.raises(ReplayError, match="does not name"):
         captions.source_digest(steps.load(path))
+
+
+def test_a_pin_to_a_source_that_was_rendered_again_is_repaired(tmp_path: Path) -> None:
+    # The character crop rewrites the source between runs while the clocks step stays reused.
+    path = configure(tmp_path)
+    (tmp_path / "replay-123/source.sha256").write_text(
+        f"{'b' * 64}  {tmp_path / 'source.mp4'}\n", encoding="utf-8"
+    )
+    assert captions.source_digest(steps.load(path)) == hashlib.sha256(b"video").hexdigest()
+    assert (
+        (tmp_path / "replay-123/source.sha256")
+        .read_text("utf-8")
+        .startswith(hashlib.sha256(b"video").hexdigest())
+    )
 
 
 def test_an_empty_cut_plan_has_no_duration(tmp_path: Path) -> None:

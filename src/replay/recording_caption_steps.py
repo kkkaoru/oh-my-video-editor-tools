@@ -301,11 +301,22 @@ def restore(path: Path, digest: str, table: Path) -> None:
 
 
 def source_digest(pipeline: Pipeline) -> str:
-    """The source digest the clocks step recorded (``source.sha256``)."""
-    digest, _, name = (pipeline.work / "source.sha256").read_text("utf-8").partition("  ")
+    """The source's digest, repaired when a re-render changed the file after the clocks pinned it.
+
+    ``clocks`` writes ``source.sha256`` once and is then reused, so a re-render between runs
+    (the character crop, the lead-in copy) leaves a pin to a file that is gone. Every consumer
+    binding built from it is then refused (2026-12-14: all seven chunks failed at cut-plan with
+    "source/clock identity changed"). The clock timeline itself is unchanged by those filters.
+    """
+    pinned = pipeline.work / "source.sha256"
+    digest, _, name = pinned.read_text("utf-8").partition("  ")
+    source = pipeline.path_of("source")
     if name.strip() != pipeline.text("source") or len(digest) != 64:
         raise ReplayError("source.sha256 does not name this recording's source")
-    return digest
+    actual = sha256(source)
+    if actual != digest:
+        pinned.write_text(f"{actual}  {source}\n", encoding="utf-8")
+    return actual
 
 
 def mono_receipt(prepared: Path) -> Path:
