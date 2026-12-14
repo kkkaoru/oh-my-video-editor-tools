@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from replay import edit_completion, recording_queue
+from replay import edit_completion, recording_queue, repository
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -762,6 +762,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     upload.add_argument("--watch", action="store_true")
     args = parser.parse_args(argv)
     checkout = Path.cwd().resolve()
+    # A relative originals root resolved against the launch directory split one capture across
+    # two roots: a restarted capture published chunks where the viewer never looks (2026-12-14).
+    if not args.root.is_absolute():
+        args.root = repository.root() / args.root
     try:
         if args.command == "register":
             print(

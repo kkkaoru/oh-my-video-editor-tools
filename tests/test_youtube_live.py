@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from replay import youtube_live
+from replay import repository, youtube_live
 from replay.core import ReplayError
 
 VIDEO_ID = "_PWSsTpRftA"
@@ -102,6 +102,28 @@ def test_clip_group_mixes_processed_and_acquired_chunks() -> None:
         youtube_live.clip_group(chunks, start=1300.0, end=1700.0, name="clips")
     with pytest.raises(ReplayError):
         youtube_live.clip_group(chunks, start=900.0, end=900.0, name="clips")
+
+
+def test_a_relative_originals_root_is_anchored_to_the_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A launch from another directory must not publish chunks into a second originals root."""
+    monkeypatch.chdir(tmp_path)
+    code = youtube_live.main(
+        [
+            "--work",
+            str(tmp_path / "work"),
+            "--queue",
+            str(tmp_path / "queue.json"),
+            "--root",
+            "youtube-originals",
+            "register",
+            f"https://youtu.be/{VIDEO_ID}",
+        ]  # fmt: skip
+    )
+    assert code == 0
+    state = youtube_live.load(Path(capsys.readouterr().out.strip().splitlines()[-1]))
+    assert state["root"] == str(repository.root() / "youtube-originals")
 
 
 def test_register_writes_a_state_the_capture_can_control(tmp_path: Path) -> None:
