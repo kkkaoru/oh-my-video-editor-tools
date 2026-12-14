@@ -40,7 +40,18 @@ mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
 cp "$bin" "$stage/Contents/MacOS/MusicGenerateEditor"
 cp "$package/App/Info.plist" "$stage/Contents/Info.plist"
 cp "$package/App/AppIcon.icns" "$stage/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$stage" >/dev/null
+# A stable identity matters: macOS ties the removable-volume permission to the signature, so an
+# ad-hoc signature (whose hash changes every build) loses the grant on each install. Use the
+# development certificate when the keychain has one, and ad-hoc only as a last resort.
+# Two certificates share this name (one is revoked), so sign by the hash of the valid one.
+identity="$(
+    security find-identity -v -p codesigning \
+        | grep -F "Apple Development: oc.kacru@me.com (5J88QC5DQJ)" \
+        | grep -v CSSMERR | head -1 | awk '{print $2}'
+)"
+identity="${identity:--}"
+codesign --force --sign "$identity" "$stage" >/dev/null
+printf 'signed with %s\n' "$identity"
 
 rm -rf "$app"
 mv "$stage" "$app"
