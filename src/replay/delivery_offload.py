@@ -39,7 +39,12 @@ METHOD: Final[str] = "r2-full-readback-sha256"
 # The web-viewer sync streams each upload's SHA-256 and checks every part's MD5 against its ETag;
 # with the object's size and multipart ETag still matching, no read-back is needed.
 UPLOAD_METHOD: Final[str] = "upload-sha256-size-etag"
-METHODS: Final[frozenset[str]] = frozenset({METHOD, UPLOAD_METHOD})
+# R2's ETag is the MD5 of the object, or for a multipart upload the MD5 of its part MD5s plus the
+# part count. Recomputing it locally proves the copy from the bytes on disk, with no read-back.
+LOCAL_METHOD: Final[str] = "local-md5-size-etag"
+METHODS: Final[frozenset[str]] = frozenset({METHOD, UPLOAD_METHOD, LOCAL_METHOD})
+# The upload Worker sends 64 MiB parts, so a locally recomputed ETag matches the one R2 reports.
+ETAG_PART_BYTES: Final[int] = 64 * 1024 * 1024
 PARTIAL_SUFFIX: Final[str] = ".r2-partial"
 BLOCK_BYTES: Final[int] = 1 << 20
 REPOSITORY: Final[Path] = checkout_root()
@@ -210,15 +215,45 @@ def uploaded(key: str, state: Path | None = None) -> Uploaded | None:
     return Uploaded(size, sha, etag)
 
 
-def _verified(store: Store, key: str, size: int, sha256: str, sent: Uploaded | None) -> str:
+def digests_of(path: Path) -> tuple[int, str, str]:
+    """(size, sha256, R2 ETag) from one read: the ETag is the MD5 of the 64 MiB part MD5s."""
+    sha256 = hashlib.sha256()
+    parts: list[bytes] = []
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(ETAG_PART_BYTES), b""):
+            sha256.update(block)
+            parts.append(hashlib.md5(block, usedforsecurity=False).digest())
+            size += len(block)
+    if len(parts) == 1:
+        etag = parts[0].hex()
+    else:
+        joined = hashlib.md5(b"".join(parts), usedforsecurity=False).hexdigest()
+        etag = f"{joined}-{len(parts)}"
+    return size, sha256.hexdigest(), etag
+
+
+def etag_of(path: Path) -> str:
+    """The ETag R2 reports for these bytes, recomputed from the file without any network access."""
+    return digests_of(path)[2]
+
+
+def _verified(
+    store: Store, key: str, size: int, sha256: str, etag: str, sent: Uploaded | None
+) -> str:
     """How the R2 copy was shown equal to the local file; raises when it differs."""
     remote = store.head(key)
     if remote is None or remote.size != size:
         raise ReplayError(f"R2 object {key} is missing or of another size")
-    etag = None if remote.etag is None else remote.etag.strip('"')
-    if sent is not None and etag is not None and sent == Uploaded(size, sha256, etag):
+    reported = None if remote.etag is None else remote.etag.strip('"')
+    if sent is not None and reported is not None and sent == Uploaded(size, sha256, reported):
         return UPLOAD_METHOD
-    if store.digest(key) != (size, sha256):  # uploaded before hashes were recorded
+    if reported == etag:
+        return LOCAL_METHOD
+    if reported is not None:
+        # R2 reports an ETag, so the local bytes are not the uploaded object: no read-back needed.
+        raise ReplayError(f"R2 object {key} differs from the local file; nothing is deleted")
+    if store.digest(key) != (size, sha256):  # no ETag to compare against
         raise ReplayError(f"R2 object {key} differs from the local file; nothing is deleted")
     return METHOD
 
@@ -252,8 +287,8 @@ def offload(
     stat = path.stat()
     if stat.st_nlink != 1 + len(links):
         raise ReplayError(f"{path} has hardlinks the offload does not name")
-    local = sha256_of(path)
-    method = _verified(store, key, stat.st_size, local, sent)
+    size, local, etag = digests_of(path)
+    method = _verified(store, key, size, local, etag, sent)
     if path.stat().st_mtime_ns != stat.st_mtime_ns:
         raise ReplayError(f"{path} changed while it was verified; nothing is deleted")
     entry = Entry(

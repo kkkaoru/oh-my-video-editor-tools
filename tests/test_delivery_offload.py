@@ -118,6 +118,38 @@ def test_offload_verifies_the_readback_records_and_deletes(tmp_path: Path) -> No
     assert delivery_offload.offloaded(root, movie, "original") is None
 
 
+def test_digests_of_a_single_part_object_is_its_plain_md5(tmp_path: Path) -> None:
+    path = tmp_path / "m.bin"
+    path.write_bytes(MOVIE)
+    size, sha, etag = delivery_offload.digests_of(path)
+    assert (size, sha) == (len(MOVIE), hashlib.sha256(MOVIE).hexdigest())
+    assert etag == hashlib.md5(MOVIE, usedforsecurity=False).hexdigest()
+
+
+def test_digests_of_joins_the_part_md5s_like_r2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(delivery_offload, "ETAG_PART_BYTES", 8)
+    path = tmp_path / "m.bin"
+    path.write_bytes(b"abcdefghij")
+    parts = [hashlib.md5(block, usedforsecurity=False).digest() for block in (b"abcdefgh", b"ij")]
+    joined = hashlib.md5(b"".join(parts), usedforsecurity=False).hexdigest()
+    assert delivery_offload.digests_of(path)[2] == f"{joined}-2"
+
+
+def test_offload_deletes_when_the_local_etag_matches(tmp_path: Path) -> None:
+    root, movie, candidate = delivery(tmp_path)
+    etag = hashlib.md5(MOVIE, usedforsecurity=False).hexdigest()
+    store = Store({"media/m.mp4": MOVIE}, etag=etag)
+    entry = delivery_offload.offload(
+        root, role="delivery", path=movie, key="media/m.mp4", store=store, links=[candidate],
+        clock=clock,
+    )  # fmt: skip
+    assert store.calls == ["head media/m.mp4"]
+    assert entry.method == "local-md5-size-etag"
+    assert not movie.exists() and not candidate.exists()
+
+
 def test_offload_dry_run_keeps_everything(tmp_path: Path) -> None:
     root, movie, candidate = delivery(tmp_path)
     delivery_offload.offload(
@@ -375,13 +407,25 @@ def test_offload_trusts_the_upload_hash_while_size_and_etag_match(tmp_path: Path
     }
 
 
-def test_offload_reads_back_when_the_etag_or_hash_differs(tmp_path: Path) -> None:
+def test_offload_refuses_when_the_reported_etag_differs(tmp_path: Path) -> None:
     root, movie, candidate = delivery(tmp_path)
     store = Store({"media/m.mp4": MOVIE}, etag="other-1")
     sent = delivery_offload.Uploaded(21, hashlib.sha256(MOVIE).hexdigest(), "abc-1")
+    with pytest.raises(delivery_offload.ReplayError, match="differs"):
+        delivery_offload.offload(
+            root, role="delivery", path=movie, key="media/m.mp4", store=store,
+            links=[candidate], sent=sent, clock=clock,
+        )  # fmt: skip
+    assert store.calls == ["head media/m.mp4"]
+    assert movie.exists() and candidate.exists()
+
+
+def test_offload_reads_back_when_r2_reports_no_etag(tmp_path: Path) -> None:
+    root, movie, candidate = delivery(tmp_path)
+    store = Store({"media/m.mp4": MOVIE})
     entry = delivery_offload.offload(
         root, role="delivery", path=movie, key="media/m.mp4", store=store,
-        links=[candidate], sent=sent, clock=clock,
+        links=[candidate], clock=clock,
     )  # fmt: skip
     assert store.calls == ["head media/m.mp4", "digest media/m.mp4"]
     assert entry.method == "r2-full-readback-sha256"

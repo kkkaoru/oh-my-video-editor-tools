@@ -34,6 +34,7 @@ export default {
               size: head.size,
               uploaded: head.uploaded.toISOString(),
               metadata: head.customMetadata || {},
+              etag: head.httpEtag,
             })
           : new Response("Not found", { status: 404 });
       }
