@@ -1,0 +1,5 @@
+name = "musicGenerateVerify"
+defaultTargets = ["MusicGenerateVerify"]
+
+[[lean_lib]]
+name = "MusicGenerateVerify"
