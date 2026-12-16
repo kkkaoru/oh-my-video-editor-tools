@@ -35,7 +35,7 @@ public enum Mixdown {
         else { throw Failure.empty }
         mix.frameLength = AVAudioFrameCount(frames)
         for channel in 0..<2 {
-            for index in 0..<frames { target[channel][index] = 0 }
+            AcceleratedDSP.zero(target[channel], count: frames)
         }
 
         for lane in audible {
@@ -44,9 +44,9 @@ public enum Mixdown {
             }
             guard let source = laneBuffer.floatChannelData else { continue }
             for channel in 0..<2 {
-                for index in 0..<frames {
-                    target[channel][index] += source[channel][index]
-                }
+                MetalMix.blend(
+                    target: target[channel], source: source[channel], count: frames,
+                    targetGain: 1, sourceGain: 1)
             }
         }
         applyGain(mix, arrangement.masterGain)
@@ -60,7 +60,7 @@ public enum Mixdown {
         let scale = Float(gain.clamped(to: 0...2))
         let frames = Int(buffer.frameLength)
         for channel in 0..<Int(buffer.format.channelCount) {
-            for index in 0..<frames { data[channel][index] *= scale }
+            AcceleratedDSP.scale(data[channel], by: scale, count: frames)
         }
     }
 
@@ -86,7 +86,7 @@ public enum Mixdown {
         else { return nil }
         laneBuffer.frameLength = AVAudioFrameCount(frames)
         for channel in 0..<2 {
-            for index in 0..<frames { target[channel][index] = 0 }
+            AcceleratedDSP.zero(target[channel], count: frames)
         }
         var wrote = false
 
@@ -132,13 +132,11 @@ public enum Mixdown {
 
         let volume = Float(max(0, lane.volume))
         for channel in 0..<2 {
-            for index in 0..<frames { target[channel][index] *= volume }
+            AcceleratedDSP.scale(target[channel], by: volume, count: frames)
         }
         let angle = Float((lane.pan.clamped(to: -1...1) + 1) * .pi / 4)
-        for index in 0..<frames {
-            target[0][index] *= cos(angle)
-            target[1][index] *= sin(angle)
-        }
+        AcceleratedDSP.scale(target[0], by: cos(angle), count: frames)
+        AcceleratedDSP.scale(target[1], by: sin(angle), count: frames)
         apply(effects: lane.effects, to: laneBuffer)
         return laneBuffer
     }
@@ -188,17 +186,13 @@ public enum Mixdown {
         if effects.bitcrush > 0 {
             let steps = Float(max(2, effects.bitcrush))
             for channel in 0..<channels {
-                for index in 0..<frames {
-                    data[channel][index] = (data[channel][index] * steps).rounded() / steps
-                }
+                AcceleratedDSP.bitcrush(data[channel], steps: steps, count: frames)
             }
         }
         if effects.drive > 1 {
             let drive = Float(effects.drive)
             for channel in 0..<channels {
-                for index in 0..<frames {
-                    data[channel][index] = tanh(data[channel][index] * drive) / tanh(drive)
-                }
+                AcceleratedDSP.drive(data[channel], by: drive, count: frames)
             }
         }
         // Shelves: the band split is two one-pole filters, so each gain touches only its band.
@@ -237,7 +231,7 @@ public enum Mixdown {
                     data[channel][index] = sample.sign == .minus ? -compressed : compressed
                 }
                 if makeup > 1 {
-                    for index in 0..<frames { data[channel][index] *= makeup }
+                    AcceleratedDSP.scale(data[channel], by: makeup, count: frames)
                 }
             }
         }
@@ -317,14 +311,12 @@ public enum Mixdown {
         let channels = Int(buffer.format.channelCount)
         var peak: Float = 0
         for channel in 0..<channels {
-            for index in 0..<frames {
-                peak = max(peak, abs(data[channel][index]))
-            }
+            peak = max(peak, AcceleratedDSP.peak(data[channel], count: frames))
         }
         guard peak > 0.999 else { return }
         let scale = 0.999 / peak
         for channel in 0..<channels {
-            for index in 0..<frames { data[channel][index] *= scale }
+            AcceleratedDSP.scale(data[channel], by: scale, count: frames)
         }
     }
 }

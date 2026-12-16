@@ -135,16 +135,14 @@ public enum InputAnalysis {
             throw CocoaError(.fileReadCorruptFile)
         }
 
-        var sum = 0.0
+        let rms = Double(AcceleratedDSP.rms(channels[0], count: frames))
         var crossings = 0
         var previous = 0.0
         for index in 0..<frames {
             let value = channels[0][index]
-            sum += Double(value * value)
             if (value >= 0) != (previous >= 0) { crossings += 1 }
             previous = Double(value)
         }
-        let rms = sqrt(sum / Double(frames))
         let zcr = Double(crossings) / Double(frames)
         let centroid = spectralCentroid(buffer)
 
