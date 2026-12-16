@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
+from replay import metal_fft
 from replay import voice_repair as repair
 from replay.core import ReplayError
 
@@ -109,11 +110,7 @@ def band_filter(rate: int, band_hz: tuple[float, float]) -> Floats:
 
 def apply_band(channels: Floats, taps: Floats) -> Floats:
     """Convolve ``channels`` (samples x channels) with zero-phase ``taps`` via FFT."""
-    size = 1 << (len(channels) + len(taps) - 2).bit_length()
-    spectrum = np.fft.rfft(channels, n=size, axis=0) * np.fft.rfft(taps, n=size)[:, None]
-    full = np.fft.irfft(spectrum, n=size, axis=0)
-    half = len(taps) // 2
-    return np.asarray(full[half : half + len(channels)])
+    return metal_fft.convolve(channels, taps)
 
 
 def split_mid(channels: Floats, rate: int) -> tuple[Floats, Floats]:
@@ -163,8 +160,7 @@ def _extract_frame_features(
     rms = np.sqrt(np.mean(frames * frames, axis=1) + EPSILON)
     rms_db = 20.0 * np.log10(rms)
 
-    windowed = frames * window
-    spectrum = np.abs(np.fft.rfft(windowed, n=FRAME_SIZE, axis=1)) ** 2
+    spectrum = metal_fft.frame_power(frames, window, FRAME_SIZE)
     freqs = np.fft.rfftfreq(FRAME_SIZE, 1.0 / rate)
 
     def band_mean(band_hz: tuple[float, float]) -> Floats:
@@ -179,8 +175,7 @@ def _extract_frame_features(
     cliff_db = 10.0 * np.log10(shoulder / air)
 
     # Normalised autocorrelation over the F0 lag range identifies periodic voiced speech.
-    ac_fft = np.abs(np.fft.rfft(windowed, n=2 * FRAME_SIZE, axis=1)) ** 2
-    ac = np.fft.irfft(ac_fft, n=2 * FRAME_SIZE, axis=1)[:, :FRAME_SIZE]
+    ac = metal_fft.autocorrelation(frames, window, FRAME_SIZE)
     ac_zero = np.maximum(ac[:, :1], 1e-20)
     low_lag = max(1, int(rate / F0_RANGE_HZ[1]))
     high_lag = min(FRAME_SIZE - 1, int(rate / F0_RANGE_HZ[0]))

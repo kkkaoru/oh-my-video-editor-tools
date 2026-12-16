@@ -25,6 +25,8 @@ from pathlib import Path
 
 import numpy as np
 
+from replay import metal_fft
+
 SUFFIX = ".spectrum.bin"
 # The format's version: a finer measurement is a new one, and an older artifact is remeasured
 # rather than drawn as if it held the detail this one does.
@@ -126,7 +128,7 @@ def measure(samples: np.ndarray, duration: float) -> Spectrum:
         last = min(first + BLOCK_COLUMNS, columns)
         starts = np.arange(first, last, dtype=np.int64) * hop
         frames = samples[starts[:, None] + offsets[None, :]].astype(np.float32)
-        power = np.abs(np.fft.rfft(frames * window, axis=1)) ** 2
+        power = metal_fft.frame_power(frames, window, SIZE)
         for band in range(BANDS):
             lower = int(edges[band])
             upper = max(lower + 1, int(edges[band + 1]))

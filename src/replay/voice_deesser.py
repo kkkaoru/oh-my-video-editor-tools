@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 import polars as pl
 
+from replay import metal_fft
 from replay import voice_compressor as compressor
 from replay import voice_repair as repair
 from replay.core import ReplayError
@@ -64,10 +65,7 @@ def band_filter(rate: int) -> Floats:
 
 def band(channels: Floats, taps: Floats) -> Floats:
     """``channels`` through the zero-phase band filter (FFT convolution, same length)."""
-    size = 1 << (len(channels) + len(taps) - 2).bit_length()
-    spectrum = np.fft.rfft(channels, n=size, axis=0) * np.fft.rfft(taps, n=size)[:, None]
-    full = np.fft.irfft(spectrum, n=size, axis=0)
-    return np.asarray(full[len(taps) // 2 : len(taps) // 2 + len(channels)])
+    return metal_fft.convolve(channels, taps)
 
 
 def split(channels: Floats, rate: int) -> tuple[Floats, Floats]:
