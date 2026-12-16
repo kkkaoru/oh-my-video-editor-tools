@@ -82,10 +82,7 @@ public enum AbcRetake {
                     index += width
                     let state = barState(voice)
                     if !state.sound { continue }
-                    if !voices.contains(voice) {
-                        voices.insert(voice)
-                        counts[voice] = 0
-                    }
+                    voices.insert(voice)
                     counts[voice, default: 0] += state.bars
                     open[voice] = (false, 1)
                     let kept = voices.map { counts[$0] ?? 0 }
@@ -120,14 +117,19 @@ public enum AbcRetake {
         return best
     }
 
-    /// The latest cut at or before `keep` bars. A bar line where every voice has finished is not
-    /// every bar, so asking for a bar that has none would otherwise redo nothing at all: the nearest
-    /// place above it is used instead, and the caller reports which bars were kept.
+    /// The latest cut at or before `keep` bars, else the nearest one above it. A bar line where
+    /// every voice has finished is not every bar — the engine writes its voices in blocks of four —
+    /// so a score has no boundary at its first bars at all, and asking for one would redo nothing.
     public static func nearestCut(_ abc: String, keep: Int) -> Cut? {
-        var bars = keep
+        var bars = max(1, keep)
         while bars >= 1 {
             if let cut = cutBefore(abc, keep: bars) { return cut }
             bars -= 1
+        }
+        bars = max(1, keep) + 1
+        while bars <= max(1, keep) + 64 {
+            if let cut = cutBefore(abc, keep: bars) { return cut }
+            bars += 1
         }
         return nil
     }

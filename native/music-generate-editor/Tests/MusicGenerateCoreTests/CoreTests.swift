@@ -707,8 +707,28 @@ struct AbcRetakeTests {
             """
         #expect(AbcRetake.cutBefore(abc, keep: 1) != nil)
         #expect(AbcRetake.nearestCut(abc, keep: 1)?.bars == 1)
-        #expect(AbcRetake.nearestCut(abc, keep: 0) == nil)
         #expect(AbcRetake.nearestCut("no header here", keep: 4) == nil)
+
+        // The engine writes its voices in blocks of four, so a real score has no boundary at its
+        // first bars at all: asking for one must still find the block above it.
+        let blocked = """
+            X:1
+            L:1/32
+            K:G
+            V: Vocal
+            Z|"C"z32|"D"z32|"Em7"z32|
+            V: Ins
+            z16z6d'2d'2a2g2d2|g4a4d'4a8g4a4d'4|a8g4a8b8d'2a2|g4a4d'4a8g4a4d'4|
+            V: Vocal
+            "Em7"z32|"C"z32|"D"z32|"Em7"z32|
+            V: Ins
+            a8g4a8b8d'2a2|g16z4f4g4d'4-|d'16-d'4c'4b4g4-|g12a16b4-|
+
+            """
+        #expect(AbcRetake.cutBefore(blocked, keep: 1) == nil)
+        #expect(AbcRetake.cutBefore(blocked, keep: 4)?.bars == 4)
+        #expect(AbcRetake.nearestCut(blocked, keep: 1)?.bars == 4)
+        #expect(AbcRetake.nearestCut(blocked, keep: 4)?.bars == 4)
     }
 
     @Test func aWholeBarRestClosesItsBars() throws {
