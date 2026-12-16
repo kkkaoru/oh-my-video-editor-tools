@@ -1161,14 +1161,20 @@ at those frames yourself.
 The windows are upscaled by AI, not stretched (user, 2026-11-14): `replay.face_columns_sr`
 runs Real-ESRGAN realesr-animevideov3 on the Neural Engine (a Core ML program built from the
 pinned weights, row tiles with the network's 18-row reach, the resize inside, in its own process
-because Core ML's predict keeps the GIL) and on the GPU (PyTorch MPS, channels-last, then two
-Metal kernels for the pixel shuffle, residual and resize) at once, each engine taking the next frame, and pipes the joined canvases into
+because Core ML's predict keeps the GIL) and on the GPU (PyTorch MPS, channels-last, then three
+Metal kernels for the pixel shuffle, residual, resize and the join) at once, each engine taking the
+next frame, and pipes the canvases into
 libx264 (crf 16, preset medium). A frame is written in order, so an engine slower than the rest
 only holds the writer behind it: every engine runs the first frame to warm its program up, the
 second frame is timed, and only those within 1.15x of the quickest are kept (the Neural Engine at
 421 ms a frame beside the GPU's 124 made the pair 351 ms instead of 124, user 2026-12-15). The join
 is one unsigned 16-bit multiply-add per channel, and `replay.export_upscale` gives each part two
-overlapping half-width columns rather than the whole frame twice. It needs `edits/.venv-face-sr`:
+overlapping half-width columns rather than the whole frame twice. The GPU engine joins its own
+columns in Metal (0.5 ms a frame against 6.8 on the CPU, and the canvas is no larger than the two
+columns, so nothing extra crosses the bus); the Neural Engine and the remote device return columns
+and `canvas_engine` joins them on the CPU. The convolution itself is at about 95% of what this
+GPU's fp16 units reach (11-12 of a matmul's 11.9-12.6 TFLOP/s), so a hand-written Metal convolution
+has no headroom left. It needs `edits/.venv-face-sr`:
 `UV_PROJECT_ENVIRONMENT="$PWD/edits/.venv-face-sr" uv sync --locked --no-dev --no-install-project
 --extra coreml-extraction --extra ctc-alignment`. `--engines ane` or `gpu` on the module runs one
 engine only, for timing.

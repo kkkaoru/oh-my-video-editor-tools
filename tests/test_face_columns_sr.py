@@ -176,6 +176,12 @@ def frames_of(count: int) -> Iterator[np.ndarray]:
 
 
 def engine(windows: np.ndarray) -> np.ndarray:
+    """A stand-in engine: the canvas it returns, one value per frame (an engine joins)."""
+    return np.full((6, 6, 3), windows[0, 0, 0, 0] * 10, np.uint8)
+
+
+def columns_engine(windows: np.ndarray) -> np.ndarray:
+    """A stand-in for an engine that leaves the join to the CPU: ``(2, PH, PW, 3)``."""
     return np.full((2, 6, 4, 3), windows[0, 0, 0, 0] * 10, np.uint8)
 
 
@@ -258,7 +264,8 @@ def silent_tensors(last_bias: np.ndarray) -> dict[str, np.ndarray]:
 def test_the_gpu_engine_shuffles_adds_the_source_and_resizes(tmp_path: Path) -> None:
     windows = np.random.default_rng(2).integers(0, 256, (2, 4, 3, 3), np.uint8)
     bias = np.random.default_rng(3).normal(0, 0.2, 48)
-    columns = sr.gpu_engine(torch, silent_tensors(bias), job(tmp_path))(windows)
+    loaded = job(tmp_path)
+    canvas = sr.gpu_engine(torch, silent_tensors(bias), loaded)(windows)
     source = torch.from_numpy(windows).permute(0, 3, 1, 2).float() / 255
     network = torch.from_numpy(bias.astype(np.float32)).view(1, 48, 1, 1).expand(2, 48, 4, 3)
     big = torch.nn.functional.pixel_shuffle(network, 4)
@@ -266,10 +273,12 @@ def test_the_gpu_engine_shuffles_adds_the_source_and_resizes(tmp_path: Path) -> 
         0, 1
     )
     small = torch.nn.functional.interpolate(big, size=(6, 4), mode="bicubic", antialias=True)
-    expected = (small.clamp(0, 1) * 255 + 0.5).byte().permute(0, 2, 3, 1).numpy()
-    assert columns.shape == (2, 6, 4, 3)
-    assert columns.dtype == np.uint8
-    assert np.abs(columns.astype(int) - expected.astype(int)).max() <= 1
+    columns = (small.clamp(0, 1) * 255 + 0.5).byte().permute(0, 2, 3, 1).numpy()
+    # the engine joins its own columns, so the reference goes through the same join
+    expected = sr.joined(columns, loaded, sr.ramp(loaded))
+    assert canvas.shape == (6, 6, 3)
+    assert canvas.dtype == np.uint8
+    assert np.abs(canvas.astype(int) - expected.astype(int)).max() <= 1
 
 
 class Builder(ModuleType):
@@ -385,7 +394,7 @@ def test_the_engines_open_the_ane_process_and_the_gpu(
     @contextmanager
     def process(given: sr.Job) -> Iterator[sr.Engine]:
         seen.append("opened")
-        yield engine
+        yield columns_engine
         seen.append("closed")
 
     monkeypatch.setattr(importlib, "import_module", lambda name: torch)
@@ -393,7 +402,12 @@ def test_the_engines_open_the_ane_process_and_the_gpu(
     monkeypatch.setattr(sr, "ane_process", process)
     monkeypatch.setattr(sr, "gpu_engine", lambda module, found, given: engine)
     with sr.engines(loaded, ["ane", "gpu"]) as built:
-        assert built == [engine, engine]
+        windows = np.full((2, 4, 3, 3), 1, np.uint8)
+        # the GPU engine joins in Metal; the Neural Engine's columns are joined on the CPU
+        assert built[1] == engine
+        assert np.array_equal(
+            built[0](windows), sr.joined(columns_engine(windows), loaded, sr.ramp(loaded))
+        )
         assert seen == ["opened"]
     assert seen == ["opened", "closed"]
 
@@ -456,7 +470,7 @@ def test_the_ane_process_upscales_through_shared_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     threaded(monkeypatch)
-    monkeypatch.setattr(sr, "ane_engine", lambda given, found: engine)
+    monkeypatch.setattr(sr, "ane_engine", lambda given, found: columns_engine)
     Worker.made.clear()
     with sr.ane_process(job(tmp_path)) as run:
         first = run(np.full((2, 4, 3, 3), 1, np.uint8))
@@ -506,11 +520,13 @@ def test_the_rocm_engine_matches_the_gpu_engine_on_another_device(tmp_path: Path
     windows = np.random.default_rng(2).integers(0, 256, (2, 4, 3, 3), np.uint8)
     bias = np.random.default_rng(3).normal(0, 0.2, 48)
     found = silent_tensors(bias)
-    columns = sr.rocm_engine(torch, found, device="cpu")(windows)
-    expected = sr.gpu_engine(torch, found, job(tmp_path))(windows)
-    assert columns.shape == (2, 6, 4, 3)
-    assert columns.dtype == np.uint8
-    assert np.abs(columns.astype(int) - expected.astype(int)).max() <= 1
+    loaded = job(tmp_path)
+    # the other device's columns joined on the CPU against the GPU's own Metal join
+    on_cpu = sr.canvas_engine(sr.rocm_engine(torch, found, device="cpu"), loaded)
+    first, expected = on_cpu(windows), sr.gpu_engine(torch, found, loaded)(windows)
+    assert first.shape == (6, 6, 3)
+    assert first.dtype == np.uint8
+    assert np.abs(first.astype(int) - expected.astype(int)).max() <= 1
 
 
 def test_the_rocm_engine_reads_the_pushed_tensors(
@@ -523,11 +539,14 @@ def test_the_rocm_engine_reads_the_pushed_tensors(
 
     def rocm(module: ModuleType, found: dict[str, np.ndarray]) -> sr.Engine:
         seen.append(sorted(found))
-        return engine
+        return columns_engine
 
     monkeypatch.setattr(sr, "rocm_engine", rocm)
     with sr.engines(loaded, ["rocm"]) as built:
-        assert built == [engine]
+        windows = np.full((2, 4, 3, 3), 1, np.uint8)
+        assert np.array_equal(
+            built[0](windows), sr.joined(columns_engine(windows), loaded, sr.ramp(loaded))
+        )
     assert seen == [["rows"]]
 
 

@@ -32,12 +32,13 @@ config::
     {"source": SOURCE.mp4, "segments": [[SECONDS, FRAMES], ...], "sourceSize": [W, H], "column": C,
      "panel": [PW, PH], "canvasWidth": CW, "model": MODEL.pth, "windows": {"left": [X...], ...}}
 
-    python -m replay.face_columns_sr JOB [--engines ane,gpu]
+    python -m replay.face_columns_sr JOB [--engines gpu]
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import json
@@ -63,12 +64,12 @@ from typing import BinaryIO
 import numpy as np
 import numpy.typing as npt
 
-from replay.core import ReplayError
+from replay.core import ReplayError, write_private_text
 from replay.recordings import record
 
 Pixels = npt.NDArray[np.uint8]
 Matrix = npt.NDArray[np.float32]
-Engine = Callable[[Pixels], Pixels]  # (2, H, C, 3) windows -> (2, PH, PW, 3) columns
+Engine = Callable[[Pixels], Pixels]  # (2, H, C, 3) windows -> (PH, CW, 3) canvas
 
 MODEL_SHA256 = "b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d"
 SCALE = 4
@@ -84,7 +85,7 @@ IN_FLIGHT = 12  # decoded frames not yet written
 BUILD = 2  # the Core ML program's layout; part of its file name
 CHUNK_BYTES = 1 << 20
 ENGINES = ("ane", "gpu", "rocm")
-LOCAL_ENGINES = "ane,gpu"
+LOCAL_ENGINES = "gpu"  # the ANE runs 4x slower on this network (421 vs 88 ms a frame)
 TENSORS = frozenset(
     {f"body.{n}.{kind}" for n in range(0, LAYERS, 2) for kind in ("weight", "bias")}
     | {f"body.{n}.weight" for n in range(1, LAYERS, 2)}
@@ -97,7 +98,9 @@ JOB_KEYS = frozenset({
 # The GPU's tail. columns: (N, H, W, 48) half network output (channels-last; channel c*16+a*4+b is
 # x4 pixel (4i+a, 4j+b) of colour c) plus the (N, H, W, 3) byte windows -> (N, 3, 4H, PW) half, each
 # output column summing its taps of the clamped x4 row; rows: -> (N, PH, PW, 3) bytes, rounded as
-# PyTorch's half ``(v * 255 + 0.5).byte()``. dims: H, W, PW, column taps, PH, row taps.
+# PyTorch's half ``(v * 255 + 0.5).byte()``; canvas: the two columns joined into the canvas, the
+# right one fading in across their overlap (the same 16-bit multiply-add as ``joined``).
+# dims: H, W, PW, column taps, PH, row taps, CW.
 TAIL_SHADER = """
 #include <metal_stdlib>
 using namespace metal;
@@ -132,11 +135,53 @@ kernel void rows(device const half* narrow [[buffer(0)]], device const float* we
     long at_pixel = ((long(nc / 3) * PH + p) * PW + k) * 3 + nc % 3;
     pixels[at_pixel] = uchar(float(v * half(255) + half(0.5)));
 }
+kernel void canvas(device const uchar* columns [[buffer(0)]], device uchar* pixels [[buffer(1)]],
+                   constant int* dims [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+    int PW = dims[2], PH = dims[4], CW = dims[6];
+    int c = at.x, p = at.y;
+    if (c >= CW || p >= PH) return;
+    int start = CW - PW, overlap = 2 * PW - CW;
+    long to = ((long(p) * CW + c) * 3);
+    long left = (long(p) * PW + c) * 3;
+    long right = ((long(PH) + p) * PW + c - start) * 3;  // unused where c < start
+    if (c < start) {  // the left column alone
+        uchar3 v = *(device const uchar3*)(columns + left);
+        *(device uchar3*)(pixels + to) = v;
+    } else if (c >= PW) {  // the right column alone
+        uchar3 v = *(device const uchar3*)(columns + right);
+        *(device uchar3*)(pixels + to) = v;
+    } else {  // the overlap: the right one fading in, the same 16-bit multiply-add as joined()
+        uint w = uint(rint(min(1.0f, (float(c - start) + 0.5f) / float(overlap)) * 256.0f));
+        uchar3 l = *(device const uchar3*)(columns + left);
+        uchar3 r = *(device const uchar3*)(columns + right);
+        pixels[to] = uchar((uint(l.x) * (256u - w) + uint(r.x) * w + 128u) >> 8);
+        pixels[to + 1] = uchar((uint(l.y) * (256u - w) + uint(r.y) * w + 128u) >> 8);
+        pixels[to + 2] = uchar((uint(l.z) * (256u - w) + uint(r.z) * w + 128u) >> 8);
+    }
+}
+// PReLU in place: one thread per four channels-last halves, so the 17 layers allocate nothing
+// (functional.prelu is 1.06 ms a layer, this 1.00, same result: the layer is bandwidth bound).
+kernel void prelu(device half* data [[buffer(0)]], device const half* weight [[buffer(1)]],
+                  constant uint* dims [[buffer(2)]], uint at [[thread_position_in_grid]]) {
+    uint total = dims[0], C = dims[1];
+    uint base = at * 4;
+    if (base >= total) return;
+    uint c = base & (C - 1);  // C is a power of two (64)
+    half4 v = *(device half4*)(data + base);
+    half4 w = *(device const half4*)(weight + c);
+    v.x = v.x < half(0) ? v.x * w.x : v.x;
+    v.y = v.y < half(0) ? v.y * w.y : v.y;
+    v.z = v.z < half(0) ? v.z * w.z : v.z;
+    v.w = v.w < half(0) ? v.w * w.w : v.w;
+    *(device half4*)(data + base) = v;
+}
 """
 WIRE_LENGTH = 4  # bytes of each sent frame's length
 WIRE_LEVEL = 1  # zlib: 2.6 x smaller at 70 frames a second on one core
 RATE = 30  # the deliveries' frames a second: a job's segment starts are seconds on this grid
 GROUP = (64, 4, 1)  # threads per group: 64 output columns by 4 rows
+CANVAS_GROUP = (64, 4)  # the join's grid is two-dimensional: one thread a pixel
+PRELU_GROUP = (512,)  # the in-place PReLU's group: 1.00 ms a layer at 512, 1.10 at 64
 # How much slower than the quickest an engine may be and still be kept: a frame is written in
 # order, so an engine slower than the rest only holds the writer behind it.
 ENGINE_MATCH = 1.15
@@ -275,6 +320,10 @@ def columns_shape(job: Job) -> tuple[int, int, int, int]:
     return WINDOWS, job.panel_height, job.panel_width, 3
 
 
+def canvas_shape(job: Job) -> tuple[int, int, int]:
+    return job.panel_height, job.canvas_width, 3
+
+
 def taps(matrix: Matrix) -> tuple[Matrix, npt.NDArray[np.int32]]:
     """Each output row of a resize matrix as the same number of consecutive weights from its first
     input: ``(weights[out, taps], firsts[out])``, every nonzero weight kept."""
@@ -315,6 +364,12 @@ def joined(columns: Pixels, job: Job, alpha: npt.NDArray[np.float32]) -> Pixels:
     ) >> 8
     canvas[:, at : job.panel_width] = mixed.astype(np.uint8)
     return canvas
+
+
+def canvas_engine(engine: Engine, job: Job) -> Engine:
+    """An engine whose columns the CPU joins: the GPU joins in ``TAIL_SHADER`` instead."""
+    alpha = ramp(job)
+    return lambda windows: joined(engine(windows), job, alpha)
 
 
 def decoded(job: Job) -> Iterator[Pixels]:
@@ -390,8 +445,26 @@ def calibrated(engines: Sequence[Engine], windows: Iterable[Pixels],
     return [engine for engine, _ in kept], stream
 
 
+def progress_writer(path: Path, frames: int) -> Callable[[int], None]:
+    """Say how many frames this part has written, at most twice a second."""
+    last = 0.0
+
+    def report(done: int) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if done != frames and now - last < 0.5:
+            return
+        last = now
+        # Progress must not fail the pass.
+        with contextlib.suppress(OSError):
+            write_private_text(path, json.dumps({"done": done, "total": frames}) + "\n")
+
+    return report
+
+
 def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
-            write: Callable[[bytes], object]) -> None:  # fmt: skip
+            write: Callable[[bytes | memoryview], object],
+            report: Callable[[int], None] | None = None) -> None:  # fmt: skip
     """Every frame's canvas, written in order; the engines share the frames' windows.
 
     Engines are measured on the first frame and only those as fast as the quickest are kept.
@@ -450,15 +523,16 @@ def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
     def arrived(index: int) -> Callable[[], bool]:
         return lambda: index in done or bool(failures)
 
-    alpha = ramp(job)
     for index in range(job.frames):
         with ready:
             ready.wait_for(arrived(index))
             if index not in done:
                 raise ReplayError("Upscaling failed") from failures[0]
-            columns = done.pop(index)
-        write(joined(columns, job, alpha).tobytes())
+            pixels = done.pop(index)
+        write(memoryview(pixels).cast("B"))  # no copy: the encoder reads the frame as it is
         slots.release()
+        if report is not None:
+            report(index + 1)
 
 
 def weights(torch: ModuleType, job: Job) -> dict[str, npt.NDArray[np.float32]]:
@@ -492,30 +566,42 @@ def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], j
         # convolution weights in the same channels-last memory as the pictures
         return found.contiguous(memory_format=last) if values.ndim == 4 else found
 
+    # The first convolution takes the 0..255 bytes directly: its weight carries the /255, so no
+    # pass over the input tensor is needed for the scale. Its bias stays unscaled: only the input
+    # is 255 times larger (dividing it too tinted the whole picture cyan, user 2026-12-16).
+    scaled = dict(tensors)
+    scaled["body.0.weight"] = tensors["body.0.weight"] / np.float32(255)
+    tensors = scaled
+
     def placed(values: npt.NDArray[np.float32] | npt.NDArray[np.int32]) -> object:
         return torch.from_numpy(values).to(where)
 
     params = {key: tensor(tensors[key]) for key in TENSORS}
     col_taps, row_taps = taps(tensors["cols"]), taps(tensors["rows"])
     sizes = [job.height, job.column, job.panel_width, col_taps[0].shape[1], job.panel_height,
-             row_taps[0].shape[1]]  # fmt: skip
+             row_taps[0].shape[1], job.canvas_width]  # fmt: skip
     dims = placed(np.array(sizes, np.int32))
     col_weights, col_firsts = placed(col_taps[0]), placed(col_taps[1])
     row_weights, row_firsts = placed(row_taps[0]), placed(row_taps[1])
     col_grid = (job.panel_width, SCALE * job.height, WINDOWS * 3)
     row_grid = (job.panel_width, job.panel_height, WINDOWS * 3)
+    canvas_grid = (job.canvas_width, job.panel_height)
+    # PReLU runs on the 64-channel body: its element count is the grid, C the channel mask.
+    alpha_dims = placed(np.array([WINDOWS * 64 * job.height * job.column, 64], np.int32))
     functional = torch.nn.functional
 
     def run(windows: Pixels) -> Pixels:
         with torch.inference_mode():
             bytes_in = torch.from_numpy(np.ascontiguousarray(windows)).to(where)
-            x = bytes_in.permute(0, 3, 1, 2).half().contiguous(memory_format=last) / 255
+            x = bytes_in.permute(0, 3, 1, 2).half().contiguous(memory_format=last)
             out = x
             for layer in range(0, LAYERS, 2):
                 out = functional.conv2d(out, params[f"body.{layer}.weight"],
                                         params[f"body.{layer}.bias"], padding=1)  # fmt: skip
                 if layer < LAYERS - 1:
-                    out = functional.prelu(out, params[f"body.{layer + 1}.weight"])
+                    alpha = params[f"body.{layer + 1}.weight"]
+                    kernels.prelu(out, alpha, alpha_dims,
+                                  threads=(out.numel() // 4,), group_size=PRELU_GROUP)  # fmt: skip
             out = out.contiguous(memory_format=last)
             narrow = torch.empty((WINDOWS, 3, SCALE * job.height, job.panel_width),
                                  dtype=torch.float16, device=where)  # fmt: skip
@@ -524,7 +610,10 @@ def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], j
             pixels = torch.empty(columns_shape(job), dtype=torch.uint8, device=where)
             kernels.rows(narrow, row_weights, row_firsts, pixels, dims, threads=row_grid,
                          group_size=GROUP)  # fmt: skip
-            return np.asarray(pixels.cpu().numpy(), np.uint8)
+            # the join is the same 16-bit multiply-add, so the canvas never crosses the bus
+            joined = torch.empty(canvas_shape(job), dtype=torch.uint8, device=where)
+            kernels.canvas(pixels, joined, dims, threads=canvas_grid, group_size=CANVAS_GROUP)
+            return np.asarray(joined.cpu().numpy(), np.uint8)
 
     return run
 
@@ -721,12 +810,14 @@ def rocm_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]],
 def engines(job: Job, names: Sequence[str]) -> Iterator[list[Engine]]:
     with ExitStack() as stack:
         made: dict[str, Callable[[], Engine]] = {
-            "ane": lambda: stack.enter_context(ane_process(job)),
+            "ane": lambda: canvas_engine(stack.enter_context(ane_process(job)), job),
             "gpu": lambda: gpu_engine(
                 torch := importlib.import_module("torch"), tensors_of(torch, job), job
             ),  # fmt: skip
             # the remote job's model is ``--tensors``' file, pushed beside the code
-            "rocm": lambda: rocm_engine(importlib.import_module("torch"), dict(np.load(job.model))),
+            "rocm": lambda: canvas_engine(
+                rocm_engine(importlib.import_module("torch"), dict(np.load(job.model))), job
+            ),  # fmt: skip
         }
         yield [made[name]() for name in names]
 
@@ -740,6 +831,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="write the decoded windows instead of the canvases")  # fmt: skip
     parser.add_argument("--windows-in", action="store_true",
                         help="upscale the windows on stdin, not the source's")  # fmt: skip
+    parser.add_argument("--progress", type=Path,
+                        help="write the frames done to this file")  # fmt: skip
     arguments = parser.parse_args(argv)
     names = arguments.engines.split(",")
     if not names or not set(names) <= set(ENGINES):
@@ -758,8 +851,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     windows = (
         received(job, sys.stdin.buffer) if arguments.windows_in else cropped(job, decoded(job))
     )
+    report = None if arguments.progress is None else progress_writer(
+        arguments.progress, job.frames)  # fmt: skip
     with engines(job, names) as built:
-        upscale(job, windows, built, sys.stdout.buffer.write)
+        upscale(job, windows, built, sys.stdout.buffer.write, report)
     sys.stdout.buffer.flush()
     return 0
 
