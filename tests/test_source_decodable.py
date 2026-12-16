@@ -217,6 +217,37 @@ def test_a_source_with_one_packet_has_no_splice(tmp_path: Path) -> None:
     assert decodable.splices(source, "ffprobe") == []
 
 
+def test_a_broken_splice_verdict_is_kept_so_the_source_decodes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = spliced(tmp_path)
+    store = tmp_path / "store"
+    assert decodable.broken_splices(source, store, "ffprobe") == [27136]
+    check = json.loads((store / "splice-check.json").read_text(encoding="utf-8"))
+    assert check["verdict"] == "broken"
+
+    def decoded(_movie: Path, _ffprobe: str) -> list[int]:
+        raise AssertionError("a checked broken source is not decoded again")
+
+    monkeypatch.setattr(decodable, "decoded_pts", decoded)
+    assert decodable.broken_splices(source, store, "ffprobe") == [27136]
+
+
+def test_an_existing_copy_is_returned_without_decoding_the_source_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = spliced(tmp_path)
+    store = tmp_path / "store"
+    output = decodable.prepared(source, store, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    assert output.is_file()
+
+    def decoded(_movie: Path, _ffprobe: str) -> list[int]:
+        raise AssertionError("a recorded copy is not decoded again")
+
+    monkeypatch.setattr(decodable, "decoded_pts", decoded)
+    assert decodable.prepared(source, store, ffmpeg="ffmpeg", ffprobe="ffprobe") == output
+
+
 def test_a_splice_that_decodes_in_order_keeps_the_source_and_is_checked_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

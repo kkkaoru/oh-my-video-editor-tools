@@ -210,43 +210,58 @@ def repair_record(
 
 def broken_splices(source: Path, directory: Path, ffprobe: str) -> list[int]:
     """The source's splices whose frames the decoder does not output in presentation order, or
-    none. A splice is confirmed by one software decode, whose verdict for
-    a sound source is kept in ``SPLICE_CHECK`` so it is decoded once (a gap alone is harmless:
-    10/02 and 10/14 decode in order across theirs)."""
+    none. A splice is confirmed by one software decode, whose verdict is kept in
+    ``SPLICE_CHECK`` so it is decoded once, sound or broken (a gap alone is harmless: 10/02 and
+    10/14 decode in order across theirs)."""
     found = splices(source, ffprobe)
     if not found:
         return []
     check = directory / SPLICE_CHECK
     identity = {"source": str(source), "sourceSize": source.stat().st_size,
                 "sourceSHA256": sha256(source), "splices": found}  # fmt: skip
-    if check.exists() and json.loads(check.read_text(encoding="utf-8")) == identity:
-        return []
+    if check.exists():
+        recorded = json.loads(check.read_text(encoding="utf-8"))
+        if {key: recorded.get(key) for key in identity} == identity:
+            return found if recorded.get("verdict") == "broken" else []
     decoded, packets = decoded_pts(source, ffprobe), set(video_pts(source, ffprobe))
-    if all(pts in packets for pts in decoded) and all(
+    in_order = all(pts in packets for pts in decoded) and all(
         later > earlier for earlier, later in pairwise(decoded)
-    ):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        check.write_text(json.dumps(identity) + "\n", encoding="utf-8")
-        return []
-    return found
+    )
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check.write_text(
+        json.dumps({**identity, "verdict": "inOrder" if in_order else "broken"}) + "\n",
+        encoding="utf-8",
+    )
+    return [] if in_order else found
 
 
 def prepared(source: Path, directory: Path, *, ffmpeg: str, ffprobe: str) -> Path:
     """The source itself when native tools decode it, else its verified decodable copy."""
     video, audio = streams(source, ffprobe)
     codecs = [str(video.get("codec_name")), str(audio.get("codec_name"))]
-    broken = broken_splices(source, directory, ffprobe)
-    if codecs[0] in VIDEO_CODECS and codecs[1] in AUDIO_CODECS and not broken:
-        return source
     if directory.resolve() == source.resolve().parent:
         raise ReplayError("The decodable copy needs a directory apart from its source")
     output, receipt = directory / source.name, directory / RECORD
-    expected = {
+    identity = {
         "source": str(source),
         "sourceSize": source.stat().st_size,
         "sourceSHA256": sha256(source),
         "sourceCodecs": codecs,
         "output": str(output),
+    }
+    # The receipt already binds the splice verdict the copy was built for, so a present verified
+    # copy is returned without decoding the source again (12/15: 43 min before the first step).
+    if receipt.exists() and output.is_file():
+        recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
+        if {key: recorded.get(key) for key in identity} == identity:
+            if recorded.get("outputSHA256") == sha256(output):
+                return output
+            raise ReplayError("The decodable copy no longer matches its record; remove it to redo")
+    broken = broken_splices(source, directory, ffprobe)
+    if codecs[0] in VIDEO_CODECS and codecs[1] in AUDIO_CODECS and not broken:
+        return source
+    expected = {
+        **identity,
         # Recorded only for a repaired splice, so earlier copies keep matching their record.
         **({"splices": broken} if broken else {}),
     }
