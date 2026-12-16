@@ -151,6 +151,40 @@ struct UserSubtitlePresetTests {
         #expect(UserSubtitlePresets.identifier(for: "  ", in: []) == "custom")
     }
 
+    @Test func aThreeDigitColourIsExpandedAndABadOneIsRefused() throws {
+        #expect(SubtitleColours.normalizedHex("#fff") == "#FFFFFF")
+        #expect(SubtitleColours.normalizedHex("abc") == "#AABBCC")
+        #expect(SubtitleColours.normalizedHex("#97d8f7") == "#97D8F7")
+        #expect(SubtitleColours.normalizedHex("red") == nil)
+        #expect(SubtitleColours.normalizedHex("#12") == nil)
+        var draft = SubtitlePresetDraft()
+        draft.top = "#fff"
+        let preset = draft.preset(id: "custom-x")
+        #expect(preset.colours.top == "#FFFFFF")
+        try preset.appliedStyle.validate()
+    }
+
+    @Test func aStoredPresetWithThreeDigitColourIsRepairedOnRead() throws {
+        let (defaults, suite) = try scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var draft = SubtitlePresetDraft()
+        draft.name = "みらいちゃ"
+        draft.top = "#fff"
+        draft.bottom = "#9099F3"
+        let legacy = SubtitlePreset(
+            id: "custom-mirai", name: draft.name, kind: .style,
+            style: SubtitlePresets.geometry(),
+            colours: SubtitleColours(
+                gradient: true, top: "#fff", bottom: "#9099F3", shadowOpacity: 0.7,
+                shadowOffsetY: 16, shadowSigma: 5.66))
+        let data = try JSONEncoder().encode([legacy])
+        defaults.set(data, forKey: UserSubtitlePresets.defaultsKey)
+        let stored = try #require(UserSubtitlePresets.presets(from: defaults).first)
+        #expect(stored.colours.top == "#FFFFFF")
+        #expect(stored.colours.bottom == "#9099F3")
+        try stored.appliedStyle.validate()
+    }
+
     @Test func aDraftCopiesAPresetAndDrawsWhatItsValuesSay() throws {
         let source = try #require(SubtitlePresets.preset("large-sunset"))
         var draft = SubtitlePresetDraft(source)

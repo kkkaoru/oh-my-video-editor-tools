@@ -32,12 +32,18 @@ struct SubtitlePresetEditor: View {
                     slider("キーライン", value: $draft.keyline, 0...3)
                     GridRow {
                         Text("配色").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            Toggle("グラデーション", isOn: $draft.gradient)
-                            TextField("上", text: $draft.top).frame(width: 88)
-                                .accessibilityLabel("文字色の上")
-                            TextField("下", text: $draft.bottom).frame(width: 88)
-                                .accessibilityLabel("文字色の下")
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Toggle("グラデーション", isOn: $draft.gradient)
+                                TextField("上", text: $draft.top).frame(width: 88)
+                                    .accessibilityLabel("文字色の上")
+                                TextField("下", text: $draft.bottom).frame(width: 88)
+                                    .accessibilityLabel("文字色の下")
+                            }
+                            if !coloursValid {
+                                Text("色は #RRGGBB で入力してください")
+                                    .font(.caption).foregroundStyle(.red)
+                            }
                         }
                     }
                     slider("影の不透明度", value: $draft.shadowOpacity, 0...1)
@@ -56,11 +62,17 @@ struct SubtitlePresetEditor: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(
                     draft.name.trimmingCharacters(in: .whitespaces).isEmpty || captions.movie == nil
+                        || !coloursValid
                 )
             }
         }
         .padding(20)
         .frame(width: 520, height: 620)
+    }
+
+    private var coloursValid: Bool {
+        SubtitleColours.normalizedHex(draft.top) != nil
+            && SubtitleColours.normalizedHex(draft.bottom) != nil
     }
 
     private func slider(

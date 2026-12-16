@@ -65,6 +65,27 @@ public struct SubtitleColours: Codable, Equatable, Sendable {
     public var shadowOpacity: Double
     public var shadowOffsetY: Double
     public var shadowSigma: Double
+
+    /// A typed `#RGB` or `#RRGGBB` colour as `#RRGGBB`; nil for anything else, because the
+    /// renderer refuses a colour that is not six hex digits (a user's `#fff` hid every caption).
+    public static func normalizedHex(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let digits = trimmed.hasPrefix("#") ? trimmed.dropFirst() : trimmed[...]
+        guard digits.count == 3 || digits.count == 6, digits.allSatisfy(\.isHexDigit) else {
+            return nil
+        }
+        let expanded = digits.count == 3 ? String(digits.flatMap { [$0, $0] }) : String(digits)
+        return "#" + expanded.uppercased()
+    }
+
+    /// These colours with any `#RGB`/bad hex repaired so the style always validates.
+    func normalized() -> SubtitleColours {
+        var copy = self
+        copy.top = Self.normalizedHex(top) ?? SubtitlePresets.sky.top
+        copy.bottom = Self.normalizedHex(bottom) ?? SubtitlePresets.sky.bottom
+        copy.shadow = Self.normalizedHex(shadow) ?? "#000000"
+        return copy
+    }
 }
 
 /// The presets registered with the viewer: style entries that carry their own colours, colour
@@ -199,7 +220,17 @@ public enum UserSubtitlePresets {
     /// The presets stored in `defaults`, oldest first.
     public static func presets(from defaults: UserDefaults = .standard) -> [SubtitlePreset] {
         guard let data = defaults.data(forKey: defaultsKey) else { return [] }
-        return (try? JSONDecoder().decode([SubtitlePreset].self, from: data)) ?? []
+        let decoded = (try? JSONDecoder().decode([SubtitlePreset].self, from: data)) ?? []
+        return decoded.map(normalized)
+    }
+
+    /// `preset` with its colours repaired, so presets saved before hex validation still draw.
+    static func normalized(_ preset: SubtitlePreset) -> SubtitlePreset {
+        let colours = preset.colours.normalized()
+        guard colours != preset.colours else { return preset }
+        return SubtitlePreset(
+            id: preset.id, name: preset.name, kind: preset.kind, style: preset.style,
+            colours: colours)
     }
 
     /// Adds `preset` unless its id is already registered, and stores the list.
@@ -208,7 +239,7 @@ public enum UserSubtitlePresets {
         guard !list.contains(where: { $0.id == preset.id }),
             !SubtitlePresets.builtin.contains(where: { $0.id == preset.id })
         else { return }
-        list.append(preset)
+        list.append(normalized(preset))
         store(list, in: defaults)
     }
 
@@ -284,13 +315,15 @@ public struct SubtitlePresetDraft: Equatable, Sendable {
 
     /// The preset these values draw right now.
     public func preset(id: String) -> SubtitlePreset {
-        SubtitlePreset(
+        let colours = SubtitleColours(
+            gradient: gradient, top: top, bottom: bottom, shadowOpacity: shadowOpacity,
+            shadowOffsetY: shadowOffsetY, shadowSigma: shadowSigma
+        ).normalized()
+        return SubtitlePreset(
             id: id, name: name, kind: .style,
             style: SubtitlePresets.geometry(
                 fontSize: fontSize, keyline: keyline, whiteBorder: whiteBorder, rim: rim),
-            colours: SubtitleColours(
-                gradient: gradient, top: top, bottom: bottom, shadowOpacity: shadowOpacity,
-                shadowOffsetY: shadowOffsetY, shadowSigma: shadowSigma))
+            colours: colours)
     }
 }
 
@@ -309,11 +342,46 @@ public struct SubtitlePresetSelection: Codable, Equatable, Sendable {
     public let colours: SubtitleColours
 
     public init(_ preset: SubtitlePreset) {
+        let fixed = preset.colours.normalized()
+        let applied = SubtitlePreset(
+            id: preset.id, name: preset.name, kind: preset.kind, style: preset.style,
+            colours: fixed).appliedStyle
         version = Self.version
         self.preset = preset.id
         name = preset.name
-        style = preset.appliedStyle
-        colours = preset.colours
+        style = applied
+        colours = fixed
+    }
+
+    private init(
+        version: Int, preset: String, name: String, style: MotionCaptionStyle,
+        colours: SubtitleColours
+    ) {
+        self.version = version
+        self.preset = preset
+        self.name = name
+        self.style = style
+        self.colours = colours
+    }
+
+    /// This selection with any `#RGB`/bad colour repaired, so a file saved by an older viewer
+    /// still draws instead of hiding every caption.
+    func normalized() -> SubtitlePresetSelection {
+        let fixed = colours.normalized()
+        let repaired = MotionCaptionStyle(
+            fontName: style.fontName, fontSize: style.fontSize, faceGrow: style.faceGrow,
+            keyline: style.keyline, whiteBorder: style.whiteBorder, rim: style.rim,
+            shadowOpacity: style.shadowOpacity, shadowOffsetY: style.shadowOffsetY,
+            shadowSigma: style.shadowSigma,
+            gradientTop: SubtitleColours.normalizedHex(style.gradientTop) ?? fixed.top,
+            gradientBottom: SubtitleColours.normalizedHex(style.gradientBottom) ?? fixed.bottom,
+            topLocation: style.topLocation, bottomLocation: style.bottomLocation,
+            outputGamma: style.outputGamma,
+            whiteBorderColor: style.whiteBorderColor.flatMap(SubtitleColours.normalizedHex),
+            rimColor: style.rimColor.flatMap(SubtitleColours.normalizedHex))
+        guard fixed != colours || repaired != style else { return self }
+        return SubtitlePresetSelection(
+            version: version, preset: preset, name: name, style: repaired, colours: fixed)
     }
 
     /// The registered preset this selection names, nil when the catalog no longer has it.
@@ -352,7 +420,7 @@ public enum SubtitlePresetStore {
         guard selection.version == SubtitlePresetSelection.version else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return selection
+        return selection.normalized()
     }
 
     /// Stores `selection` beside `movie`, atomically, so a half-written file is never read.
