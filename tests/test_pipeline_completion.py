@@ -223,6 +223,15 @@ def test_a_carry_takes_off_only_what_the_caption_before_ended_with(tmp_path: Pat
     assert completion.overlap("クソ", "あいう") == 0
 
 
+def test_a_short_utterance_after_a_gap_keeps_its_frame_boundary(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    # 1.5067 s is frame 45.2: ceil puts the next cue at frame 46, 16 frames after the last
+    # (outside CHAIN_GAP); round put it at 45 and dropped the real "うん" as a re-emission.
+    rows = [cue("うんふふ", 0.0, 1.0), cue("うん", 1.5066666666666666, 2.0)]
+    path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
+    assert completion.transcript(path) == [("うんふふ", 0, 30), ("うん", 46, 60)]
+
+
 def test_a_word_split_by_a_cut_is_one_caption_in_the_srt(tmp_path: Path) -> None:
     path = tmp_path / "placement.json"
     rows = [cue("合", 0, 1), cue("わない配信は", 1, 2), cue("合", 3, 4), cue("わない", 6, 7)]
@@ -585,6 +594,25 @@ def test_an_edit_is_keyed_to_its_page_by_words_when_the_frames_moved() -> None:
         "1\n00:00:01,000 --> 00:00:02,000\nカシミラ\n"
         "\n2\n00:00:02,000 --> 00:00:03,000\nやることがあった\n"
     )
+
+
+def test_an_edit_for_other_words_at_the_same_start_frame_does_not_apply() -> None:
+    plan: dict[str, object] = {
+        "titles": [title("エンジンをかけようと", 329, 362), title("していたところを", 362, 390)]
+    }
+    edits = [
+        {
+            "startFrame": 329,
+            "text": "エンジンを\nかけようとして",
+            "parts": [
+                {"text": "エンジンを", "startFrame": 329, "endFrame": 345},
+                {"text": "かけようとして", "startFrame": 345, "endFrame": 371},
+            ],
+        }
+    ]
+    srt = completion.plan_srt(plan, edits)
+    assert "エンジンをかけようと" in srt
+    assert "かけようとして" not in srt
 
 
 def test_a_new_revision_carries_the_corrections_beside_its_movie_and_into_its_srt(

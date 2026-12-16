@@ -26,9 +26,9 @@ Receipts are local evidence, not attestations; ``qualityApproved`` stays false.
 """
 
 import argparse
-import difflib
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -90,8 +90,11 @@ def chains(candidate: Path) -> list[tuple[str, int, int, str]]:
         cue = record(item["cue"])
         text = strip_full_stops(str(cue["text"]))
         flat = text.replace("\n", "")
-        start = round(float(str(cue["start"])) * RATE)
-        end = round(float(str(cue["end"])) * RATE)
+        # Paging starts a stage on the first frame at or after its anchor (math.ceil, as in
+        # caption_native_paging); rounding here can shrink a gap across CHAIN_GAP by one frame
+        # and drop a real short utterance that repeats the previous page's start.
+        start = math.ceil(float(str(cue["start"])) * RATE)
+        end = math.ceil(float(str(cue["end"])) * RATE)
         x, y = float(str(item["x"])), float(str(item["y"]))
         if shown:
             last = shown[-1]
@@ -163,9 +166,19 @@ def records(value: object) -> list[dict[str, object]]:
 
 def saved_edits(movie: Path) -> list[dict[str, object]]:
     """The saved caption edits for this delivery: its own, else the newest earlier revision's."""
-    beside = movie.with_name(f"{movie.stem}{EDITS_SUFFIX}")
-    earlier = beside if beside.is_file() else earlier_edits(movie)
+    earlier = saved_edits_file(movie)
     return records(read(earlier).get("titles")) if earlier is not None else []
+
+
+def saved_added(movie: Path) -> list[dict[str, object]]:
+    """The pieces the saved caption edits add beside ``movie``: the Viewer draws them too."""
+    earlier = saved_edits_file(movie)
+    return records(read(earlier).get("added")) if earlier is not None else []
+
+
+def saved_edits_file(movie: Path) -> Path | None:
+    beside = movie.with_name(f"{movie.stem}{EDITS_SUFFIX}")
+    return beside if beside.is_file() else earlier_edits(movie)
 
 
 def earlier_edits(movie: Path) -> Path | None:
@@ -204,11 +217,16 @@ def carried_edits(movie: Path, plan: dict[str, object]) -> list[dict[str, object
     return records(moved.get("titles"))
 
 
-def plan_srt(plan: dict[str, object], edits: Sequence[dict[str, object]]) -> str:
+def plan_srt(
+    plan: dict[str, object],
+    edits: Sequence[dict[str, object]],
+    added: Sequence[dict[str, object]] = (),
+) -> str:
     """The SRT of the captions a viewer draws from ``plan``: one block per page, edits applied.
 
     Keyed by the page's start frame, then by its words: an edit names the page it corrected.
-    A page split into parts draws those parts; a removed page is left out.
+    A page split into parts draws those parts; a removed page is left out; a piece the viewer
+    added (``added``) is drawn beside the pages, so it has its cue too.
     """
     pages = [
         (str(title.get("text", "")), caption_plan.integer(title["startFrame"], "startFrame"),
@@ -217,15 +235,24 @@ def plan_srt(plan: dict[str, object], edits: Sequence[dict[str, object]]) -> str
     ]  # fmt: skip
     for edit in edits:
         frame = edit.get("startFrame")
-        hit = next((index for index, (_, start, _) in enumerate(pages) if start == frame), None)
+        said = caption_edits.keyed(edit.get("text", ""))
+        hit = next(
+            (
+                index
+                for index, (text, start, _) in enumerate(pages)
+                if start == frame and caption_edits.keyed(text) == said
+            ),
+            None,
+        )
         if hit is None:
-            said = caption_edits.keyed(edit.get("text", ""))
-            scores = sorted(
-                ((difflib.SequenceMatcher(None, said, caption_edits.keyed(text)).ratio(), index)
-                 for index, (text, _, _) in enumerate(pages)),
-                key=lambda item: -item[0],
-            )  # fmt: skip
-            hit = scores[0][1] if scores and scores[0][0] >= caption_edits.THRESHOLD else None
+            hit = next(
+                (
+                    index
+                    for index, (text, _, _) in enumerate(pages)
+                    if said and caption_edits.keyed(text) == said
+                ),
+                None,
+            )
         if hit is None:
             continue
         text, start, end = pages[hit]
@@ -238,13 +265,21 @@ def plan_srt(plan: dict[str, object], edits: Sequence[dict[str, object]]) -> str
             pages[hit] = (str(edit["newText"]), start, end)
         else:
             pages[hit] = (text, start, end)
-    return srt([page for page in pages if page[0]])
+    for piece in added:
+        pages.append(
+            (
+                str(piece.get("text", "")),
+                caption_plan.integer(piece["startFrame"], "startFrame"),
+                caption_plan.integer(piece["endFrame"], "endFrame"),
+            )
+        )
+    return srt([page for page in sorted(pages, key=lambda page: page[1]) if page[0]])
 
 
 def write_sidecar(movie: Path, plan: dict[str, object], edits: Sequence[dict[str, object]]) -> Path:
     """Write the drawn captions' SRT beside ``movie`` and pin it in the revision's evidence."""
     sidecar = movie.with_suffix(".srt")
-    sidecar.write_text(plan_srt(plan, edits), encoding="utf-8")
+    sidecar.write_text(plan_srt(plan, edits, saved_added(movie)), encoding="utf-8")
     index = movie.parent.parent / "metadata" / INDEX_NAME
     if index.is_file():
         value = read(index)
@@ -259,7 +294,7 @@ def drawn_srt(movie: Path, captions: Sequence[tuple[str, int, int]]) -> str:
     if path.is_file():
         plan = read(path)
         if plan.get("burned") is False and records(plan.get("titles")):
-            return plan_srt(plan, saved_edits(movie))
+            return plan_srt(plan, saved_edits(movie), saved_added(movie))
     return srt(captions)
 
 

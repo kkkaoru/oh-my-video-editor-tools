@@ -164,7 +164,7 @@ def refresh_sidecar(movie: Path) -> None:
         return
     edits = pipeline_completion.saved_edits(movie)
     sidecar = movie.with_suffix(".srt")
-    drawn = pipeline_completion.plan_srt(plan, edits)
+    drawn = pipeline_completion.plan_srt(plan, edits, pipeline_completion.saved_added(movie))
     if sidecar.is_file() and sidecar.read_text(encoding="utf-8") == drawn:
         return
     pipeline_completion.write_sidecar(movie, plan, edits)
