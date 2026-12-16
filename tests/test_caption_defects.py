@@ -54,6 +54,26 @@ def test_a_piece_that_covers_what_it_replaced_leaves_no_hole() -> None:
     assert [title["text"] for title in applied(plan, edits)] == ["見て！かわいい！"]
 
 
+def test_an_edit_for_other_words_at_the_same_start_frame_is_not_applied() -> None:
+    plan = plan_of((10, 20, "エンジンをかけようと"), (20, 30, "していたところを"))
+    edits = {
+        "titles": [
+            {
+                "startFrame": 10,
+                "text": "エンジンを\nかけようとして",
+                "parts": [
+                    {"text": "エンジンを", "startFrame": 10, "endFrame": 15},
+                    {"text": "かけようとして", "startFrame": 15, "endFrame": 21},
+                ],
+            }
+        ]
+    }
+    assert [one["text"] for one in applied(plan, edits)] == [
+        "エンジンをかけようと",
+        "していたところを",
+    ]
+
+
 def test_two_captions_on_screen_at_once_are_named() -> None:
     found = overlaps(titles_of((10, 30, "あ"), (20, 40, "い")))
     assert [(one.kind, one.start, one.end) for one in found] == [("overlap", 20, 30)]

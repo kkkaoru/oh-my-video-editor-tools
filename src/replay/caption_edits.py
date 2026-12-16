@@ -117,6 +117,12 @@ def spread_edits(
     if window is None:
         return None
     if edit.get("removed"):
+        # A removal only drops the words that opened the page the viewer removed: a re-page that
+        # merged other speech into it keeps them, so no word the viewer kept is deleted.
+        said_key = folded(str(edit.get("text", "")))
+        joined = "".join(folded(title.get("text", "")) for title in window)
+        if not said_key or not joined.startswith(said_key):
+            return None
         return [keyed_edit({"removed": True}, title) for title in window]
     said, new = str(edit.get("text", "")), edit.get("newText")
     if not isinstance(new, str) or not new:
@@ -144,8 +150,8 @@ def spread_window(said: str, titles: Sequence[Any], threshold: float) -> list[An
     best: tuple[tuple[float, int], int, int] | None = None
     ties = 0
     for start in range(len(titles)):
-        joined = keys[start]
-        for end in range(start + 1, min(start + MAX_WINDOW, len(titles))):
+        joined = ""
+        for end in range(start, min(start + MAX_WINDOW, len(titles))):
             joined += keys[end]
             matched = sum(
                 block.size

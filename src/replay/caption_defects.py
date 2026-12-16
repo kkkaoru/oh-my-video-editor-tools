@@ -59,7 +59,7 @@ def applied(plan: dict[str, Any], edits: dict[str, Any]) -> list[dict[str, Any]]
             (
                 span
                 for span, title in shown.items()
-                if span[0] == start or (span[1] > start and keyed(title["text"]) == said)
+                if keyed(title["text"]) == said and (span[0] == start or span[1] > start)
             ),
             None,
         )
