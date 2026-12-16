@@ -94,7 +94,7 @@ here (a different engine, a browser-only concern), and a row marked **open** is 
 | `create/CreatePage`, `SongBlock`, `TakeRow`, `TakeMenu`, `SessionPanel`, `StylePeek` | the editor + inspector |
 | `create/NotesWorkspace` | piano roll, 譜面, 歌詞で見る, ABC |
 | `ace-music/*`, `ace-step/*`, `yue2/*`, `stable-audio/*` forms | one song form, one engine picker (t2) |
-| `yue2/MelodyCheck` | **not applicable** (YuE2 absent) |
+| `yue2/MelodyCheck` | YuE2 backend with score-plan choice (`yueCot`: full, melody, off) in the inspector (t80) |
 | `editor/EditorPage`, `ProjectsListPage` | `EditorView`, `ProjectListView` |
 | `library/*` | search, favourites, collections, tags, trash, cards, paging, preview, take compare, download formats, reuse, bulk title/cover (t3, t15, t23, t43, t46, t56, t57, t61, t67) |
 | `models/ModelsPage`, `AssistantSection`, `GeneralSection` | `ModelsView` (t20, t21, t39) |

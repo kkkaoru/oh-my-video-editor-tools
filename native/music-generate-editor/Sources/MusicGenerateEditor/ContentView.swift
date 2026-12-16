@@ -387,6 +387,17 @@ struct ProjectListView: View {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
             }
             .buttonStyle(.borderless)
+            .help(Loc.t("Play this song"))
+            .accessibilityLabel(Loc.t("Play this song"))
+            Button {
+                player.stop()
+            } label: {
+                Image(systemName: "stop.fill")
+            }
+            .buttonStyle(.borderless)
+            .disabled(!player.isPlaying)
+            .help(Loc.t("Stop the library playback and go back to the start"))
+            .accessibilityLabel(Loc.t("Stop the library playback and go back to the start"))
             Text(song?.title ?? "")
                 .font(.caption)
                 .lineLimit(1)

@@ -70,11 +70,21 @@ public struct RuntimePaths: Sendable {
         overrideFile.deletingLastPathComponent().appending(path: "hf-token.txt")
     }
 
-    private static var overrideFile: URL {
-        let base =
-            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    /// Test seam: redirects the per-user support files so tests never touch the real ones.
+    nonisolated(unsafe) static var supportDirectoryOverride: URL?
+
+    static func supportBase(_ first: URL?) -> URL {
+        first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appending(
                 path: "Library/Application Support")
+    }
+
+    private static var overrideFile: URL {
+        let base =
+            supportDirectoryOverride
+            ?? supportBase(
+                FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                    .first)
         return base.appending(path: "MusicGenerateEditor/runtime-path.txt")
     }
 
@@ -106,6 +116,19 @@ public struct RuntimePaths: Sendable {
     public var drafter: URL { models.appending(path: "drafter", directoryHint: .isDirectory) }
     public var dit: URL { models.appending(path: "dit", directoryHint: .isDirectory) }
     public var decoder: URL { models.appending(path: "decoder", directoryHint: .isDirectory) }
+    /// YuE2-3B's weights and its VAE, as the `yue2` package expects them.
+    public var yue2Model: URL {
+        models.appending(path: "YuE2-3B", directoryHint: .isDirectory)
+    }
+    public var yue2Vae: URL {
+        models.appending(path: "YuE2-Vae", directoryHint: .isDirectory)
+    }
+    /// Magenta RealTime's home: `MAGENTA_HOME` points here and the package keeps
+    /// `magenta-rt-v3/{models,resources,checkpoints,outputs}` under it.
+    public var magentaHome: URL { models }
+    public var magentaRoot: URL {
+        models.appending(path: "magenta-rt-v3", directoryHint: .isDirectory)
+    }
     /// MuScriptor's own weights, if they were fetched; otherwise the engine downloads its default
     /// `medium` checkpoint on first use.
     public var muscriptorWeights: URL { models.appending(path: "muscriptor/model.safetensors") }
@@ -125,10 +148,14 @@ public struct RuntimePaths: Sendable {
         if !FileManager.default.isExecutableFile(atPath: python.path) { missing.append("venv") }
         let requirements = backend.requirements
         if !hasModule(requirements.module) { missing.append("\(requirements.module) package") }
-        for name in requirements.models {
-            let folder = models.appending(path: name, directoryHint: .isDirectory)
-            if !FileManager.default.fileExists(atPath: folder.appending(path: "config.json").path) {
-                missing.append("models/\(name)")
+        for model in requirements.models {
+            let marker =
+                backend == .magentaRealTime || backend == .magentaRealTime3
+                ? magentaRoot.appending(path: model.name).appending(path: model.marker)
+                : models.appending(path: model.name, directoryHint: .isDirectory)
+                    .appending(path: model.marker)
+            if !FileManager.default.fileExists(atPath: marker.path) {
+                missing.append("models/\(model.name)")
             }
         }
         return BackendStatus(backend: backend, missing: missing)

@@ -94,6 +94,7 @@ struct MidiPanelView: View {
             playing = nil
             return
         }
+        model.pausePlayback(except: .part)
         preview.score = score.restricted(to: [track.id])
         preview.rewind()
         preview.play()

@@ -58,11 +58,13 @@ public actor SongBuilder {
         let captionText = caption.isEmpty ? "Instrumental" : caption
         note("quality: \(settings.quality.label) (\(settings.quality.bits)-bit)")
 
-        // A MIDI score, or "sing these notes", is handed to ACE as the score to sing instead of a
-        // caption it invents from. With no words to sing the vocal part is left out, so the engine
-        // plays the score rather than laying a wordless vocalise over it.
+        // A MIDI score, or "sing these notes", is handed to the engine as the score to sing
+        // instead of a caption it invents from. With no words to sing the vocal part is left out,
+        // so the engine plays the score rather than laying a wordless vocalise over it.
+        // Magenta RealTime has no score input, so it is skipped there.
         var cover: URL?
-        if settings.source == .midi || settings.singNotes, !project.score.tracks.isEmpty {
+        let takesScore = settings.backend != .magentaRealTime && settings.backend != .magentaRealTime3
+        if takesScore, settings.source == .midi || settings.singNotes, !project.score.tracks.isEmpty {
             let wordless = NotesDrift.comparedLines(project.lyrics).isEmpty
             let score = wordless ? project.score.silencingVocal() : project.score
             let url = bundle.appending(path: "cover.abc")
@@ -70,8 +72,14 @@ public actor SongBuilder {
                 .write(to: url, atomically: true, encoding: .utf8)
             cover = url
             note(
-                "score: \(score.noteCount) notes handed to ACE"
+                "score: \(score.noteCount) notes handed to \(settings.backend.label)"
                     + (wordless ? ", vocal part left out (no words)" : ""))
+        }
+        let recording =
+            settings.source == .audio && settings.backend == .magentaRealTime3
+            ? project.sourceAudio.map { bundle.appending(path: $0) } : nil
+        if settings.backend == .magentaRealTime3, recording == nil {
+            note("audio: Magenta RealTime 3 continues on its own without a recording")
         }
 
         var parts: [AVAudioPCMBuffer] = []
@@ -89,6 +97,9 @@ public actor SongBuilder {
                 bits: settings.quality.bits,
                 steps: settings.steps,
                 cfgScale: settings.cfgScale,
+                yueCot: settings.yueCot.rawValue,
+                magentaRole: settings.magentaRole?.rawValue,
+                inputAudio: recording,
                 backend: settings.backend,
                 log: log
             )

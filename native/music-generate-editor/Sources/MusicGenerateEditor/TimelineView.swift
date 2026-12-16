@@ -78,7 +78,8 @@ struct TimelineView: View {
                 Image(systemName: model.timelinePlayer.isPlaying ? "pause.fill" : "play.fill")
             }
             .buttonStyle(.borderless)
-            .help("Play the mix")
+            .help(Loc.t("Play the mix"))
+            .accessibilityLabel(Loc.t("Play the mix"))
             .keyboardShortcut(.space, modifiers: [.option])
 
             Button {
@@ -87,6 +88,8 @@ struct TimelineView: View {
                 Image(systemName: "backward.end.fill")
             }
             .buttonStyle(.borderless)
+            .help(Loc.t("Back to the start of the mix"))
+            .accessibilityLabel(Loc.t("Back to the start of the mix"))
 
             Button {
                 model.timelinePlayer.stop()
@@ -95,6 +98,7 @@ struct TimelineView: View {
             }
             .buttonStyle(.borderless)
             .help(Loc.t("Stop the mix and go back to the start"))
+            .accessibilityLabel(Loc.t("Stop the mix and go back to the start"))
 
             Text(model.timelinePlayer.timeText)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))

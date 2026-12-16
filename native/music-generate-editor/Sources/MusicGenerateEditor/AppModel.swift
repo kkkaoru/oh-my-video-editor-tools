@@ -78,7 +78,7 @@ public final class AppModel {
 
     /// Only one thing is heard at a time: starting a transport silences the others, so the editor
     /// and the library can never play two songs over each other.
-    public enum Transport { case score, timeline, library }
+    public enum Transport { case score, timeline, library, part }
 
     public func pausePlayback(except keep: Transport) {
         if keep != .score { player.pause() }

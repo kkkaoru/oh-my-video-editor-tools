@@ -462,6 +462,11 @@ public enum Loc {
         "Stop": "停止",
         "Stop the score and go back to the start": "譜面の再生を止めて先頭へ戻る",
         "Stop the mix and go back to the start": "ミックスの再生を止めて先頭へ戻る",
+        "Play or pause the score": "譜面を再生／一時停止",
+        "Back to the start": "先頭へ戻る",
+        "Back to the start of the mix": "ミックスの先頭へ戻る",
+        "Stop the library playback and go back to the start": "一覧の再生を止めて先頭へ戻る",
+        "Play this song": "この曲を再生",
 
         // What a failed generation says
         "The engine is not installed": "エンジンが入っていません",
@@ -516,5 +521,22 @@ public enum Loc {
             "どの曲にも効く設定で、エンジンが終わった直後に描きます。",
         "Style tags are read in English: a tag in another script may not reach the engine as meant.":
             "スタイルのタグは英語で読みます。別の文字で書いたタグは、意図どおりに伝わらないことがあります。",
+        // YuE2 and Magenta RealTime
+        "Magenta RealTime 2": "Magenta RealTime 2",
+        "Magenta RealTime 3": "Magenta RealTime 3",
+        "Score plan": "譜面の計画",
+        "Full score": "譜面全体",
+        "Melody only": "メロディのみ",
+        "No score": "譜面なし",
+        "Writes chords and melody first, then sings it": "先にコードとメロディを書き、そのあと歌います",
+        "Writes the melody first, without chord symbols": "コード記号なしで先にメロディを書きます",
+        "Skips the score and writes the audio straight away": "譜面を書かず、すぐに音を書きます",
+        "Part to add": "加えるパート",
+        "Follow the recording": "録音に合わせる",
+        "Bass": "ベース",
+        "Drums": "ドラム",
+        "Other": "その他",
+        "Audio to audio: keeps the recording's timing and adds the chosen part, or follows it when no part is chosen.":
+            "音声から音声へ：録音のタイミングを保って選んだパートを加えます。パートを選ばなければ録音に合わせます。",
     ]
 }

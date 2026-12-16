@@ -383,7 +383,8 @@ struct EditorView: View {
                 Image(systemName: model.player.isPlaying ? "pause.fill" : "play.fill")
             }
             .buttonStyle(.borderless)
-            .help("Play or pause the score")
+            .help(Loc.t("Play or pause the score"))
+            .accessibilityLabel(Loc.t("Play or pause the score"))
             .keyboardShortcut(.space, modifiers: [])
 
             Button {
@@ -392,7 +393,8 @@ struct EditorView: View {
                 Image(systemName: "backward.end.fill")
             }
             .buttonStyle(.borderless)
-            .help("Back to the start")
+            .help(Loc.t("Back to the start"))
+            .accessibilityLabel(Loc.t("Back to the start"))
 
             Button {
                 model.player.stop()
@@ -401,6 +403,7 @@ struct EditorView: View {
             }
             .buttonStyle(.borderless)
             .help(Loc.t("Stop the score and go back to the start"))
+            .accessibilityLabel(Loc.t("Stop the score and go back to the start"))
 
             Text(model.player.timeText)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -863,6 +866,31 @@ struct GenerationInspector: View {
                 )
                 .font(.caption)
                 .foregroundStyle(A11y.secondary)
+                if project.settings.backend == .yue2 {
+                    Picker(Loc.t("Score plan"), selection: yueCotBinding) {
+                        ForEach(YueCotMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    Text(yueCotBinding.wrappedValue.detail)
+                        .font(.caption)
+                        .foregroundStyle(A11y.secondary)
+                }
+                if project.settings.backend == .magentaRealTime3 {
+                    Picker(Loc.t("Part to add"), selection: magentaRoleBinding) {
+                        Text(Loc.t("Follow the recording")).tag(MagentaRole?.none)
+                        ForEach(MagentaRole.allCases) { role in
+                            Text(role.label).tag(MagentaRole?.some(role))
+                        }
+                    }
+                    Text(
+                        Loc.t(
+                            "Audio to audio: keeps the recording's timing and adds the chosen part, or follows it when no part is chosen."
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(A11y.secondary)
+                }
             }
 
             Section(Loc.t("Source")) {
@@ -1626,6 +1654,20 @@ struct GenerationInspector: View {
         Binding(
             get: { model.project?.settings.singNotes ?? project.settings.singNotes },
             set: { value in model.updateSettings { $0.singNotes = value } }
+        )
+    }
+
+    private var yueCotBinding: Binding<YueCotMode> {
+        Binding(
+            get: { model.project?.settings.yueCot ?? project.settings.yueCot },
+            set: { value in model.updateSettings { $0.yueCot = value } }
+        )
+    }
+
+    private var magentaRoleBinding: Binding<MagentaRole?> {
+        Binding(
+            get: { model.project?.settings.magentaRole ?? project.settings.magentaRole },
+            set: { value in model.updateSettings { $0.magentaRole = value } }
         )
     }
 

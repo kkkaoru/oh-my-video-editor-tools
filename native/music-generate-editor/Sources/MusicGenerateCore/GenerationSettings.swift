@@ -82,6 +82,48 @@ public enum Quality: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How much of the score YuE2 plans before it writes the audio.
+public enum YueCotMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case full
+    case melody
+    case off
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .full: Loc.t("Full score")
+        case .melody: Loc.t("Melody only")
+        case .off: Loc.t("No score")
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .full: Loc.t("Writes chords and melody first, then sings it")
+        case .melody: Loc.t("Writes the melody first, without chord symbols")
+        case .off: Loc.t("Skips the score and writes the audio straight away")
+        }
+    }
+}
+
+/// Which part Magenta RealTime 3 adds to the recording it is given.
+public enum MagentaRole: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bass
+    case drums
+    case other
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .bass: Loc.t("Bass")
+        case .drums: Loc.t("Drums")
+        case .other: Loc.t("Other")
+        }
+    }
+}
+
 /// How the next generation should be made. Every field is editable in the song's inspector and
 /// saved with the project, so reopening a song restores exactly how it was produced.
 public struct GenerationSettings: Codable, Hashable, Sendable {
@@ -117,6 +159,10 @@ public struct GenerationSettings: Codable, Hashable, Sendable {
     public var cfgScale: Double?
     /// Hand the song's own score to the engine whatever the source is, so it sings these notes.
     public var singNotes: Bool
+    /// How much of the score YuE2 plans first.
+    public var yueCot: YueCotMode
+    /// Which role Magenta RealTime 3 adds when it is given a recording.
+    public var magentaRole: MagentaRole?
 
     public init(
         source: GenerationSource = .text,
@@ -135,7 +181,9 @@ public struct GenerationSettings: Codable, Hashable, Sendable {
         quality: Quality = .normal,
         steps: Int? = nil,
         cfgScale: Double? = nil,
-        singNotes: Bool = false
+        singNotes: Bool = false,
+        yueCot: YueCotMode = .full,
+        magentaRole: MagentaRole? = nil
     ) {
         self.source = source
         self.backend = backend
@@ -154,6 +202,8 @@ public struct GenerationSettings: Codable, Hashable, Sendable {
         self.steps = steps
         self.cfgScale = cfgScale
         self.singNotes = singNotes
+        self.yueCot = yueCot
+        self.magentaRole = magentaRole
     }
 
     /// The length in seconds for a score at `tempo`, so a bar count stays on the beat. `beatsPerBar`
@@ -170,7 +220,7 @@ public struct GenerationSettings: Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case source, backend, inputFile, seconds, bars, loop, segments
         case placement, repeatToSource, crossfade, takes, transcribeAfter, keyScale, quality
-        case steps, cfgScale, singNotes
+        case steps, cfgScale, singNotes, yueCot, magentaRole
     }
 
     /// A project saved before backends were selectable still opens on ACE Music V1 Flash.
@@ -194,5 +244,7 @@ public struct GenerationSettings: Codable, Hashable, Sendable {
         steps = try values.decodeIfPresent(Int.self, forKey: .steps)
         cfgScale = try values.decodeIfPresent(Double.self, forKey: .cfgScale)
         singNotes = try values.decodeIfPresent(Bool.self, forKey: .singNotes) ?? false
+        yueCot = try values.decodeIfPresent(YueCotMode.self, forKey: .yueCot) ?? .full
+        magentaRole = try values.decodeIfPresent(MagentaRole.self, forKey: .magentaRole)
     }
 }

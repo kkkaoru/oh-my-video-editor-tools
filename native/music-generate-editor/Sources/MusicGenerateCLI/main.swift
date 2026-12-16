@@ -4,15 +4,16 @@ import MusicGenerateCore
 /// Headless entry point for the same work the app does, so a generation, an ABC export or an
 /// input analysis can be run and recorded without driving the UI.
 ///
-///   MusicGenerateCLI build  <bundle-dir>     reads project.json there and writes audio.wav
+///   MusicGenerateCLI build  <bundle-dir> [--backend NAME] [--cot MODE] [--role ROLE]
 ///   MusicGenerateCLI abc    <in.mid> <out.abc>
 ///   MusicGenerateCLI analyze <image-or-audio>
 ///   MusicGenerateCLI export  <in.json> <out.mid>
 let arguments = Array(CommandLine.arguments.dropFirst())
 let usage = """
     usage: MusicGenerateCLI <command>
-      build   <bundle-dir>            generate the song that bundle's project.json describes
-      abc     <in.mid> <out.abc>      write an ABC score ACE can sing
+      build   <bundle-dir> [--backend NAME] [--cot MODE] [--role ROLE]
+                                      generate the song that bundle's project.json describes
+      abc     <in.mid> <out.abc>      write an ABC score the engine can sing
       export  <project.json> <out.mid> write the project's score as a Standard MIDI File
       analyze <image-or-audio>        describe what the model will hear or see
     """
@@ -41,9 +42,31 @@ case "build":
     {
         project.score = score
     }
+    // Headless runs can pick the engine and its dials without rewriting project.json.
+    var index = 2
+    while index + 1 < arguments.count {
+        let value = arguments[index + 1]
+        switch arguments[index] {
+        case "--backend":
+            guard let backend = GenerationBackend(rawValue: value) else {
+                fail("unknown backend: \(value)")
+            }
+            project.settings.backend = backend
+        case "--cot":
+            guard let cot = YueCotMode(rawValue: value) else { fail("unknown cot mode: \(value)") }
+            project.settings.yueCot = cot
+        case "--role":
+            guard let role = MagentaRole(rawValue: value) else { fail("unknown role: \(value)") }
+            project.settings.magentaRole = role
+        default:
+            fail(usage)
+        }
+        index += 2
+    }
     let paths = RuntimePaths()
-    guard paths.missingPieces.isEmpty else {
-        fail("runtime incomplete: \(paths.missingPieces.joined(separator: ", "))")
+    let missing = paths.status(of: project.settings.backend).missing
+    guard missing.isEmpty else {
+        fail("runtime incomplete: \(missing.joined(separator: ", "))")
     }
     let builder = SongBuilder(runner: EngineRunner(paths: paths))
     let outcome: SongBuilder.Outcome

@@ -40,6 +40,9 @@ public actor EngineRunner {
         bits: Int = 8,
         steps: Int? = nil,
         cfgScale: Double? = nil,
+        yueCot: String? = nil,
+        magentaRole: String? = nil,
+        inputAudio: URL? = nil,
         backend: GenerationBackend = .aceMusicFlash,
         log: @escaping @Sendable (String) -> Void
     ) async throws -> URL {
@@ -51,13 +54,43 @@ public actor EngineRunner {
                     "\(backend.label) is not installed here: \(status.missing.joined(separator: ", "))"
             )
         }
-        guard backend == .aceMusicFlash else {
+        let work = destination.appending(path: "generation", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        switch backend {
+        case .aceMusicFlash:
+            return try await generateACE(
+                caption: caption, lyrics: lyrics, duration: duration, seed: seed, work: work,
+                score: score, wholeSong: wholeSong, bits: bits, steps: steps, cfgScale: cfgScale,
+                log: log)
+        case .yue2:
+            return try await generateYuE2(
+                caption: caption, lyrics: lyrics, seed: seed, work: work, score: score,
+                cfgScale: cfgScale, cot: yueCot ?? "full", log: log)
+        case .magentaRealTime, .magentaRealTime3:
+            return try await generateMagenta(
+                caption: caption, duration: duration, work: work, bits: bits,
+                role: magentaRole, inputAudio: inputAudio, isA2A: backend == .magentaRealTime3,
+                log: log)
+        case .aceStep, .stableAudio3:
             throw Failure(
                 stage: "generation",
                 message: "\(backend.label) has no runner in this app yet")
         }
-        let work = destination.appending(path: "generation", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    }
+
+    private func generateACE(
+        caption: String,
+        lyrics: String,
+        duration: Double?,
+        seed: Int?,
+        work: URL,
+        score: URL?,
+        wholeSong: Bool,
+        bits: Int,
+        steps: Int?,
+        cfgScale: Double?,
+        log: @escaping @Sendable (String) -> Void
+    ) async throws -> URL {
         // The width is a folder, so a width that is not installed would fail the run; take the
         // nearest installed one and say so instead of letting the engine die on a missing path.
         let installed = paths.installedLanguageModelWidths
@@ -91,6 +124,94 @@ public actor EngineRunner {
                 stage: "generation", message: "no music.wav was written under \(work.path)")
         }
         return produced
+    }
+
+    /// YuE2 plans an ABC score from style and lyrics, then renders it. Its CLI reads the lyrics
+    /// from a file and writes `audio.flac` under `<output>/<id>`.
+    private func generateYuE2(
+        caption: String,
+        lyrics: String,
+        seed: Int?,
+        work: URL,
+        score: URL?,
+        cfgScale: Double?,
+        cot: String,
+        log: @escaping @Sendable (String) -> Void
+    ) async throws -> URL {
+        let take = "take-\(UUID().uuidString.prefix(8))"
+        let lyricsURL = work.appending(path: "\(take).lyrics.txt")
+        try lyrics.write(to: lyricsURL, atomically: true, encoding: .utf8)
+        let mode = score != nil && cot == "off" ? "melody" : cot
+        if score != nil && cot == "off" {
+            log("yue2: a handed score needs a planned melody, so cot is melody instead of off")
+        }
+        var arguments = [
+            "-m", "yue2.cli", "generate",
+            "--model", paths.yue2Model.path,
+            "--vae", paths.yue2Vae.path,
+            "--output", work.path,
+            "--id", take,
+            "--style", caption,
+            "--lyrics-file", lyricsURL.path,
+            "--cot", mode,
+            "--quiet",
+        ]
+        if let score { arguments += ["--abc-file", score.path] }
+        if let seed { arguments += ["--seed", String(seed)] }
+        if let cfgScale { arguments += ["--cfg-scale", String(cfgScale)] }
+        try await run(
+            arguments, stage: "generation", environment: ["YUE2_KIT": paths.runtimeRoot.path],
+            log: log)
+        let produced = work.appending(path: take).appending(path: "audio.flac")
+        guard FileManager.default.fileExists(atPath: produced.path) else {
+            throw Failure(
+                stage: "generation", message: "no audio.flac was written under \(work.path)")
+        }
+        return produced
+    }
+
+    /// Magenta RealTime renders with MLX; the third model is audio-to-audio and takes the
+    /// recording plus an optional role (bass, drums, other).
+    private func generateMagenta(
+        caption: String,
+        duration: Double?,
+        work: URL,
+        bits: Int,
+        role: String?,
+        inputAudio: URL?,
+        isA2A: Bool,
+        log: @escaping @Sendable (String) -> Void
+    ) async throws -> URL {
+        let output = work.appending(path: "music.wav")
+        let supported = [2, 3, 4, 5, 6, 8, 16, 32]
+        let width = supported.contains(bits) ? bits : 8
+        if width != bits { log("quality: \(bits)-bit is not a Magenta width; using \(width)-bit") }
+        var arguments = [
+            "-m", "magenta_rt.cli", "mlx", "generate",
+            "--model", isA2A ? "mrt3_base" : "mrt2_base",
+            "--prompt", caption.isEmpty ? "instrumental" : caption,
+            "--bits", String(width),
+            "--output", output.path,
+        ]
+        if isA2A {
+            arguments += ["--use-a2a"]
+            if let inputAudio { arguments += ["--input-audio", inputAudio.path] }
+            if let role, !role.isEmpty { arguments += ["--role", role] }
+        }
+        if let duration {
+            arguments += ["--duration", String(duration)]
+        } else if !isA2A {
+            arguments += ["--duration", "30"]
+            log("length: Magenta RealTime 2 has no auto length; asking for 30 s")
+        }
+        try await run(
+            arguments, stage: "generation",
+            environment: ["MAGENTA_HOME": paths.magentaHome.path], log: log)
+        guard FileManager.default.fileExists(atPath: output.path) else {
+            throw Failure(
+                stage: "generation", message: "no music.wav was written to \(output.path)")
+        }
+        return output
     }
 
     /// Redoes a saved engine session from a byte-exact prefix of the score it wrote: the opening of
@@ -166,6 +287,7 @@ public actor EngineRunner {
     private func run(
         _ arguments: [String],
         stage: String,
+        environment extra: [String: String] = [:],
         log: @escaping @Sendable (String) -> Void
     ) async throws {
         let process = Process()
@@ -175,6 +297,7 @@ public actor EngineRunner {
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HOME"] = paths.runtimeRoot.appending(path: "hf").path
         environment["TOKENIZERS_PARALLELISM"] = "false"
+        for (key, value) in extra { environment[key] = value }
         // A gated repository (MuScriptor's weights) needs the user's own token to download.
         if let token = RuntimePaths.hfToken { environment["HF_TOKEN"] = token }
         process.environment = environment
@@ -184,6 +307,9 @@ public actor EngineRunner {
         running = process
 
         try process.run()
+        // Close the parent's write end so the read loop sees EOF once the child exits,
+        // even when several processes are spawned concurrently.
+        try? pipe.fileHandleForWriting.close()
         let handle = pipe.fileHandleForReading
         for try await line in handle.bytes.lines {
             log(line)
