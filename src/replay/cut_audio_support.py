@@ -102,7 +102,9 @@ def _bridges_holes(
     the partial edge frames of decoded audio around a hole: the join keeps all of its speech
     (11/13 2026-11-14: one word recognized across a 2 s source hole). Its start may also lie in
     the leading partial frame of the first such span, the one the whole-frame trim drops anyway
-    (11/24 2026-11-24: 「で」 begins 16 ms before a 1.07 s hole and continues 0.24 s after it)."""
+    (11/24 2026-11-24: 「で」 begins 16 ms before a 1.07 s hole and continues 0.24 s after it).
+    Symmetrically, its end may lie in the trailing partial frame before a hole's end (12/15:
+    「自分。」 ends 1.3 ms after the audio resumes, in the frame the whole-frame trim drops)."""
     frame = Fraction(1, fps)
     inside = [
         (Fraction(low, fps), Fraction(high, fps))
@@ -110,7 +112,10 @@ def _bridges_holes(
         if Fraction(low, fps) < end and Fraction(high, fps) > start
     ]
     return bool(inside) and all(
-        high < end
+        (
+            high < end
+            or (end > high - frame and any(a < high and b > high - frame for a, b in decoded))
+        )
         and (
             start < low or (start - low < frame and any(a < start and b > low for a, b in decoded))
         )

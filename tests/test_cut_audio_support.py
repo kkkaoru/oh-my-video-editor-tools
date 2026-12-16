@@ -332,6 +332,17 @@ def test_speech_starting_in_the_partial_frame_before_a_hole_is_kept() -> None:
     assert result.silent_labels == ()
 
 
+def test_speech_ending_in_the_partial_frame_after_a_hole_is_kept() -> None:
+    # 12/15 (2026-12-15): 「自分。」 ends 1.3 ms after the audio resumes, inside the last partial
+    # frame of the hole (which the whole-frame trim drops), the mirror of 11/24's start case.
+    clock = AudioFrameClock((0, 20830), (8000, 14000), 8000, Fraction(1, 8000))
+    label = ClockLabel("自分。", 0.5, 2.6383, "raw:1")
+    result = intersect((CutSpan(0, 40, 0),), (label,), clock, fps=10)
+    assert result.removed == ((10, 27),)
+    assert result.cuts == (CutSpan(0, 10, 0), CutSpan(27, 40, 10))
+    assert result.silent_labels == ()
+
+
 def test_speech_starting_inside_a_hole_is_refused() -> None:
     clock = AudioFrameClock((0, 16712), (8176, 15288), 8000, Fraction(1, 8000))
     with pytest.raises(ReplayError, match="intersects recognized speech"):
