@@ -85,6 +85,7 @@ from replay import (
     caption_plan,
     caption_safe_wrap,
     caption_timing,
+    mecari,
 )
 from replay.core import ReplayError
 from replay.recordings import record
@@ -177,7 +178,7 @@ DOUBLED = regex.compile(r"(.)\1+")
 REPEATED_BEATS = regex.compile(r"(\p{Hiragana}{2,4})\1")
 HAN = regex.compile(r"\p{Han}")
 LONG_KANA = regex.compile(r"\p{Hiragana}ー$")
-REPAGED_REVISION = 37  # the last revision that repaged: a later one keeps explicit edits' pages
+REPAGED_REVISION = 40  # repaged with hole segmentation so a measured pause never splits a word
 # Below a video's speech loudness: above its breaths (-27 dB under -18.3 LUFS), below its words.
 WORD_GAP_BELOW_SPEECH_DB = 8.0
 LOUDNESS = re.compile(r"\bI:\s+(-?[\d.]+) LUFS")
@@ -193,6 +194,9 @@ VOICE_ONSET_REACH_SECONDS = 0.6
 # A page never reads across a silence this long: the next voice starts another utterance, so the
 # page ends when the voice stops and the next one opens after it.
 SILENCE_BREAK_SECONDS = VOICE_ONSET_REACH_SECONDS
+# A grapheme within this of its measured voice onset is on the clock; frame rounding and a
+# collision spread can move it a few frames without moving the word off the speech.
+ONSET_SLACK_SECONDS = 0.25
 # How much of a hole between two graphemes the delivered audio must be silent across to explain
 # it. Word gaps cover most of the timeline and explain almost any hole (measured 2026-12-10).
 HOLE_SILENCE_SHARE = 0.5
@@ -299,11 +303,16 @@ def without_carried(
     text = "".join(shown[kept:])
     lines = str(title["text"]).count("\n") - text.count("\n")
     size = float(str(record(title.get("style", style))["fontSize"]))
+    frames = caption_plan.rows_of(title["graphemeFrames"])[kept:]
+    first = next((int(str(frame)) for frame in frames if frame is not None), None)
     return {
         **title,
         "text": text,
-        "graphemeFrames": caption_plan.rows_of(title["graphemeFrames"])[kept:],
+        "graphemeFrames": frames,
         "y": float(str(title["y"])) - lines * EM_ADVANCE * size,
+        # A page starts when its first shown grapheme is said: the carried words it dropped are
+        # not shown, so their frames cannot open it (measured 2026-12-16: 508 pages drawn blank).
+        **({"startFrame": first} if first is not None else {}),
     }
 
 
@@ -367,6 +376,48 @@ def joins(left: str, right: str, gap: int, rate: int) -> bool:
     return (
         "\n" not in left and gap < caption_display_hold.LINGER * rate and splits_word(left, right)
     )
+
+
+def join_word_pages(
+    titles: Sequence[dict[str, object]],
+    words: str,
+    terms: Sequence[str],
+    rate: int,
+) -> tuple[list[dict[str, object]], list[tuple[str, str]]]:
+    """Pages split inside a word with no pause between them are one page again: a break the
+    pager put inside a word is not a pause the speaker made."""
+    longest = max(
+        (len(graphemes(line)) for title in titles for line in str(title["text"]).split("\n")),
+        default=0,
+    )
+    result: list[dict[str, object]] = []
+    pairs: list[tuple[str, str]] = []
+    for index, title in enumerate(titles):
+        previous = result[-1] if result else None
+        if previous is not None and index:
+            left, right = str(previous["text"]), str(title["text"])
+            before, after = page_onsets(previous), page_onsets(title)
+            if (
+                "\n" not in left
+                and not previous.get("droppedMark")
+                and after[0][1] - before[-1][1] <= PHRASE_PAUSE_SECONDS * rate
+                and len(graphemes((left + right).split("\n")[0])) <= longest
+            ):
+                marks = [mark for mark, _ in before + after]
+                if inside_word(break_costs(marks, words, terms)[len(before)]):
+                    result[-1] = {
+                        **title,
+                        "text": left + right,
+                        "startFrame": previous["startFrame"],
+                        "graphemeFrames": [
+                            *caption_plan.rows_of(previous["graphemeFrames"]),
+                            *caption_plan.rows_of(title["graphemeFrames"]),
+                        ],
+                    }
+                    pairs.append((left, right))
+                    continue
+        result.append(title)
+    return result, pairs
 
 
 def join_split_words(
@@ -603,31 +654,61 @@ def _onset_places(
     rate: int,
     reach: float,
 ) -> dict[tuple[int, int], int]:
-    slots: list[tuple[int, int, str, int]] = []
-    for index, title in enumerate(titles):
-        frames = onset_frames(title)
-        for slot, mark in enumerate(graphemes(str(title["text"]))):
-            if mark != "\n":
-                slots.append((index, slot, mark, frames[slot]))
+    """Each grapheme slot's measured onset frame.
+
+    A repeated phrase must not borrow another saying's onsets, so each title is aligned against
+    only the tokens after the previous page's last used one up to its own span's end (all tokens
+    when none is near, so a far-off paging clock still matches), and every onset placed is at or
+    after the one placed before it: a title's graphemes are said in order.
+    """
     heard = [str(record(token)["text"]) for token in tokens]
     times = [float(str(record(token)["start"])) for token in tokens]
     places: dict[tuple[int, int], int] = {}
     limit = round(reach * rate)
-    matcher = difflib.SequenceMatcher(
-        None, [mark for _, _, mark, _ in slots], heard, autojunk=False
-    )
-    for tag, left, right, low, _high in matcher.get_opcodes():
-        if tag != "equal":
+    floor = 0
+    after = 0
+    for index, title in enumerate(titles):
+        frames = onset_frames(title)
+        slots = [
+            (slot, mark, frames[slot])
+            for slot, mark in enumerate(graphemes(str(title["text"])))
+            if mark != "\n"
+        ]
+        if not slots:
             continue
-        # The alignment itself is the evidence: a run of two or more characters matched in order
-        # cannot be a different saying, so its onsets win however far the paging clock was off.
-        # A single matched character keeps the reach guard, which is what rejects a stray one.
-        trusted = right - left >= 2
-        for step in range(right - left):
-            index, slot, _, frame = slots[left + step]
-            onset = round(times[low + step] * rate)
-            if trusted or abs(onset - frame) <= limit:
+        high = max(frame for _, _, frame in slots) + limit
+        # A token already placed on the page before is not said again: leaving it in the
+        # window let a repeated phrase match the earlier saying, then the order guard kept
+        # only its last token and put the page's first grapheme behind the page start. The
+        # window starts at the first unused token, not around the page's own late clock: a
+        # page clocked late must still find its first saying (measured 2026-12-16:
+        # 炙りカルビ、炙りカルビ at 110908 while the voice began it at 110884).
+        window = [at for at in range(after, len(times)) if round(times[at] * rate) <= high]
+        if not window:
+            window = list(range(after, len(heard)))
+        matcher = difflib.SequenceMatcher(
+            None, [mark for _, mark, _ in slots], [heard[at] for at in window], autojunk=False
+        )
+        latest = floor
+        used = after
+        for tag, left, right, low_at, _high in matcher.get_opcodes():
+            if tag != "equal":
+                continue
+            # The alignment itself is the evidence: a run of two or more characters matched in
+            # order cannot be a different saying, so its onsets win however far the paging clock
+            # was off. A single matched character keeps the reach guard, rejecting a stray one.
+            trusted = right - left >= 2
+            for step in range(right - left):
+                slot, _, frame = slots[left + step]
+                at = window[low_at + step]
+                onset = round(times[at] * rate)
+                if onset < latest or not (trusted or abs(onset - frame) <= limit):
+                    continue
+                latest = onset
+                used = max(used, at + 1)
                 places[(index, slot)] = onset
+        floor = latest
+        after = max(after, used)
     return places
 
 
@@ -644,75 +725,35 @@ def _filled(marks: Sequence[str], frames: list[int]) -> list[int]:
 
 
 def _fitted(titles: list[dict[str, object]], frames: int, rate: int) -> list[dict[str, object]]:
-    """Titles in order, each grapheme inside its title, none overlapping the next.
+    """Titles in order, each grapheme on its measured onset, each page covering its onsets.
 
-    The last grapheme leaves the reveal tail fully visible, as the parts' reveals do: an onset on
-    the page's last frame shows the whole text for a single frame. A tail that does not fit before
-    the next page's first onset ends this page later, in the silence, instead of pulling the reveal
-    earlier: no character is shown before the onset measured for it.
+    The measured onsets are authoritative: no reveal tail, clamp or spread moves a grapheme off the
+    frame the voice starts it on. A page starts at its first onset and ends where the next page
+    starts, and the last page holds its final onset for the reveal tail (2026-12-16).
     """
     tail = math.ceil(caption_display_hold.REVEAL_TAIL * rate)
-    following = [min(onset_frames(title)) for title in titles[1:]] + [frames]
+    # The page opens when its first drawn grapheme does: a later grapheme whose placed onset is
+    # earlier must not start the page before any text is drawn (``late``).
+    starts = [onset_frames(title)[0] for title in titles]
     previous_end = 0
     for index, title in enumerate(titles):
         own = onset_frames(title)
-        measured = min(own)
-        if measured < previous_end:
-            previous_end = _close_previous(titles, title, measured)
-        start = min(max(measured, previous_end), frames - 2)
-        shifted = [max(frame, start) for frame in own]
+        start = min(max(starts[index], previous_end), frames - 2)
+        following = starts[index + 1] if index + 1 < len(titles) else frames
+        end = max(following, own[-1] + 1, start + 1)
+        if index + 1 == len(titles):
+            end = max(end, min(own[-1] + tail + 1, frames))
+        end = min(end, frames)
+        held = caption_plan.distinct([max(frame, start) for frame in own], end)
+        clamped = [min(max(frame, start), end - 1) for frame in held]
         monotonic: list[int] = []
-        for frame in shifted:
+        for frame in clamped:
             monotonic.append(frame if not monotonic else max(frame, monotonic[-1]))
-        end = min(max(int(str(title["endFrame"])), monotonic[-1] + 1, start + 1), frames)
-        if following[index] > monotonic[-1] + 1:  # the tail fits in the silence, not in the reveal
-            end = max(end, min(monotonic[-1] + tail + 1, following[index], frames))
-        title["graphemeFrames"] = caption_plan.distinct(
-            [
-                min(max(frame, onset), end - 1)
-                for frame, onset in zip(
-                    caption_display_hold.reveal_tail(monotonic, start, end, rate),
-                    monotonic,
-                    strict=True,
-                )
-            ],
-            end,
-        )
+        title["graphemeFrames"] = monotonic
         title["startFrame"] = start
         title["endFrame"] = end
         previous_end = end
-    for index in range(1, len(titles)):
-        previous, title = titles[index - 1], titles[index]
-        start = int(str(title["startFrame"]))
-        if start >= int(str(previous["endFrame"])):
-            continue
-        # Two pages cross: the page that has not started yet waits. A grapheme is never moved
-        # before the onset measured for it (11/2: the old clamp here and in ``_close_previous``
-        # put 1,645 of 3,987 graphemes more than 2 frames early, 43 more than 15, one 1.97 s).
-        start = max(int(str(previous["endFrame"])), onset_frames(previous)[-1] + 1)
-        end = max(int(str(title["endFrame"])), start + 1)
-        previous["endFrame"] = start
-        title["startFrame"] = start
-        title["endFrame"] = min(end, frames)
-        title["graphemeFrames"] = [
-            min(max(frame, start), int(str(title["endFrame"])) - 1) for frame in onset_frames(title)
-        ]
     return titles
-
-
-def _close_previous(titles: Sequence[dict[str, object]], title: dict[str, object], at: int) -> int:
-    """End the page before ``title`` at ``at`` and return that end.
-
-    The end moves to the page's own last onset, never the onsets to the end: a page keeps the
-    measured clock of its words, and the page that follows waits for it.
-    """
-    index = titles.index(title)
-    if index == 0 or at <= int(str(titles[index - 1]["startFrame"])):
-        return at
-    previous = titles[index - 1]
-    end = max(at, onset_frames(previous)[-1] + 1)
-    previous["endFrame"] = end
-    return end
 
 
 def voice_aligned(
@@ -793,7 +834,11 @@ def phrase_cost(previous: Sequence[str], item: Sequence[str]) -> float:
     # A formal noun reads with what follows ("の|かな", which the dictionary takes for a verb).
     if before in OPENING_PARTS or (before == "名詞" and kind == "非自立"):
         return LEANING_COST
-    if kind in {"格助詞", "係助詞"} and opening in {"動詞", "形容詞"}:
+    # A case particle binds to the verb that follows it, and a サ変接続 noun ("会議", "確認") is
+    # that verb's stem: the particle leans across the break exactly as it does before a 動詞.
+    if kind in {"格助詞", "係助詞"} and (
+        opening in {"動詞", "形容詞"} or feature_part(item, 1) == "サ変接続"
+    ):
         return HEAVY_PHRASE_COST
     if before == "助詞":
         return PARTICLE_COST
@@ -864,6 +909,21 @@ def morpheme_cost(
     return phrase_cost(tail[1], item[1])
 
 
+def mecari_phrases(flat: str) -> list[int]:
+    """Character offsets in ``flat`` where mecari starts an accent phrase; empty when the analyzer
+    is unavailable or its tokens do not reproduce ``flat`` exactly (it drops spaces)."""
+    tokens = mecari.tokens(flat)
+    if not tokens or "".join(token.surface for token in tokens) != flat:
+        return []
+    offsets: list[int] = []
+    position = 0
+    for token in tokens:
+        if token.starts_phrase:
+            offsets.append(position)
+        position += len(token.surface)
+    return offsets
+
+
 def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> list[float]:
     """How badly a break reads before each of ``marks``: between phrases, before a word leaning on
     the last, inside a word the video measures or the glossary's ``terms`` name, or inside a
@@ -877,6 +937,13 @@ def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> 
         (item.surface(), item.feature().split(","))
         for item in caption_linguistics._tokenizer().tokenize(flat)
     ]
+    before: dict[int, list[str]] = {}
+    after: dict[int, list[str]] = {}
+    position = 0
+    for item in tokens:
+        after[position] = item[1]
+        position += len(item[0])
+        before[position] = item[1]
     position = 0
     for index, item in enumerate(tokens):
         if index and position in offsets:
@@ -888,8 +955,10 @@ def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> 
                 piece = tokens[index - back : index]
                 if index < back or item[1][0] in DEPENDENT_PARTS:
                     break
-                if piece[-1][1][0] not in DEPENDENT_PARTS and is_fragment(
-                    "".join(token[0] for token in piece), item[0], words
+                if (
+                    piece[-1][1][0] not in DEPENDENT_PARTS
+                    and feature_part(piece[-1][1], 1) != "非自立"
+                    and is_fragment("".join(token[0] for token in piece), item[0], words)
                 ):
                     cost = max(cost, WORD_COST)
             costs[offsets[position]] = cost
@@ -901,11 +970,41 @@ def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> 
             ):
                 costs[offsets[position]] = CLOSING_COST
         position += len(item[0])
+    # mecari's accent phrases mark where the speaker breathes between words ("今日はネタ帳を|厚く
+    # する"): a case particle the dictionary made heavy before a verb is the phrase boundary the
+    # speaker actually made. A 連語 particle ("ぞって") stays heavy: it quotes, not binds. Only a
+    # flat holding such a boundary is sent to mecari: the analyzer is a subprocess per phrase.
+    candidates = {
+        point
+        for point in offsets
+        if costs[offsets[point]] == HEAVY_PHRASE_COST
+        and before.get(point, [])[:1] == ["助詞"]
+        and feature_part(before.get(point, []), 2) != "連語"
+    }
+    words_split = {
+        point
+        for point in offsets
+        if costs[offsets[point]] == WORD_COST
+        and not leans(before.get(point, []))
+        and not leans(after.get(point, []))
+    }
+    if candidates or words_split:
+        for point in mecari_phrases(flat):
+            if point in candidates:
+                costs[offsets[point]] = CLAUSE_COST
+            if point in words_split:
+                costs[offsets[point]] = PLAIN_COST
     for term in terms:
         for match in re.finditer(re.escape(term), flat):
             for inner in range(match.start() + 1, match.end()):
                 if inner in offsets:
                     costs[offsets[inner]] = max(costs[offsets[inner]], WORD_COST)
+            # A name the dictionary lacks merges with the kana before it ("さかし|みる" for
+            # "さ|かしみる", "と|かかし|みる"), so the boundary before the term reads as inside
+            # or across a word: the term opens its own word, so a break before it is natural.
+            start = match.start()
+            if start and start in offsets and costs[offsets[start]] >= WORD_COST:
+                costs[offsets[start]] = min(costs[offsets[start]], PLAIN_COST)
     for index, mark in enumerate(marks):
         following = marks[index + 1] if index + 1 < len(marks) else ""
         if not mark.strip() and following not in caption_linguistics.PROHIBITED_LINE_START:
@@ -928,6 +1027,15 @@ def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> 
             and not mark.strip()
         ):
             costs[index] = INSIDE_COST
+        # A beat or placeholder repeats one grapheme ("ててて", "〇〇"): no word starts inside it.
+        # A pair across two words ("けど|どっか", "とか|かし") is not a beat: only a run of three
+        # or a placeholder pair is.
+        if mark == following and spoken(mark) and index + 1 < len(marks):
+            beat = (index > 0 and marks[index - 1] == mark) or (
+                index + 2 < len(marks) and marks[index + 2] == mark
+            )
+            if beat or mark == "〇":
+                costs[index + 1] = INSIDE_COST
     return costs
 
 
@@ -960,6 +1068,7 @@ def forced_breaks(
     quiet: Sequence[tuple[float, float]],
     rate: int,
     starts: frozenset[int] = frozenset(),
+    costs: Sequence[float] | None = None,
 ) -> frozenset[int]:
     """Graphemes that must open a page: the first one said after a measured silence, when the page
     would otherwise read across it, and the one after every sentence end, so no page reads across a
@@ -986,8 +1095,12 @@ def forced_breaks(
             ),
             None,
         )
-        if point and any(
-            spoken(marks[index]) and frames[index] <= start * rate for index in range(point)
+        if (
+            point
+            and (costs is None or costs[point] < LEANING_COST)
+            and any(
+                spoken(marks[index]) and frames[index] <= start * rate for index in range(point)
+            )
         ):
             forced.add(point)
     return frozenset(forced)
@@ -1013,12 +1126,13 @@ def speech_run(
     frames = [frame for _, frame, _ in onsets]
     source = [at for _, _, at in onsets]
     starts = frozenset(at for at in range(len(marks)) if at == 0 or source[at] != source[at - 1])
+    costs = break_costs(marks, words, terms)
     return SpeechRun(
         titles=titles,
         marks=marks,
         frames=frames,
         source=source,
-        costs=break_costs(marks, words, terms),
+        costs=costs,
         widths=list(
             accumulate((caption_safe_wrap.measure_em(mark, size)[0] for mark in marks), initial=0.0)
         ),
@@ -1027,7 +1141,7 @@ def speech_run(
         width=width,
         rate=rate,
         lines=lines,
-        forced=forced_breaks(marks, frames, quiet, rate, starts),
+        forced=forced_breaks(marks, frames, quiet, rate, starts, costs),
     )
 
 
@@ -1038,6 +1152,19 @@ def inked(run: SpeechRun, start: int, end: int) -> tuple[int, int]:
     while end > start and not run.marks[end - 1].strip():
         end -= 1
     return start, end
+
+
+def shown_edges(run: SpeechRun, start: int, end: int) -> tuple[int, int]:
+    """``start`` and ``end`` without the spaces and terminal marks a page does not show: a page's
+    own first and last comma are dropped (``caption_plan.without_full_stops``), so the pager must
+    not let them take a line's width (user, 2026-12-12: "集まってないんですけど、" wrapped
+    before ん only because its trailing comma overflowed the line)."""
+    start, end = inked(run, start, end)
+    while start < end and run.marks[start] in caption_timing.TERMINAL_MARKS:
+        start += 1
+    while end > start and run.marks[end - 1] in caption_timing.TERMINAL_MARKS:
+        end -= 1
+    return inked(run, start, end)
 
 
 def inside_word(cost: float) -> bool:
@@ -1175,7 +1302,7 @@ def line_tier(run: SpeechRun, point: int, counts: tuple[int, int]) -> float:
 def page_cost(run: SpeechRun, span: tuple[int, int]) -> float:
     """How badly a page reads; a page shows graphemes ``start`` to ``end``. Fewer, readable pages
     win (transcribe app ``page_cost``)."""
-    start, end = inked(run, *span)
+    start, end = shown_edges(run, *span)
     if start == end:
         return 0.0
     points = wrap_points(run, start, end)
@@ -1257,7 +1384,14 @@ def break_cost(
     ``word_splits`` False a boundary inside a word is refused outright."""
     if point >= len(run.marks):
         return 0.0
-    if point not in run.starts and run.frames[point] <= run.frames[point - 1]:
+    # A page drops its own last terminal mark (``shown_edges``), so the frame that decides whether
+    # this grapheme would show is the last one the page actually draws.
+    shown = point - 1
+    while shown > 0 and (
+        run.marks[shown] in caption_timing.TERMINAL_MARKS or not run.marks[shown].strip()
+    ):
+        shown -= 1
+    if point not in run.starts and run.frames[point] <= run.frames[shown]:
         return math.inf
     cost = run.costs[point]
     if cost < HEAVY_PHRASE_COST and run.frames[point] - run.frames[point - 1] >= (
@@ -1284,11 +1418,15 @@ def page_spans(run: SpeechRun) -> list[tuple[int, int]]:
     across a silence, so a forced break ends one page and opens the next. No page ends inside a
     word while any pagination keeps every word whole, and none ends inside a morpheme unless the
     run has no pagination that keeps every morpheme whole."""
-    return (
-        _spans(run, morphemes=True, word_splits=False)
-        or _spans(run, morphemes=True)
-        or _spans(run, morphemes=False)
-    )
+    for kwargs in (
+        {"morphemes": True, "word_splits": False},
+        {"morphemes": True},
+        {"morphemes": False},
+    ):
+        spans = _spans(run, **kwargs)
+        if spans and all(wrap_points(run, *shown_edges(run, *span)) is not None for span in spans):
+            return spans
+    return []
 
 
 def _spans(run: SpeechRun, *, morphemes: bool, word_splits: bool = True) -> list[tuple[int, int]]:
@@ -1496,13 +1634,16 @@ def _silence_parts(
             held = [frame + opens - held[0] for frame in held]
         text = "".join(marks[first:last])
         if text.strip():
+            # A part begins when its first grapheme does: starting at the silence's end before
+            # the first onset drew the page blank (``late``).
+            start = max(opens, min(held[0], closes - 1)) if held else opens
             parts.append(
                 {
                     **title,
                     "text": text,
-                    "graphemeFrames": in_span(held, opens, closes),
-                    "startFrame": opens,
-                    "endFrame": max(closes, opens + 1),
+                    "graphemeFrames": in_span(held, start, closes),
+                    "startFrame": start,
+                    "endFrame": max(closes, start + 1),
                 }
             )
     return parts
@@ -1714,7 +1855,12 @@ def lines_fit(marks: Sequence[str], size: float, width: float) -> bool:
 
 
 def wrap_three(
-    text: str, frames: Sequence[int], size: float, width: float
+    text: str,
+    frames: Sequence[int],
+    size: float,
+    width: float,
+    words: str = "",
+    terms: Sequence[str] = (),
 ) -> tuple[str, list[int]] | None:
     """``text`` re-wrapped into ``THREE_LINES`` lines at cheap positions, or None when no pair of
     cheap positions lets every line fit ``width``. A move that only grows a page past its line
@@ -1724,7 +1870,7 @@ def wrap_three(
     kept = [frame for mark, frame in zip(text, frames, strict=False) if mark != "\n"]
     if not spoken or len(kept) != len(spoken):
         return None
-    costs = break_costs(list(spoken), spoken)
+    costs = break_costs(list(spoken), words or spoken, terms)
     cheap = [at for at in range(1, len(spoken)) if costs[at] < LEANING_COST]
     for first in cheap:
         for second in cheap:
@@ -1808,12 +1954,12 @@ def repair_page_breaks(
         if not unspaced(left_text) or not unspaced(right_text):
             continue
         if not lines_fit(list(left_text), size, width):
-            grown = wrap_three(left_text, left_frames, size, width)
+            grown = wrap_three(left_text, left_frames, size, width, words, terms)
             if grown is None:
                 continue
             left_text, left_frames = grown
         if not lines_fit(list(right_text), size, width):
-            grown = wrap_three(right_text, right_frames, size, width)
+            grown = wrap_three(right_text, right_frames, size, width, words, terms)
             if grown is None:
                 continue
             right_text, right_frames = grown
@@ -1914,6 +2060,31 @@ def _unnatural(titles: Sequence[dict[str, object]], rate: int, terms: Sequence[s
     return len(break_findings({"titles": list(titles), "rate": rate}, terms))
 
 
+def hole_segments(
+    titles: Sequence[dict[str, object]],
+    quiet: Sequence[tuple[float, float]],
+    rate: int,
+    terms: Sequence[str] = (),
+) -> list[list[dict[str, object]]]:
+    """``titles`` grouped into stretches no hole runs through: split inside a title at each hole
+    and between two titles when the voice runs across the gap, so the pager re-pages each stretch
+    as one run (user, 2026-12-16: ネ|タ帳 was split on a pause inside the word). A hole inside a
+    word ("達|成!") is no split: the page must keep the word whole."""
+    words = "".join(unspaced(str(title["text"])) for title in titles)
+    parts: list[list[dict[str, object]]] = []
+    for title in split_at_silences(titles, _hole_spans(titles, quiet, rate, words, terms), rate):
+        if parts:
+            before = page_onsets(parts[-1][-1])[-1][1]
+            after = page_onsets(title)[0][1]
+            joined = [mark for mark, _ in page_onsets(parts[-1][-1]) + page_onsets(title)]
+            cost = break_costs(joined, words, terms)[len(joined) - len(page_onsets(title))]
+            if not reads_across_hole(before / rate, after / rate, quiet) or cost >= LEANING_COST:
+                parts[-1].append(title)
+                continue
+        parts.append([title])
+    return parts
+
+
 def natural_breaks(
     titles: list[dict[str, object]],
     style: dict[str, object],
@@ -1924,16 +2095,15 @@ def natural_breaks(
 ) -> list[dict[str, object]]:
     """``titles`` re-paged at natural breaks, with every page that reads across a silence split
     there and every page edge and line break moved to a natural one; the delivery's paging."""
-    holes = _hole_spans(titles, quiet, rate) if quiet else []
+    words = "".join(unspaced(str(title["text"])) for title in titles)
+    holes = _hole_spans(titles, quiet, rate, words, terms) if quiet else []
     if holes:
-        # A hole is a hard page break, so page each part on its own: one paging pass would merge
+        # A hole is a hard page break, so page each stretch on its own: one paging pass would merge
         # them back and re-space the onsets that the hole was measured from.
         paged = [
             page
-            for part in split_at_silences(titles, holes, rate)
-            for page in natural_pages(
-                [part], style, width=width, rate=rate, terms=terms, quiet=quiet
-            )
+            for part in hole_segments(titles, quiet, rate, terms)
+            for page in natural_pages(part, style, width=width, rate=rate, terms=terms, quiet=quiet)
         ]
     else:
         paged = natural_pages(titles, style, width=width, rate=rate, terms=terms, quiet=quiet)
@@ -1966,7 +2136,7 @@ def natural_breaks(
         if count >= best_count:
             break
         best, best_count = candidate, count
-    return span_pages(split_at_silences(best, quiet, rate) if quiet else best)
+    return spaced_pages(span_pages(split_at_silences(best, quiet, rate) if quiet else best))
 
 
 def split_at_sentences(
@@ -2081,6 +2251,48 @@ def span_pages(titles: Sequence[dict[str, object]]) -> list[dict[str, object]]:
     return result
 
 
+def spaced_pages(titles: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    """``titles`` with every page's drawn graphemes on their own frames: a page whose span is too
+    short for them takes the room from the gap before the next page, so no clamp leaves a run of
+    graphemes on one frame (``crowded_findings``, measured 2026-12-16)."""
+    result = [{**title} for title in titles]
+    for index, title in enumerate(result):
+        frames = onset_frames(title)
+        marks = list(str(title["text"]))
+        drawn = [at for at, mark in enumerate(marks) if mark != "\n"]
+        if not drawn or len(frames) != len(marks):
+            continue
+        need = len(drawn)
+        begin = int(str(title["startFrame"]))
+        after = int(str(result[index + 1]["startFrame"])) if index + 1 < len(result) else None
+        room = after - begin if after is not None else None
+        if room is not None and room < need:
+            continue  # the next page is too close: the onsets keep their frames
+        end = max(int(str(title["endFrame"])), begin + need)
+        if after is not None:
+            end = min(end, after)
+        held = [min(max(frame, begin), end - 1) for frame in (frames[at] for at in drawn)]
+        spread = caption_plan.distinct(held, end)
+        for at in range(len(spread) - 2, -1, -1):
+            spread[at] = min(spread[at], spread[at + 1] - 1)
+        if len(set(spread)) < need or spread[0] < begin:
+            if need < 2 or end - 1 <= begin:
+                continue
+            spread = [begin + round(at * (end - 1 - begin) / (need - 1)) for at in range(need)]
+        placed = dict(zip(drawn, spread, strict=True))
+        new = [placed.get(at, frame) for at, frame in enumerate(frames)]
+        for at, mark in enumerate(marks):
+            if mark == "\n":
+                new[at] = (
+                    placed[drawn[0]]
+                    if at < drawn[0]
+                    else max((placed[d] for d in drawn if d < at), default=begin)
+                )
+        title["endFrame"] = end
+        title["graphemeFrames"] = new
+    return result
+
+
 def natural_pages(
     titles: list[dict[str, object]],
     style: dict[str, object],
@@ -2101,14 +2313,18 @@ def natural_pages(
         run = speech_run(
             titles_run, words, terms, size=size, width=width, rate=rate, lines=lines, quiet=quiet
         )
-        spans = [span for span in page_spans(run) if inked(run, *span)[0] < inked(run, *span)[1]]
+        spans = [
+            span
+            for span in page_spans(run)
+            if shown_edges(run, *span)[0] < shown_edges(run, *span)[1]
+        ]
         if not spans:
             # The forced sentence breaks can leave a stretch no page fits between them; it keeps
             # its titles rather than vanishing from the plan (replay-7716863285009632052).
             result += titles_run
             continue
         for span in spans:
-            start, end = inked(run, *span)
+            start, end = shown_edges(run, *span)
             points = wrap_points(run, start, end)
             if points is None:
                 # A page nothing can wrap keeps the titles it had, but only when they cover exactly
@@ -2158,7 +2374,13 @@ def break_findings(
     for left, right in zip(titles, titles[1:], strict=False):
         before, after = page_onsets(left), page_onsets(right)
         marks = [mark for mark, _ in before + after]
-        cost = break_costs(marks, words, terms)[len(before)]
+        # A trailing comma the plan no longer shows is still the clause boundary the speaker
+        # voiced (``caption_plan.without_full_stops`` keeps it as droppedMark): reading the break
+        # without it turned 15 natural page breaks into word splits (measured 2026-12-16).
+        dropped = str(left.get("droppedMark", ""))
+        if dropped:
+            marks.insert(len(before), dropped)
+        cost = break_costs(marks, words, terms)[len(before) + (1 if dropped else 0)]
         if after[0][1] - before[-1][1] <= PHRASE_PAUSE_SECONDS * rate and cost >= LEANING_COST:
             shown = (
                 f"{unspaced(str(left['text']))[-CONTEXT:]}|{unspaced(str(right['text']))[:CONTEXT]}"
@@ -2343,20 +2565,32 @@ def reads_across_hole(before: float, after: float, quiet: Sequence[tuple[float, 
 
 
 def _hole_spans(
-    titles: Sequence[dict[str, object]], quiet: Sequence[tuple[float, float]], rate: int
+    titles: Sequence[dict[str, object]],
+    quiet: Sequence[tuple[float, float]],
+    rate: int,
+    words: str = "",
+    terms: Sequence[str] = (),
 ) -> list[tuple[float, float]]:
-    """The gaps a page reads across with the voice going on, which it must be split at too."""
+    """The gaps a page reads across with the voice going on, which it must be split at too; a gap
+    inside a word is not one: the page must keep the word whole."""
     spans: list[tuple[float, float]] = []
     for title in titles:
         onsets = page_onsets(title)
-        for (_, at), (_, later) in zip(onsets, onsets[1:], strict=False):
+        marks = [mark for mark, _ in onsets]
+        costs = break_costs(marks, words or unspaced(str(title["text"])), terms)
+        for index, ((_, at), (_, later)) in enumerate(zip(onsets, onsets[1:], strict=False), 1):
+            if costs[index] >= LEANING_COST:
+                continue
             if reads_across_hole(at / rate, later / rate, quiet):
                 spans.append((at / rate, later / rate))
     return spans
 
 
 def sparse_findings(
-    plan: dict[str, object], silences: Sequence[tuple[float, float]]
+    plan: dict[str, object],
+    silences: Sequence[tuple[float, float]],
+    *,
+    tokens: Sequence[Mapping[str, object]] | None = None,
 ) -> list[tuple[int, str, str]]:
     """Pages with a hole between two drawn graphemes while the voice goes on: the rest of the page
     is pushed late, so a word shows after it was said (6/07 "寝れる"). Only the delivered audio
@@ -2366,21 +2600,114 @@ def sparse_findings(
     the spoken ones: a mark such as ー or 、 shown in the hole keeps the page moving (measured
     2026-12-10: 16 of 79 holes were such a mark)."""
     rate = caption_plan.integer(plan["rate"], "rate")
+    reference = (
+        timed_to_onsets(
+            caption_plan.rows(plan["titles"], "titles"),
+            tokens,
+            rate=rate,
+            frames=caption_plan.integer(plan["frames"], "frames"),
+        )
+        if tokens is not None
+        else None
+    )
+    slack = round(ONSET_SLACK_SECONDS * rate)
     found: list[tuple[int, str, str]] = []
-    for title in caption_plan.rows(plan["titles"], "titles"):
+    for index, title in enumerate(caption_plan.rows(plan["titles"], "titles")):
         text = str(title["text"])
         frames = [int(str(frame)) for frame in caption_plan.rows_of(title["graphemeFrames"])]
         onsets = [
-            (mark, frame)
-            for mark, frame in zip(graphemes(text), frames, strict=True)
+            (mark, frame, at)
+            for at, (mark, frame) in enumerate(zip(graphemes(text), frames, strict=True))
             if mark != "\n"
         ]
-        for (before, at), (after, later) in zip(onsets, onsets[1:], strict=False):
+        expected = (
+            [int(str(frame)) for frame in caption_plan.rows_of(reference[index]["graphemeFrames"])]
+            if reference is not None
+            else None
+        )
+        for (before, at, _), (after, later, position) in zip(onsets, onsets[1:], strict=False):
             gap = (later - at) / rate
             if not reads_across_hole(at / rate, later / rate, silences):
                 continue
+            if expected is not None and abs(expected[position] - later) <= slack:
+                continue
             found.append((at, "voice skipped", f"{gap:.2f}s {before}|{after} {unspaced(text)}"))
             break
+    return found
+
+
+def on_measured_voice(
+    title: dict[str, object],
+    heard: Sequence[str],
+    times: Sequence[int],
+    places: Mapping[str, Sequence[int]],
+    slack: int,
+) -> bool:
+    """Whether the page's own graphemes sit on a run of measured onsets: a phrase said twice may
+    be paged on either saying, so moving it to the other is no correction."""
+    shown = [
+        (mark, frame)
+        for mark, frame in zip(graphemes(str(title["text"])), onset_frames(title), strict=True)
+        if mark != "\n"
+    ]
+    if not shown:
+        return False
+    first, start = shown[0]
+    for at in places.get(first, ()):
+        if abs(times[at] - start) > slack:
+            continue
+        cursor = at
+        for mark, frame in shown:
+            while cursor < len(heard) and heard[cursor] != mark:
+                cursor += 1
+            if cursor >= len(heard) or abs(times[cursor] - frame) > slack:
+                break
+            cursor += 1
+        else:
+            return True
+    return False
+
+
+def onset_findings(
+    plan: dict[str, object], onsets: Path, voice: VoiceMap | None = None
+) -> list[tuple[int, str, str]]:
+    """Pages whose graphemes are off the measured voice onsets: the pager's old clock or a
+    re-spacing that moved a word away from when it was said."""
+    rate = caption_plan.integer(plan["rate"], "rate")
+    moved = plan_on_onsets(plan, onsets)
+    if voice is not None:
+        moved = {
+            **moved,
+            "titles": voice_aligned(caption_plan.rows(moved["titles"], "titles"), voice, rate),
+        }
+    document = record(json.loads(onsets.read_text(encoding="utf-8")))
+    listed = document.get("tokens")
+    if not isinstance(listed, list) or not listed:
+        raise ReplayError(f"{onsets} has no speech tokens")
+    tokens = [record(token) for token in listed]
+    heard = [str(token["text"]) for token in tokens]
+    times = [round(float(str(token["start"])) * rate) for token in tokens]
+    places: dict[str, list[int]] = {}
+    for at, mark in enumerate(heard):
+        places.setdefault(mark, []).append(at)
+    slack = round(ONSET_SLACK_SECONDS * rate)
+    found: list[tuple[int, str, str]] = []
+    for title, measured in zip(
+        caption_plan.rows(plan["titles"], "titles"),
+        caption_plan.rows(moved["titles"], "titles"),
+        strict=True,
+    ):
+        own = onset_frames(title)
+        expected = onset_frames(measured)
+        wrong = own[0] - expected[0]
+        if wrong > slack and not on_measured_voice(title, heard, times, places, slack):
+            found.append(
+                (
+                    int(str(title["startFrame"])),
+                    "off onset",
+                    f"{wrong / rate:.2f}s {unspaced(str(title['text']))}",
+                )  # fmt: skip
+            )
     return found
 
 
@@ -2453,15 +2780,37 @@ def words_failure(plan: dict[str, object], spoken: str) -> str | None:
 
 
 def corrected(plan: dict[str, object], corrections: Sequence[tuple[str, str]]) -> dict[str, object]:
-    """``plan`` with each explicit correction made; one that matches no title is refused."""
+    """``plan`` with each explicit correction made; one that matches no title is refused. Each
+    changed page is recorded as a restatement so the words gate checks the user's words."""
     titles = caption_plan.rows(plan["titles"], "titles")
+    restatements = list(
+        caption_plan.rows(plan.get(caption_plan.RESTATEMENTS_KEY, []), "restatements")
+    )
     for wrong, right in corrections:
         if len(graphemes(wrong)) != len(graphemes(right)) or "\n" in wrong + right:
             raise ReplayError(f"{wrong!r} and {right!r} must have equal graphemes on one line")
         if not any(wrong in str(title["text"]) for title in titles):
             raise ReplayError(f"No caption shows {wrong!r}")
-        titles = [{**title, "text": str(title["text"]).replace(wrong, right)} for title in titles]
-    return {**plan, "titles": titles}
+        updated: list[dict[str, object]] = []
+        for title in titles:
+            text = str(title["text"])
+            if wrong in text:
+                fixed = text.replace(wrong, right)
+                restatements.append(
+                    {
+                        "asr": text,
+                        "text": fixed,
+                        "startFrame": caption_plan.integer(title["startFrame"], "startFrame"),
+                    }
+                )
+                updated.append({**title, "text": fixed})
+            else:
+                updated.append(title)
+        titles = updated
+    result: dict[str, object] = {**plan, "titles": titles}
+    if restatements:
+        result[caption_plan.RESTATEMENTS_KEY] = restatements
+    return result
 
 
 SPACED_REVISION = 39  # a page ends on no mark and shows its graphemes in sequence
@@ -2474,6 +2823,8 @@ def upgraded(
     silences: Sequence[tuple[float, float]] = (),
     terms: Sequence[str] = (),
     voice: VoiceMap | None = None,
+    *,
+    onsets: Path | None = None,
 ) -> tuple[dict[str, object], list[tuple[str, str]]]:
     """The validated plan at the current revision and the page pairs joined on the way;
     ``spoken`` is every caption's words in order, without carried ones, ``silences`` the
@@ -2484,10 +2835,10 @@ def upgraded(
     rate = caption_plan.integer(plan["rate"], "rate")
     if drawn and revision(plan) < 1:
         titles = strip_carried(
-            caption_plan.rows(plan["titles"], "titles"), unspaced(spoken), record(plan["style"])
+            caption_plan.rows(result["titles"], "titles"), unspaced(spoken), record(plan["style"])
         )
         titles, pairs = join_split_words(titles, rate)
-        result = {**plan, "titles": titles}
+        result = {**result, "titles": titles}
     if drawn and revision(plan) < 2:
         titles = caption_plan.rows(result["titles"], "titles")
         result = {**result, "titles": [within_voice(title, silences, rate) for title in titles]}
@@ -2507,7 +2858,10 @@ def upgraded(
             terms,
         )
         result = {**result, "titles": titles}
-    if drawn and revision(plan) < caption_plan.REVISION:
+    # The repairs below are idempotent properties of the plan, so they run on every drawn plan:
+    # gating them on the input's revision left a plan stamped by a probe (revision 40) with 121
+    # trailing commas, 25 overflows and 78 crammed pages, and a re-upgrade skipped them.
+    if drawn:
         size = float(str(record(plan["style"])["fontSize"]))
         titles = [
             said_once(
@@ -2517,7 +2871,19 @@ def upgraded(
             for title in caption_plan.rows(result["titles"], "titles")
         ]
         result = {**result, "titles": titles}
-    if drawn and voice is not None and revision(plan) < caption_plan.REVISION:
+        # A page carries no mark as its last shown character, and a page with room reveals its
+        # graphemes in sequence instead of dropping a line in one instant (user, 2026-12-11).
+        # This runs before the voice alignment: dropping a leading mark or respacing a page moves
+        # its first grapheme, and aligning first left 18 pages off their voice (2026-12-16).
+        result = caption_plan.respace_crammed(caption_plan.without_full_stops(result))
+        if onsets is not None:
+            result = plan_on_onsets(result, onsets)
+        titles = caption_plan.rows(result["titles"], "titles")
+        titles = spaced_pages(titles)
+        if silences:
+            titles = split_at_silences(titles, silences, rate)
+        result = {**result, "titles": titles}
+    if drawn and voice is not None:
         titles = voice_aligned(caption_plan.rows(result["titles"], "titles"), voice, rate)
         result = {**result, "titles": titles}
     if drawn:
@@ -2527,10 +2893,18 @@ def upgraded(
         titles, joined = join_split_words(titles, rate)
         if joined:
             result, pairs = {**result, "titles": titles}, [*pairs, *joined]
-    if drawn and revision(plan) < SPACED_REVISION:
-        # A page carries no mark as its last shown character, and a page with room reveals its
-        # graphemes in sequence instead of dropping a line in one instant (user, 2026-12-11).
-        result = caption_plan.respace_crammed(caption_plan.without_full_stops(result))
+        titles = caption_plan.rows(result["titles"], "titles")
+        words = "".join(unspaced(str(title["text"])) for title in titles)
+        titles, merged = join_word_pages(titles, words, terms, rate)
+        if merged:
+            result, pairs = {**result, "titles": titles}, [*pairs, *merged]
+        titles = caption_plan.rows(result["titles"], "titles")
+        if silences:
+            titles = split_at_silences(titles, silences, rate)
+        titles = spaced_pages(titles)
+        if voice is not None:
+            titles = voice_aligned(titles, voice, rate)
+        result = {**result, "titles": titles}
     return (
         caption_plan.validate({**result, caption_plan.REVISION_KEY: caption_plan.REVISION}),
         pairs,
@@ -2647,12 +3021,11 @@ def upgrade(
     *,
     dry_run: bool = False,
     terms: Sequence[str] = (),
+    onsets: Path | None = None,
 ) -> str:
     """Upgrade one plan and the SRT beside it; a plan the SRT does not confirm is refused."""
     plan = caption_plan.validate(json.loads(path.read_text(encoding="utf-8")))
     old = revision(plan)
-    if old >= caption_plan.REVISION and not corrections:
-        return f"{path}: already revision {old}"
     srt = path.with_name(path.name.removesuffix(caption_plan.SUFFIX) + ".srt")
     cues = srt_cues(srt.read_text(encoding="utf-8")) if srt.is_file() else None
     drawn = plan["version"] == caption_plan.VERSION and plan["burned"] is False
@@ -2663,10 +3036,18 @@ def upgrade(
     if old < REPAGED_REVISION and drawn and not movie.is_file():
         raise ReplayError(f"{path}: no movie beside it tells the silences")
     silences = silent_spans("ffmpeg", movie) if old < 2 and drawn else []
-    voice = voice_map("ffmpeg", movie) if old < REPAGED_REVISION and drawn else None
+    voice = voice_map("ffmpeg", movie) if drawn and movie.is_file() else None
     new, pairs = upgraded(
-        plan, "".join(text for _, text in cues or ()), corrections, silences, terms, voice
+        plan,
+        "".join(text for _, text in cues or ()),
+        corrections,
+        silences,
+        terms,
+        voice,
+        onsets=onsets,
     )
+    if not corrections and new == plan:
+        return f"{path}: already revision {old}"
     cues = None if cues is None else upgraded_srt(cues, pairs, corrections)
     before, after = (
         len(caption_plan.rows(plan["titles"], "titles")),

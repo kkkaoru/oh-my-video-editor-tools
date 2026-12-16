@@ -275,11 +275,14 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
   public let alignment: MotionCaptionAlignment?
   /// Who speaks the title (caption plans only); never affects drawing.
   public let speaker: String?
+  /// The trailing terminal mark `replay.caption_plan.without_full_stops` removed from `text`:
+  /// evidence of a clause boundary, never drawn.
+  public let droppedMark: String?
 
   public init(
     text: String, startFrame: Int, endFrame: Int, x: Double, y: Double, graphemeFrames: [Int],
     style: MotionCaptionStyle? = nil, alignment: MotionCaptionAlignment? = nil,
-    speaker: String? = nil
+    speaker: String? = nil, droppedMark: String? = nil
   ) {
     self.text = text
     self.startFrame = startFrame
@@ -290,6 +293,7 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
     self.style = style
     self.alignment = alignment
     self.speaker = speaker
+    self.droppedMark = droppedMark
   }
 
   /// This title ending at `end`, its onsets kept inside the shorter span.
@@ -298,7 +302,7 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
     return MotionCaptionTitle(
       text: text, startFrame: startFrame, endFrame: end, x: x, y: y,
       graphemeFrames: graphemeFrames.map { min(max($0, startFrame), end - 1) },
-      style: style, alignment: alignment, speaker: speaker)
+      style: style, alignment: alignment, speaker: speaker, droppedMark: droppedMark)
   }
 
   /// This title at another position (Motion's: first baseline, canvas centre origin, y up),
@@ -306,14 +310,16 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
   public func moved(x: Double, y: Double) -> MotionCaptionTitle {
     MotionCaptionTitle(
       text: text, startFrame: startFrame, endFrame: endFrame, x: x, y: y,
-      graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker)
+      graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker,
+      droppedMark: droppedMark)
   }
 
   /// This title drawn in another style: a placement that had to shrink it to fit its room.
   public func styled(_ style: MotionCaptionStyle) -> MotionCaptionTitle {
     MotionCaptionTitle(
       text: text, startFrame: startFrame, endFrame: endFrame, x: x, y: y,
-      graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker)
+      graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker,
+      droppedMark: droppedMark)
   }
 
   /// Scales coordinates and per-title style proportionally for a scaled output canvas.
@@ -321,7 +327,7 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
     MotionCaptionTitle(
       text: text, startFrame: startFrame, endFrame: endFrame, x: x * factor, y: y * factor,
       graphemeFrames: graphemeFrames, style: style?.scaled(by: factor), alignment: alignment,
-      speaker: speaker)
+      speaker: speaker, droppedMark: droppedMark)
   }
 
   /// Graphemes shown on `frame`: Type On End shows each from its onset frame onward; the movie's

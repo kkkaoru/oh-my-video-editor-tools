@@ -153,7 +153,7 @@ public struct CaptionPlan: Codable, Equatable, Sendable {
   static let titleKeys: Set<String> = [
     "text", "startFrame", "endFrame", "x", "y", "graphemeFrames",
   ]
-  static let titleOptions: Set<String> = ["style", "alignment", "speaker"]
+  static let titleOptions: Set<String> = ["style", "alignment", "speaker", "droppedMark"]
   static let speakerKeys: Set<String> = ["id", "name", "colorTop", "colorBottom", "laneX"]
   static let speakerOptions: Set<String> = ["icon", "iconSha256", "iconBox", "faceLaneX"]
   static let nameplateKeys: Set<String> = [

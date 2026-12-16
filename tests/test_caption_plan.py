@@ -1049,6 +1049,33 @@ def test_a_page_with_room_that_bursts_is_found_and_respaced() -> None:
     assert spaced[0] >= 0 and spaced[-1] < caption_plan.integer(only["endFrame"], "endFrame")
 
 
+def test_respacing_a_burst_keeps_the_measured_last_onset() -> None:
+    """Spreading a burst page over its whole span pushed its last grapheme into the gap before
+    the next page, which read as a page break inside a word (2026-12-16)."""
+    plan = plan_of(
+        [
+            {
+                "text": "あ" * 14,
+                "startFrame": 0,
+                "endFrame": 53,
+                "x": 0,
+                "y": 0,
+                "graphemeFrames": [0, 2, 5, 6, 7, 8, 9, 10, 10, 15, 16, 17, 29, 30],
+            },
+            page("い" * 10, 53, 100),
+        ]
+    )  # fmt: skip
+    fixed = caption_plan.respace_crammed(plan)
+    only = caption_plan.rows(fixed["titles"], "titles")[0]
+    spaced = [
+        caption_plan.integer(frame, "graphemeFrames")
+        for frame in caption_plan.rows_of(only["graphemeFrames"])
+    ]
+    assert spaced[0] == 0 and spaced[-1] == 30
+    assert caption_plan.burst_run(spaced) <= 1
+    assert caption_plan.crammed_pages(fixed) == []
+
+
 def test_a_page_spread_over_its_span_is_not_a_burst() -> None:
     plan = plan_of([page("あ" * 20, 0, 100)])
     assert caption_plan.crammed_pages(plan) == []

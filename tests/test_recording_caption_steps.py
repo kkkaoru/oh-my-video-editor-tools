@@ -1806,11 +1806,13 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
         silences: list[tuple[float, float]],
         terms: tuple[str, ...],
         voice: caption_revision.VoiceMap | None = None,
+        onsets: Path | None = None,
     ) -> tuple[dict[str, object], list[object]]:
         spoken.append(words)
         assert silences == [(1.0, 2.0)]
         assert terms == ()
         assert voice == caption_revision.VoiceMap([(1.0, 2.0)], [(1.0, 2.0)])
+        assert onsets is None
         return value, []
 
     monkeypatch.setattr(

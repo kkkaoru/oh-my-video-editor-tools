@@ -638,6 +638,43 @@ def test_the_findings_name_each_unnatural_break() -> None:
     ]
 
 
+def test_a_dropped_trailing_comma_still_voices_its_page_break() -> None:
+    """A page's trailing comma is dropped from the shown text but its clause boundary stays:
+    without that evidence the break after it read as inside a word (2026-12-16)."""
+    raw = plan(
+        title("あざまーすシリカ、", 0, 10, list(range(9))),
+        title("くまりちゃん", 10, 40, list(range(10, 16))),
+    )
+    stripped = caption_plan.without_full_stops(raw)
+    assert [page.get("droppedMark") for page in pages(stripped)] == ["、", None]
+    assert caption_revision.break_findings(stripped) == []
+    assert caption_revision.break_findings(raw) == []
+    bare = {
+        **stripped,
+        "titles": [
+            {key: value for key, value in page.items() if key != "droppedMark"}
+            for page in pages(stripped)
+        ],
+    }
+    assert caption_revision.break_findings(bare) == [(10, "page", "あざまーすシリカ|くまりちゃん")]
+
+
+def test_a_stamped_plan_still_gets_the_idempotent_repairs() -> None:
+    """A plan already at the current revision keeps no trailing comma and no crammed page:
+    the repairs are properties of the plan, so upgrading re-applies them (2026-12-16)."""
+    stamped = plan(
+        spoken("集まってないんですけど、", 0),
+        title("今日はネタ帳を", 40, 100, [40] * 7),
+        captionRevision=caption_plan.REVISION,
+    )
+    new, _ = caption_revision.upgraded(stamped, "集まってないんですけど今日はネタ帳を")
+    assert [page["text"] for page in pages(new)] == ["集まってないんですけど", "今日はネタ帳を"]
+    assert pages(new)[0]["droppedMark"] == "、"
+    assert len(set(caption_revision.onset_frames(pages(new)[1]))) == 7
+    again, _ = caption_revision.upgraded(new, "集まってないんですけど今日はネタ帳を")
+    assert again == new
+
+
 def test_a_natural_plan_has_no_findings_and_a_far_page_is_not_one() -> None:
     assert (
         caption_revision.break_findings(
@@ -1054,6 +1091,14 @@ def test_the_plan_keeps_the_reveal_tail_visible_before_the_page_ends() -> None:
     assert int(str(fitted[0]["endFrame"])) - onsets[-1] >= 9
 
 
+def test_a_page_opens_at_its_first_grapheme_not_an_earlier_later_one() -> None:
+    """A later grapheme placed before the first must not start the page: that drew it blank."""
+    page = title("あと", 40, 80, [60, 40])
+    fitted = caption_revision._fitted([page], 4000, 30)
+    assert fitted[0]["startFrame"] == 60
+    assert fitted[0]["graphemeFrames"] == [60, 60]
+
+
 def test_a_page_whose_words_run_past_the_next_keeps_them_and_the_next_waits() -> None:
     """Two pages whose measured onsets cross: no character moves before its own onset.
 
@@ -1076,6 +1121,36 @@ def test_a_page_whose_words_run_past_the_next_keeps_them_and_the_next_waits() ->
     assert int(str(moved[1]["startFrame"])) == 43
     assert moved[1]["graphemeFrames"] == [43, 45]
     caption_plan.validate(plan(*moved, frames=300))
+
+
+def test_a_repeated_phrase_is_placed_on_its_own_saying_not_the_one_before() -> None:
+    """A token already placed on the previous page is not said again on the next page."""
+    first = title("あい", 30, 45, [30, 33])
+    second = title("あい", 60, 75, [60, 63])
+    tokens = [
+        {"text": "あ", "start": 1.0},
+        {"text": "い", "start": 1.1},
+        {"text": "あ", "start": 2.0},
+        {"text": "い", "start": 2.1},
+    ]
+    moved = caption_revision.timed_to_onsets([first, second], tokens, rate=30, frames=300)
+    assert caption_revision.onset_frames(moved[1]) == [60, 63]
+
+
+def test_a_late_clocked_page_takes_the_first_saying_after_the_previous_page() -> None:
+    """A page clocked late still starts on the first unused saying, not a later one."""
+    previous = title("まえ", 0, 15, [0, 6])
+    page = title("あい", 90, 105, [90, 93])
+    tokens = [
+        {"text": "ま", "start": 0.0},
+        {"text": "え", "start": 0.2},
+        {"text": "あ", "start": 1.0},
+        {"text": "い", "start": 1.1},
+        {"text": "あ", "start": 2.0},
+        {"text": "い", "start": 2.1},
+    ]
+    moved = caption_revision.timed_to_onsets([previous, page], tokens, rate=30, frames=300)
+    assert caption_revision.onset_frames(moved[1]) == [30, 33]
 
 
 def test_a_run_of_matched_characters_wins_over_a_far_paging_clock() -> None:
@@ -1341,3 +1416,53 @@ def test_onsets_are_clamped_into_the_pages_own_span() -> None:
     """The guard the silence split uses: never below the page's start, never at its end."""
     assert caption_revision.in_span([99, 100, 150, 200], 100, 200) == [100, 100, 150, 199]
     assert caption_revision.in_span([7], 40, 7) == [40]
+
+
+def test_a_page_starting_off_the_measured_onset_is_found(tmp_path: Path) -> None:
+    """The same-class detector: a page clocked by the old pager starts off the voice."""
+    onsets = tmp_path / "onsets.json"
+    onsets.write_text(
+        json.dumps(
+            {"tokens": [{"text": "た", "start": 1.0}, {"text": "だ", "start": 1.1}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    good = caption_revision.plan_on_onsets(plan(title("ただ", 0, 100, [0, 1]), frames=300), onsets)
+    assert caption_revision.onset_findings(good, onsets) == []
+    bad = plan(title("ただ", 40, 100, [40, 43]), frames=300)
+    assert caption_revision.onset_findings(bad, onsets) == [(40, "off onset", "0.33s ただ")]
+
+
+def test_a_word_split_across_pages_without_a_pause_is_joined() -> None:
+    """A page break inside a word with no pause is not a break the speaker made."""
+    titles = pages(
+        plan(
+            title("ラー", 0, 10, [0, 5]),
+            title("メン", 10, 20, [10, 15]),
+            title("あいうえ", 20, 30, [20, 22, 24, 26]),
+            frames=300,
+        )
+    )
+    joined, pairs = caption_revision.join_word_pages(titles, "ラーメンあいうえ", (), 30)
+    assert [page["text"] for page in joined] == ["ラーメン", "あいうえ"]
+    assert pairs == [("ラー", "メン")]
+    assert [page["text"] for page in joined] == ["ラーメン", "あいうえ"]
+
+
+def test_a_phrase_said_twice_on_either_saying_is_on_the_voice(tmp_path: Path) -> None:
+    """A page paged on the second of two identical sayings already sits on measured voice, so
+    moving it to the first is no correction (measured 2026-12-16: 炙りカルビ、炙りカルビ)."""
+    onsets = tmp_path / "onsets.json"
+    marks = "炙りカルビ、炙りカルビ"
+    tokens = [
+        {"text": mark, "start": 1.0 + step * 0.1 + saying * 0.3}
+        for saying in range(2)
+        for step, mark in enumerate(marks)
+    ]
+    onsets.write_text(json.dumps({"tokens": tokens}, ensure_ascii=False), encoding="utf-8")
+    frames = [round((1.3 + step * 0.1) * 30) for step in range(len(marks))]
+    on_second = plan(title(marks, frames[0], frames[-1] + 5, frames), frames=600)
+    assert caption_revision.onset_findings(on_second, onsets) == []
+    off = plan(title(marks, 60, 200, [60] * len(marks)), frames=600)
+    assert caption_revision.onset_findings(off, onsets) != []

@@ -1316,13 +1316,24 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     spoken = "".join(text for text, _, _ in words)
     terms = caption_revision.glossary_terms(front.glossary_files(pipeline.data))
     voice = caption_revision.voice_map(pipeline.text("ffmpeg"), heard)
-    plan, _ = caption_revision.upgraded(built, spoken, silences=silences, terms=terms, voice=voice)
     onsets = voice_onsets_path(pipeline)
     if not onsets.is_file():
         onsets = onsets_path(pipeline)
-    if onsets.is_file():
-        plan = caption_revision.plan_on_onsets(plan, onsets)
+    # The measured onsets are the clock paging sees: timing the plan after the pager chose its
+    # page edges opens holes inside a page the pager never measured, and a pause then falls inside
+    # one page instead of ending it (2026-12-16: sparse findings 163 -> 20, silences 9 -> 2).
+    plan, _ = caption_revision.upgraded(
+        built,
+        spoken,
+        silences=silences,
+        terms=terms,
+        voice=voice,
+        onsets=onsets if onsets.is_file() else None,
+    )
     plan = speaker_plan(pipeline, run, plan)
+    # A page opens when its first grapheme does: starting earlier draws an empty page (``late``).
+    if plan.get("titles"):
+        plan = caption_plan.started_with_first_grapheme(plan)
     if plan.get("version") == caption_plan.SPEAKERS_VERSION:
         written = speaker_caption_plan.write(plan, movie, {})
     else:

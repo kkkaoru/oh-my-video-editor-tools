@@ -51,7 +51,7 @@ STYLE_KEYS = frozenset(
      "bottomLocation", "outputGamma"}
 )  # fmt: skip
 TITLE_KEYS = frozenset({"text", "startFrame", "endFrame", "x", "y", "graphemeFrames"})
-TITLE_OPTIONAL = frozenset({"style", "alignment", "speaker"})
+TITLE_OPTIONAL = frozenset({"style", "alignment", "speaker", "droppedMark"})
 PLAN_KEYS = frozenset(
     {"version", "clock", "movie", "burned", "width", "height", "rate", "frames", "style",
      "titles", "nameplate"}
@@ -72,7 +72,7 @@ MINIMUM_FLASH_GRAPHEMES = 5
 MINIMUM_FLASH_COLLISION = 3
 SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
-REVISION_KEY, REVISION = "captionRevision", 39
+REVISION_KEY, REVISION = "captionRevision", 40
 # The user's ground truth for pages the pipeline misheard, as ``restated`` recorded it.
 RESTATEMENTS_KEY = "restatements"
 RESTATEMENT_KEYS = frozenset({"asr", "text", "startFrame"})
@@ -732,7 +732,9 @@ def without_full_stops(plan: dict[str, object]) -> dict[str, object]:
         text = str(item["text"])
         pairs = list(zip(regex.findall(r"\X", text), rows_of(item["graphemeFrames"]), strict=True))
         kept = [(cluster, at) for cluster, at in pairs if cluster not in FULL_STOPS]
+        dropped = ""
         while kept and (kept[-1][0] in TERMINAL_MARKS or not kept[-1][0].strip()):
+            dropped = kept[-1][0] if kept[-1][0] in TERMINAL_MARKS else dropped
             kept.pop()
         while kept and (kept[0][0] in TERMINAL_MARKS or not kept[0][0].strip()):
             kept.pop(0)
@@ -742,7 +744,16 @@ def without_full_stops(plan: dict[str, object]) -> dict[str, object]:
         if bare == text:
             titles.append(item)
         else:
-            titles.append({**item, "text": bare, "graphemeFrames": [at for _, at in kept]})
+            # A dropped leading mark cannot open the page: its first shown grapheme does. The
+            # dropped trailing mark stays as evidence of the clause boundary the mark voiced, so
+            # the break after this page is not re-read as inside a word (break_findings).
+            titles.append({
+                **item,
+                "text": bare,
+                "graphemeFrames": [at for _, at in kept],
+                **({} if not dropped else {"droppedMark": dropped}),
+                **({"startFrame": kept[0][1]} if kept[0][0] != pairs[0][0] else {}),
+            })  # fmt: skip
     return validate({**plan, "titles": titles})
 
 
@@ -821,6 +832,16 @@ def spaced_page(
         backward.append(min(onset, backward[-1] - 1) if backward else onset)
     backward.reverse()
     candidates.append(backward)
+    # Spread evenly between the measured first and last onsets so the trailing gap to the next
+    # page stays as measured; spreading over the whole span pushed the last grapheme into it.
+    first, last = onsets[0], onsets[-1]
+    if len(onsets) > 1 and last > first:
+        candidates.append(
+            [
+                first + round(slot * (last - first) / (len(onsets) - 1))
+                for slot in range(len(onsets))
+            ]
+        )
     candidates.append([start + (slot * span) // len(onsets) for slot in range(len(onsets))])
     for candidate in candidates:
         if all(start <= frame < end for frame in candidate) and not flashes(

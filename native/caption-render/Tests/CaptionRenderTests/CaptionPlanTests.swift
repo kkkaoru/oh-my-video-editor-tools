@@ -126,6 +126,18 @@ struct CaptionPlanTests {
     #expect(decoded.titles.count == 2)
   }
 
+  @Test func acceptsTheDroppedMarkWithoutFullStops() throws {
+    // `without_full_stops` keeps a dropped trailing mark as evidence of the clause boundary;
+    // refusing the key drew no captions in TranscriptViewer.
+    let data = Data(
+      String(decoding: Self.plan(), as: UTF8.self).replacingOccurrences(
+        of: #""graphemeFrames": [0, 4]"#, with: #""graphemeFrames": [0, 4], "droppedMark": "、""#
+      ).utf8)
+    let decoded = try CaptionPlan.decode(data)
+    #expect(decoded.titles[0].droppedMark == "、")
+    #expect(decoded.titles[0].text == "口I")
+  }
+
   @Test func recognisesLowercaseDigests() {
     #expect(CaptionNameplate.isDigest(String(repeating: "0f", count: 32)))
     #expect(!CaptionNameplate.isDigest(String(repeating: "0g", count: 32)))
