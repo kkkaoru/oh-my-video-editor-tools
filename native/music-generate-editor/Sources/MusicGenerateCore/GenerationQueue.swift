@@ -64,9 +64,6 @@ public struct GenerationQueue: Codable, Hashable, Sendable {
         guard let data = try? JSONEncoder().encode(self) else { return }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Written through a sibling so a crash mid-write cannot leave half a queue behind.
-        let temporary = url.appending(path: "\(UUID().uuidString).tmp")
-        guard (try? data.write(to: temporary)) != nil else { return }
-        _ = try? FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        try? data.write(to: url, options: .atomic)
     }
 }
