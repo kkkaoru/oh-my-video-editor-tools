@@ -189,6 +189,17 @@ def test_only_videos_beyond_the_newest_are_offloaded_and_only_when_proven(
     assert logged == ["offload"]
 
 
+def test_a_kept_month_is_never_offloaded_however_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relief, "KEEP_VIDEOS", 0)
+    rows: list[dict[str, object]] = [video(tmp_path, number) for number in range(3)]
+    rows[1]["broadcastStartJST"] = "2026-11-05 18:30:14 JST"
+    rows[2]["broadcastStartJST"] = "2026-12-02 21:00:00 JST"
+    assert [row[0] for row in relief.offload_rows(rows)] == ["replay-0", "replay-0"]
+    assert relief.kept_month(rows[1]) and not relief.kept_month(rows[0])
+
+
 def test_an_unreachable_r2_client_skips_offloading_and_keeps_every_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

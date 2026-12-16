@@ -37,6 +37,8 @@ GIB = disk_budget.GIB
 KEEP_DAYS = 7.0
 SHORT_KEEP_DAYS = 1.0
 KEEP_VIDEOS = 14
+# Broadcast months that stay on the SSD (user order 2026-12-15), whatever the targets say.
+KEEP_MONTHS = frozenset({"2026-11", "2026-12"})
 MIN_BYTES = 1024 * 1024
 BOOT_TARGET = 150 * GIB
 SSD_TARGET = 400 * GIB
@@ -199,6 +201,11 @@ def broadcast_start(row: dict[str, object]) -> str:
     return str(row.get("broadcastStartJST", ""))
 
 
+def kept_month(row: dict[str, object]) -> bool:
+    """True for a broadcast in a month the user keeps on disk."""
+    return broadcast_start(row)[:7] in KEEP_MONTHS
+
+
 def videos(catalog: Path) -> list[dict[str, object]]:
     """Catalogued videos, oldest broadcast first."""
     rows = record(json.loads(catalog.read_text(encoding="utf-8")))["videos"]
@@ -229,7 +236,8 @@ def source_paths(edits: Path) -> Iterator[Path]:
 
 def offload_rows(rows: list[dict[str, object]]) -> Iterator[tuple[str, str, Path, str]]:
     """(recording, role, local path, R2 key) of every old video's files on disk, oldest first."""
-    for row in rows[: max(0, len(rows) - KEEP_VIDEOS)]:
+    eligible = [row for row in rows if not kept_month(row)]
+    for row in eligible[: max(0, len(eligible) - KEEP_VIDEOS)]:
         found = RECORDING.search(str(row.get("id", "")))
         if found is None:
             continue
@@ -302,11 +310,19 @@ def relieve(checkout: Path, *, apply: bool, now: float) -> dict[str, int]:
     held = record(json.loads(settings.read_text(encoding="utf-8"))).get("retirementHold")
     rows = videos(checkout / "web-viewer/catalog.published.json")
     protected = {*catalogued_paths(rows), *source_paths(checkout / "edits")}
-    keep = Keep(
-        frozenset({*running_recordings(), *(map(str, held) if isinstance(held, list) else ())}),
-        frozenset(found for found in map(inode, protected) if found is not None),
-        now - KEEP_DAYS * 86400,
+    # A kept month's recordings stay on the SSD (user order 2026-12-15): their finals are not
+    # offloaded and their SSD intermediates are not retired. The boot volume's own work
+    # intermediates are not the SSD copy, so they keep following ``SHORT_KEEP_DAYS``.
+    kept_months = {
+        found[0] for row in rows if kept_month(row)
+        for found in [RECORDING.search(str(row.get("id", "")))] if found
+    }  # fmt: skip
+    running = frozenset(
+        {*running_recordings(), *(map(str, held) if isinstance(held, list) else ())}
     )
+    inodes = frozenset(found for found in map(inode, protected) if found is not None)
+    boot_keep = Keep(running, inodes, now - KEEP_DAYS * 86400)
+    keep = replace(boot_keep, recordings=running | kept_months)
     log = checkout / "edits/work/disk-relief.jsonl"
     deliveries = Path(str(defaults["deliveryRoot"]))
     media = Path(str(record(defaults["captions"])["mediaRoot"]))
@@ -323,11 +339,12 @@ def relieve(checkout: Path, *, apply: bool, now: float) -> dict[str, int]:
     boot_roots = [*unreferenced_work(work, named), work / "recordings"]
     outcome: dict[str, int] = {}
     short = replace(keep, cutoff=now - SHORT_KEEP_DAYS * 86400)
-    for label, volume, target, roots, recordings in (
-        ("boot", checkout, BOOT_TARGET, boot_roots, work / "recordings"),
-        ("ssd", deliveries, SSD_TARGET, ssd_roots, media),
+    boot_short = replace(boot_keep, cutoff=now - SHORT_KEEP_DAYS * 86400)
+    for label, volume, target, roots, recordings, active, active_short in (
+        ("boot", checkout, BOOT_TARGET, boot_roots, work / "recordings", boot_keep, boot_short),
+        ("ssd", deliveries, SSD_TARGET, ssd_roots, media, keep, short),
     ):
-        passes = ((roots, keep), ([recordings], short))
+        passes = ((roots, active), ([recordings], active_short))
         outcome[label] = sum(
             clear_oldest(
                 candidates_under(folders, kept),
