@@ -33,6 +33,46 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// One step of the high-quality pass as the Viewer's bar names it (user, 2026-12-16).
+struct HQStep: Identifiable, Equatable, Sendable {
+    let id: String
+    var title: String
+    var detail: String
+    /// 0...1 within this step; the whole pass's fraction is the model's own.
+    var fraction: Double
+    var isDone: Bool
+}
+
+/// What the builder last wrote beside its staging picture: the stage, the frames done and the
+/// seconds it expects to need (`replay.export_upscale.BuildProgress`).
+struct HQProgress: Equatable, Sendable {
+    var stage: String
+    var parts: Int
+    var frames: Int
+    var done: Int
+    var elapsedSeconds: Double
+    var remainingSeconds: Double?
+
+    init?(_ data: Data) {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let stage = raw["stage"] as? String
+        else { return nil }
+        self.stage = stage
+        self.parts = raw["parts"] as? Int ?? 0
+        self.frames = raw["frames"] as? Int ?? 0
+        self.done = raw["done"] as? Int ?? 0
+        self.elapsedSeconds = raw["elapsedSeconds"] as? Double ?? 0
+        self.remainingSeconds = raw["remainingSeconds"] as? Double
+    }
+
+    /// The pass's own progress 0...1: parts take the first 0.85, the join the rest.
+    var fraction: Double {
+        if stage == "join" { return 0.9 }
+        guard frames > 0 else { return 0 }
+        return 0.85 * min(max(Double(done) / Double(frames), 0), 1)
+    }
+}
+
 /// The high-quality pass the export runs after it writes its movie: `replay.export_upscale` rebuilds the
 /// picture through the existing Real-ESRGAN columns at 1080p, one part per clip range so each
 /// range's frames are made on one backend (user, 2026-11-22).
@@ -91,6 +131,18 @@ enum ExportHighQuality {
             path: movie.deletingPathExtension().lastPathComponent + ".upscaled.mp4")
     }
 
+    /// The progress file `build` writes beside its staging picture while it runs.
+    nonisolated static func progressURL(for movie: URL) -> URL {
+        staging(for: movie).deletingLastPathComponent().appending(
+            path: staging(for: movie).lastPathComponent + ".upscale-progress.json")
+    }
+
+    /// What `build` last reported, nil before its first write.
+    nonisolated static func readProgress(_ url: URL) -> HQProgress? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return HQProgress(data)
+    }
+
     /// The receipt `build` writes: the staging name plus `.upscale.json`, not `.json`, so
     /// `verify` reads the file that exists instead of failing on a path of its own (user,
     /// 2026-11-23).
@@ -114,7 +166,7 @@ enum ExportHighQuality {
                 atPath: folder.path(percentEncoded: false))) ?? []
         return names.filter {
             $0.hasSuffix(".upscale-config.json") || $0.hasSuffix(".upscaled-upscale")
-                || $0.hasSuffix(".upscale.json")
+                || $0.hasSuffix(".upscale.json") || $0.hasSuffix(".upscale-progress.json")
         }.sorted()
     }
 
@@ -184,6 +236,7 @@ enum ExportHighQuality {
         defer {
             try? FileManager.default.removeItem(at: configURL)
             try? FileManager.default.removeItem(at: receipt(for: movie))
+            try? FileManager.default.removeItem(at: progressURL(for: movie))
         }
         try? FileManager.default.removeItem(at: staging)
         // Cancellable, so cancelling the export ends the builder instead of leaving it to make a
@@ -226,5 +279,6 @@ enum ExportHighQuality {
         try? FileManager.default.removeItem(
             at: staging.deletingLastPathComponent().appending(
                 path: staging.deletingPathExtension().lastPathComponent + "-upscale"))
-        return .applied    }
+        return .applied
+    }
 }

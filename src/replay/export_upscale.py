@@ -23,6 +23,7 @@ the upscale ran rather than passed the input through.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -33,6 +34,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+
+import numpy as np
 
 from replay import face_columns_remote as remote
 from replay import gpu_lease, remote_orchestra, worker_budget
@@ -60,6 +63,10 @@ LOCAL = "mac"
 COLUMN_OVERLAP = 64
 # A job nobody has written to for this long is not progressing, and ``status`` says so.
 STALL_SECONDS = 900
+# The build's progress beside its output: stage, part and frame, so the Viewer's bar names the
+# step and the work left (user, 2026-12-16).
+PROGRESS_SUFFIX = ".upscale-progress.json"
+PROGRESS_EVERY = 0.5
 PARENT_POLL_SECONDS = 5
 # A claim older than this is a host that died: its part is offered again instead of never made.
 CLAIM_STALE_SECONDS = 900
@@ -70,6 +77,20 @@ ENCODER = [
     "-tag:v", "avc1", "-pix_fmt", "yuv420p",
 ]  # fmt: skip
 STREAM = {"codec_name": "h264", "pix_fmt": "yuv420p"}
+# Sharpness equalisation: a clip range whose content is softer than the movie's own median (a soft
+# source shot, a cut into a blurrier one) comes out of the super-resolution pass softer than its
+# neighbours, so the delivered picture changes sharpness from one range to the next (user,
+# 2026-12-16). Each part's own sharpness is measured and the soft ones are sharpened back up to the
+# movie's median, so the gain comes from the measurement instead of a per-movie setting.
+SHARP_WIDTH = 360
+SHARP_SAMPLES = 5
+SHARP_TOLERANCE = 0.92
+SHARP_GAIN = 0.1
+SHARP_MAX_AMOUNT = 5.0
+SHARP_PASSES = 3
+SHARP_STEP = 0.3
+SHARP_RADIUS = 5
+SHARP_MAX_RADIUS = 13
 
 
 def encoder_args(threads: int | None = None) -> list[str]:
@@ -235,12 +256,21 @@ def part_command(frames: int, canvas: tuple[int, int], size: tuple[int, int], ra
     ]  # fmt: skip
 
 
+def part_progress(part: Part) -> Path:
+    """Where a running part writes its frame count."""
+    return part.movie.with_suffix(".progress.json")
+
+
 def make_local(movie: Movie, part: Part, *, model: Path, size: tuple[int, int],
-               checkout: Path) -> str:  # fmt: skip
+               checkout: Path,
+               report: Callable[[Part, int], None] | None = None) -> str:  # fmt: skip
     """One part here, the Neural Engine and the GPU together, straight into its encoder."""
     part.job.write_text(json.dumps(job_for(movie, part, model)) + "\n", encoding="utf-8")
     environment = {**os.environ, "PYTHONPATH": str(checkout / "src")}
-    upscale = [str(checkout / SR_PYTHON), "-B", "-m", "replay.face_columns_sr", str(part.job)]
+    watch = part_progress(part)
+    watch.unlink(missing_ok=True)
+    upscale = [str(checkout / SR_PYTHON), "-B", "-m", "replay.face_columns_sr", str(part.job),
+               "--progress", str(watch)]  # fmt: skip
     canvas = geometry(movie)[2]
     encode = [
         "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -251,11 +281,24 @@ def make_local(movie: Movie, part: Part, *, model: Path, size: tuple[int, int],
     with subprocess.Popen(upscale, stdout=subprocess.PIPE, env=environment,
                           stdin=subprocess.DEVNULL) as upscaler:  # fmt: skip
         encoder = subprocess.run(encode, stdin=upscaler.stdout, check=False)
+        while report is not None and upscaler.poll() is None:
+            report(part, frame_progress(watch))
+            time.sleep(PROGRESS_EVERY)
+    watch.unlink(missing_ok=True)
     if upscaler.returncode or encoder.returncode:
         raise ReplayError(f"Upscaling ({upscaler.returncode}) or encoding "
                           f"({encoder.returncode}) failed for {part.movie.name}")  # fmt: skip
     remote.verify(part.movie, part.frames, size, STREAM)
     return LOCAL
+
+
+def frame_progress(path: Path) -> int:
+    """The frames a part has written, or 0 when it has not said yet."""
+    try:
+        found = record(json.loads(path.read_text(encoding="utf-8"))).get("done")
+    except (OSError, ValueError):
+        return 0
+    return found if isinstance(found, int) and found > 0 else 0
 
 
 def make_remote(part: Part, host: str, *, movie: Movie, model: Path, size: tuple[int, int],
@@ -323,7 +366,8 @@ def push_tensors(parts: Sequence[Part], host: str, *, movie: Movie, model: Path,
 
 def remote_parts(parts: Sequence[Part], host: str, *, movie: Movie, model: Path,
                  size: tuple[int, int], checkout: Path, made: dict[int, str],
-                 front_of: Callable[[], int]) -> None:  # fmt: skip
+                 front_of: Callable[[], int],
+                 progress: BuildProgress | None = None) -> None:  # fmt: skip
     """Parts from the back on ``host`` while this machine goes forward; a failure leaves its
     part here."""
     lock = threading.Lock()
@@ -347,9 +391,12 @@ def remote_parts(parts: Sequence[Part], host: str, *, movie: Movie, model: Path,
         try:
             push_tensors(parts, host, movie=movie, model=model, checkout=checkout)
             while (part := take()) is not None:
+                started = time.monotonic()
                 try:
                     made[part.index] = make_remote(part, host, movie=movie, model=model,
                                                    size=size, checkout=checkout)  # fmt: skip
+                    if progress is not None:
+                        progress.finish(part.index, host, time.monotonic() - started)
                 except (ReplayError, subprocess.CalledProcessError, OSError) as error:
                     remote.log(f"stopped, {part.movie.name} is made here: {error}")
                     part.claim.unlink(missing_ok=True)
@@ -364,6 +411,85 @@ def host_of(order: Sequence[str]) -> str | None:
     """The first backend in ``order`` that answers and is set up, if it is not this machine."""
     found = remote_orchestra.first_ready_remote(",".join(order))
     return found if found != LOCAL else None
+
+
+def sharpness(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
+    """``path``'s picture sharpness: the median mean gradient of a few grey frames."""
+    run = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", str(path),
+         "-vf", f"fps=5,scale={SHARP_WIDTH}:-2,format=gray", "-frames:v", str(SHARP_SAMPLES),
+         "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        capture_output=True, check=False,
+    )  # fmt: skip
+    if run.returncode:
+        raise ReplayError(f"{path.name} cannot be measured: {run.stderr.decode().strip()}")
+    pixels = np.frombuffer(run.stdout, np.uint8)
+    width = SHARP_WIDTH
+    height = len(pixels) // (SHARP_SAMPLES * width) or 0
+    frames = pixels[: len(pixels) - len(pixels) % (width * height)].reshape(-1, height, width)
+    if not len(frames) or height < 8:
+        raise ReplayError(f"{path.name} gave no frame to measure")
+    band = frames[:, int(height * 0.30) : int(height * 0.86), int(width * 0.15) : int(width * 0.85)]
+    gray = band.astype(np.float32)
+    grade = (
+        np.abs(np.diff(gray, axis=2)).mean(axis=(1, 2))
+        + np.abs(np.diff(gray, axis=1)).mean(axis=(1, 2))
+    ) / 2
+    return float(np.median(grade))
+
+
+def unsharp_radius(width: int) -> int:
+    """The luma unsharp matrix that sharpens ``width`` as a 720-wide picture is sharpened."""
+    scaled = round(SHARP_RADIUS * width / 720)
+    odd = scaled if scaled % 2 else scaled + 1
+    return max(3, min(SHARP_MAX_RADIUS, odd))
+
+
+def sharpen_part(part: Part, radius: int, amount: float, *, ffmpeg: str = "ffmpeg") -> None:
+    """Writes ``part`` again with its luma unsharpened by ``amount``, same frames and rate."""
+    staged = part.movie.with_name(f".{part.movie.stem}-sharp{part.movie.suffix}")
+    run = subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(part.movie),
+         "-vf", f"unsharp={radius}:{radius}:{amount:.2f}:{radius}:{radius}:0.0",
+         "-an", *encoder_args(), str(staged)],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if run.returncode or probe(staged).frames != part.frames:
+        staged.unlink(missing_ok=True)
+        raise ReplayError(f"Sharpening {part.movie.name} failed: {run.stderr.strip()}")
+    staged.replace(part.movie)
+
+
+def equalize(parts: Sequence[Part], *, ffmpeg: str = "ffmpeg") -> dict[int, float]:
+    """Sharpens each part whose picture is softer than the movie's median up to that median.
+
+    Returns each part's sharpness after the pass. A movie with one part has no median to compare
+    with, so it is left as it is.
+    """
+    measured = {part.index: sharpness(part.movie, ffmpeg=ffmpeg) for part in parts}
+    if len(measured) < 2:
+        return measured
+    target = float(np.median(list(measured.values())))
+    for part in parts:
+        value = measured[part.index]
+        if value <= 0 or value >= target * SHARP_TOLERANCE:
+            continue
+        radius = unsharp_radius(probe(part.movie).width)
+        slope = 0.0
+        for _ in range(SHARP_PASSES):
+            if value >= target * SHARP_TOLERANCE:
+                break
+            if slope > 0:
+                amount = (target - value) / slope
+            else:
+                amount = (target / value - 1) / SHARP_GAIN
+            amount = min(SHARP_MAX_AMOUNT, max(SHARP_STEP, amount))
+            before = value
+            sharpen_part(part, radius, amount, ffmpeg=ffmpeg)
+            value = sharpness(part.movie, ffmpeg=ffmpeg)
+            measured[part.index] = value
+            slope = (value - before) / amount
+    return measured
 
 
 def fresh(part: Part, movie: Movie) -> bool:
@@ -381,7 +507,8 @@ def fresh(part: Part, movie: Movie) -> bool:
 
 
 def run_parts(parts: Sequence[Part], movie: Movie, *, model: Path, size: tuple[int, int],
-              checkout: Path, order: Sequence[str]) -> dict[int, str]:  # fmt: skip
+              checkout: Path, order: Sequence[str],
+              progress: BuildProgress | None = None) -> dict[int, str]:  # fmt: skip
     """Every part made once: the host from the back, this machine forward."""
     made: dict[int, str] = {}
     front = 0
@@ -396,7 +523,7 @@ def run_parts(parts: Sequence[Part], movie: Movie, *, model: Path, size: tuple[i
             target=remote_parts, daemon=True,
             args=(parts, host),
             kwargs={"movie": movie, "model": model, "size": size, "checkout": checkout,
-                    "made": made, "front_of": front_of})  # fmt: skip
+                    "made": made, "front_of": front_of, "progress": progress})  # fmt: skip
         thread.start()
     lease = gpu_lease.root()
     for part in parts:
@@ -411,10 +538,17 @@ def run_parts(parts: Sequence[Part], movie: Movie, *, model: Path, size: tuple[i
                                  job="face-columns"):  # fmt: skip
                 if fresh(part, movie):
                     break
+                started = time.monotonic()
+                report = None if progress is None else (
+                    lambda given, done: progress.update(given.index, done))  # fmt: skip
                 made[part.index] = make_local(movie, part, model=model, size=size,
-                                              checkout=checkout)  # fmt: skip
+                                              checkout=checkout, report=report)  # fmt: skip
+                if progress is not None:
+                    progress.finish(part.index, LOCAL, time.monotonic() - started)
                 if not fresh(part, movie):
                     raise ReplayError(f"{part.movie.name} is not its {part.frames} frames")
+        if progress is not None and part.index not in made:
+            progress.finish(part.index, LOCAL, 0.0)
     if thread is not None:
         thread.join()
     return made
@@ -445,9 +579,22 @@ def joined(parts: Sequence[Part], movie: Movie, output: Path, *, folder: Path,
 
 
 def receipt_of(config: Mapping[str, object], movie: Movie, output: Path,
-               made: Mapping[int, str], size: tuple[int, int]) -> dict[str, object]:  # fmt: skip
+               made: Mapping[int, str], size: tuple[int, int],
+               timings: Mapping[int, float] | None = None) -> dict[str, object]:  # fmt: skip
     """What ``verify`` reads: the target, the written size and each part's backend."""
     written = probe(output)
+    rows: list[dict[str, object]] = []
+    for index, frames in enumerate(counts(config, movie)):
+        row: dict[str, object] = {
+            "index": index,
+            "frames": frames,
+            "backend": made.get(index, LOCAL),
+        }
+        seconds = (timings or {}).get(index)
+        if seconds is not None and seconds > 0:
+            row["seconds"] = round(seconds, 3)
+            row["msPerFrame"] = round(seconds * 1000 / frames, 1)
+        rows.append(row)
     return {
         "version": VERSION, "input": str(movie.path), "output": str(output),
         "shortEdge": number(config.get("shortEdge"), "shortEdge"),
@@ -456,11 +603,80 @@ def receipt_of(config: Mapping[str, object], movie: Movie, output: Path,
         "outputFrames": written.frames, "inputFrames": movie.frames,
         "upscaled": bool(made),
         "resampled": min(written.width, written.height) == min(movie.width, movie.height),
-        "parts": [
-            {"index": index, "frames": frames, "backend": made.get(index, LOCAL)}
-            for index, frames in enumerate(counts(config, movie))
-        ],
+        "parts": rows,
     }  # fmt: skip
+
+
+class BuildProgress:
+    """The build's progress file beside its output: stage, parts and frames done.
+
+    The Viewer polls it while the pass runs, so the bar names the step and the work left
+    (user, 2026-12-16). Each part's seconds are kept for the receipt.
+    """
+
+    def __init__(self, output: Path, parts: Sequence[Part]):
+        self.path = output.with_name(output.name + PROGRESS_SUFFIX)
+        self.parts = parts
+        self.started = time.monotonic()
+        self.done = [0] * len(parts)
+        self.timings: dict[int, float] = {}
+        self.stage = "parts"
+        self.lock = threading.Lock()
+        self.written = 0.0
+
+    def frames(self) -> int:
+        return sum(self.done)
+
+    def report(self, stage: str | None = None, force: bool = False) -> None:
+        now = time.monotonic()
+        if stage is not None:
+            self.stage = stage
+        if not force and now - self.written < PROGRESS_EVERY:
+            return
+        self.written = now
+        elapsed = now - self.started
+        total = sum(part.frames for part in self.parts)
+        finished = self.frames()
+        remaining = (elapsed * (total - finished) / finished) if finished > 0 else None
+        payload: dict[str, object] = {
+            "stage": self.stage,
+            "parts": len(self.parts),
+            "frames": total,
+            "done": finished,
+            "elapsedSeconds": round(elapsed, 2),
+            "remainingSeconds": round(remaining, 1) if remaining is not None else None,
+            "part": [
+                {
+                    "index": part.index,
+                    "frames": part.frames,
+                    "done": self.done[part.index],
+                    "seconds": round(self.timings[part.index], 3)
+                    if part.index in self.timings
+                    else None,
+                }
+                for part in self.parts
+            ],
+        }
+        # A progress file the Viewer cannot read must not fail the pass.
+        with contextlib.suppress(OSError):
+            write_private_text(self.path, json.dumps(payload) + "\n")
+
+    def update(self, index: int, done: int) -> None:
+        with self.lock:
+            if 0 <= index < len(self.done):
+                self.done[index] = min(max(done, 0), self.parts[index].frames)
+            self.report()
+
+    def finish(self, index: int, backend: str, seconds: float) -> None:
+        with self.lock:
+            if 0 <= index < len(self.done):
+                self.done[index] = self.parts[index].frames
+                if seconds > 0:
+                    self.timings[index] = seconds
+            self.report(force=True)
+
+    def remove(self) -> None:
+        self.path.unlink(missing_ok=True)
 
 
 def counts(config: Mapping[str, object], movie: Movie) -> list[int]:
@@ -527,13 +743,20 @@ def build(config_path: Path, *, order: Sequence[str] | None = None) -> int:
     folder.mkdir(parents=True, exist_ok=True)
     parts = parts_of(folder, movie.frames, number(config.get("parts"), "parts"),
                      counts(config, movie))  # fmt: skip
-    made = run_parts(parts, movie, model=checkout_of() / SR_MODEL, size=size,
-                     checkout=checkout_of(),
-                     order=list(order if order is not None else default_order(config)))  # fmt: skip
-    joined(parts, movie, output, folder=folder)
-    receipt = receipt_of(config, movie, output, made, size)
-    write_private_text(output.with_name(f"{output.name}.upscale.json"),
-                       json.dumps(receipt, indent=1) + "\n")  # fmt: skip
+    progress = BuildProgress(output, parts)
+    try:
+        progress.report("parts", force=True)
+        order_now = list(order if order is not None else default_order(config))
+        made = run_parts(parts, movie, model=checkout_of() / SR_MODEL, size=size,
+                         checkout=checkout_of(), progress=progress, order=order_now)  # fmt: skip
+        equalize(parts)
+        progress.report("join", force=True)
+        joined(parts, movie, output, folder=folder)
+        receipt = receipt_of(config, movie, output, made, size, progress.timings)
+        write_private_text(output.with_name(f"{output.name}.upscale.json"),
+                           json.dumps(receipt, indent=1) + "\n")  # fmt: skip
+    finally:
+        progress.remove()
     print(json.dumps(receipt["outputSize"]))
     return 0
 
@@ -584,7 +807,7 @@ def status(folder: Path) -> int:
     """
     leftovers = sorted(
         [*folder.glob("*.upscale-config.json"), *folder.glob("*.upscaled-upscale"),
-         *folder.glob("*.upscale.json")])  # fmt: skip
+         *folder.glob("*.upscale.json"), *folder.glob(f"*{PROGRESS_SUFFIX}")])  # fmt: skip
     newest = max((path.stat().st_mtime for path in leftovers), default=0.0)
     idle = time.time() - newest if leftovers else 0.0
     report = {

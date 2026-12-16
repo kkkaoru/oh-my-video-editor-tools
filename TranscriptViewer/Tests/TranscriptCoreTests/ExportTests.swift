@@ -384,6 +384,83 @@ struct ExportModelTests {
         #expect(await ExportModel.scaleDown(movie, shortEdge: 720) == nil)
     }
 
+    /// The 720p downscale keeps at least a plain lanczos picture's detail: the high-quality pass
+    /// came out softer than a plain downscale on soft source segments (user, 2026-12-16).
+    @Test(.timeLimit(.minutes(1)))
+    func theScaleDownIsAtLeastAsSharpAsAPlainDownscale() async throws {
+        let folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appending(path: "edits/work/tv-state/scale-sharp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: folder) } }
+        let source = folder.appending(path: "soft.mp4")
+        let plain = folder.appending(path: "plain.mp4")
+        let scaled = folder.appending(path: "scaled.mp4")
+        // A blurred high-frequency pattern stands in for a soft source segment.
+        try await writeMovie(
+            [
+                "-f", "lavfi", "-i", "testsrc2=size=1080x1920:rate=30:duration=1",
+                "-vf", "gblur=sigma=2", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                source.path,
+            ])
+        try await writeMovie(
+            [
+                "-i", source.path, "-vf", "scale=720:1280:flags=lanczos",
+                "-pix_fmt", "yuv420p", "-c:v", "libx264", plain.path,
+            ])
+        _ = try FileManager.default.copyItem(at: source, to: scaled)
+        #expect(await ExportModel.scaleDown(scaled, shortEdge: 720) == nil)
+        let plainSharp = try await lumaSharpness(plain)
+        let scaledSharp = try await lumaSharpness(scaled)
+        #expect(
+            scaledSharp >= plainSharp,
+            "scaled=\(scaledSharp) plain=\(plainSharp)")
+    }
+
+    /// Runs ffmpeg with `arguments` and expects success.
+    private func writeMovie(_ arguments: [String]) async throws {
+        let process = Process()
+        process.executableURL = ExportModel.ffmpeg
+        process.arguments =
+            ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            + arguments
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    /// Mean absolute luma gradient of a movie's first frame (higher is sharper).
+    private func lumaSharpness(_ movie: URL) async throws -> Double {
+        let asset = AVURLAsset(url: movie)
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let natural = try await track.load(.naturalSize)
+        let width = Int(natural.width.rounded())
+        let height = Int(natural.height.rounded())
+        let process = Process()
+        process.executableURL = ExportModel.ffmpeg
+        process.arguments = [
+            "-nostdin", "-hide_banner", "-loglevel", "error", "-i", movie.path,
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let pixels = [UInt8](data)
+        guard pixels.count >= width * height else { return 0 }
+        var total = 0.0
+        var count = 0.0
+        let top = height * 35 / 100
+        for row in top..<height {
+            let base = row * width
+            for column in 1..<width {
+                total += Double(abs(Int(pixels[base + column]) - Int(pixels[base + column - 1])))
+                count += 1
+            }
+        }
+        return count > 0 ? total / count : 0
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func theRealExportJoinsRangesInTheGivenOrderWithOrWithoutAPlan() async throws {
         let fixture = try CaptionPlanFixture()

@@ -208,12 +208,43 @@ struct ClipImageRegistrationTests {
     }
 
     @Test func theRangeFramesAddUpOrAreLeftOut() {
-        #expect(ExportHighQuality.rangeFrames(durations: [1, 1], rate: 30, frames: 60) == [30, 30])
+        #expect(
+            ExportHighQuality.rangeFrames(durations: [1, 1], rate: 30, frames: 60) == [30, 30])
         #expect(
             ExportHighQuality.rangeFrames(durations: [1.5, 1.5], rate: 30, frames: 91) == [45, 46])
         #expect(ExportHighQuality.rangeFrames(durations: [1, 1], rate: 30, frames: 40) == [])
         #expect(ExportHighQuality.rangeFrames(durations: [], rate: 30, frames: 60) == [])
         #expect(ExportHighQuality.rangeFrames(durations: [1], rate: 0, frames: 60) == [])
+    }
+
+    /// The builder's progress file names the step and the work left, so the Viewer's bar moves
+    /// through the enhancement instead of sitting at one value (user, 2026-12-16).
+    @Test func theQualityProgressNamesItsStageFramesAndRemainingTime() throws {
+        let movie = URL(fileURLWithPath: "/movies/a.mp4")
+        #expect(
+            ExportHighQuality.progressURL(for: movie).lastPathComponent
+                == "a.upscaled.mp4.upscale-progress.json")
+        let parts = try #require(
+            HQProgress(
+                Data(
+                    #"{"stage":"parts","parts":2,"frames":120,"done":60,"elapsedSeconds":5.5,"remainingSeconds":5.5}"#
+                        .utf8)))
+        #expect(parts.stage == "parts")
+        #expect(parts.done == 60 && parts.frames == 120)
+        #expect(parts.remainingSeconds == 5.5)
+        #expect(abs(parts.fraction - 0.425) < 0.001)
+        let join = try #require(HQProgress(Data(#"{"stage":"join"}"#.utf8)))
+        #expect(join.fraction == 0.9)
+        #expect(HQProgress(Data("not json".utf8)) == nil)
+    }
+
+    /// The footer's remaining time follows the elapsed rate and stays nil until progress means
+    /// something (user, 2026-12-16).
+    @Test func theRemainingTimeFollowsTheElapsedRate() {
+        #expect(ExportModel.remainingSeconds(elapsed: 0, fraction: 0.5) == nil)
+        #expect(ExportModel.remainingSeconds(elapsed: 10, fraction: 0) == nil)
+        #expect(ExportModel.remainingSeconds(elapsed: 10, fraction: 0.5) == 10)
+        #expect(ExportModel.remainingSeconds(elapsed: 10, fraction: 1) == 0)
     }
 
     /// The receipt is the staging name plus `.upscale.json`, which is what `build` writes; a
@@ -222,6 +253,7 @@ struct ClipImageRegistrationTests {
         let movie = URL(fileURLWithPath: "/movies/a.mp4")
         #expect(ExportHighQuality.staging(for: movie).lastPathComponent == "a.upscaled.mp4")
         #expect(
-            ExportHighQuality.receipt(for: movie).lastPathComponent == "a.upscaled.mp4.upscale.json")
+            ExportHighQuality.receipt(for: movie).lastPathComponent
+                == "a.upscaled.mp4.upscale.json")
     }
 }

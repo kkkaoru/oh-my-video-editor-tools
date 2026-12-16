@@ -51,7 +51,9 @@ struct ExportPanel: View {
             // group and image position, the playback and link controls, and the group's audio were
             // separate rows (user, 2026-12-02).
             clipControls(model: model)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height
+                } action: {
                     ClipToolbarProbe.height = $0
                 }
                 .task {
@@ -94,6 +96,27 @@ struct ExportPanel: View {
                 ClipImageSheet(
                     model: model, captions: session.captions, range: range,
                     image: model.image(for: range))
+            }
+            if !model.enhancementSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.enhancementSteps) { step in
+                        HStack(spacing: 6) {
+                            Image(
+                                systemName: step.isDone
+                                    ? "checkmark.circle.fill"
+                                    : (step.fraction > 0 ? "circle.lefthalf.filled" : "circle")
+                            )
+                            .foregroundStyle(step.isDone ? .green : .secondary)
+                            Text("\(step.title): \(step.detail)")
+                                .font(.caption)
+                                .foregroundStyle(step.isDone ? .secondary : .primary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(step.title): \(step.detail)")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("enhancement-steps")
             }
             if let status = model.status {
                 HStack {
@@ -1516,9 +1539,35 @@ struct ExportFooter: View {
                 }
                 Spacer()
                 if model.isExporting {
-                    ProgressView(value: model.progress)
+                    // The current work and the whole export's time left sit above the bar; the
+                    // percentage is drawn on the bar itself (user, 2026-12-16).
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text(model.status ?? "書き出し中…")
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let left = model.remainingSeconds {
+                                Text("残り約 \(ExportModel.clock(left))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                        }
+                        .frame(maxWidth: 260, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                        let fraction = min(max(model.progress ?? 0, 0), 1)
+                        let percent = Int((fraction * 100).rounded())
+                        ZStack {
+                            ProgressView(value: fraction)
+                            Text("\(percent)%")
+                                .font(.caption2.monospacedDigit())
+                                .accessibilityHidden(true)
+                        }
                         .frame(width: 160)
                         .accessibilityLabel("書き出しの進捗")
+                        .accessibilityValue("\(percent)%")
+                    }
                     Button("キャンセル", role: .cancel) { model.cancel() }
                 } else {
                     Button("書き出し…", systemImage: "square.and.arrow.up") { panel.export() }

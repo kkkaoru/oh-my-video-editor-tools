@@ -270,6 +270,25 @@ def test_a_part_short_of_its_frames_is_not_reused(tmp_path: Path) -> None:
     assert up.fresh(part, movie) is True
 
 
+def test_a_softer_part_is_sharpened_up_to_the_movies_median(tmp_path: Path) -> None:
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    parts = up.parts_of(folder, 90, 30)
+    for part in parts:
+        source = "testsrc2=size=128x224:rate=30:d=1"
+        if part.index == 1:
+            source += ",gblur=sigma=3"
+        REAL_RUN(
+            ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", source,
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(part.movie)], check=True)  # fmt: skip
+    before = {part.index: up.sharpness(part.movie) for part in parts}
+    assert before[1] < before[0] * up.SHARP_TOLERANCE
+    after = up.equalize(parts)
+    assert after[1] >= before[0] * up.SHARP_TOLERANCE - 1e-6
+    assert after[0] == pytest.approx(before[0], rel=0.05)
+    assert after[2] == pytest.approx(before[2], rel=0.05)
+
+
 def test_a_join_refuses_parts_that_are_not_the_movies_frames(tmp_path: Path) -> None:
     movie = movie_at(tmp_path)
     folder = tmp_path / "parts"

@@ -1234,9 +1234,16 @@ final class ExportModel {
     var waveformWindowStart: Double = 0.0
     private(set) var movie: URL?
     private(set) var progress: Double?
+    /// Seconds the whole export still needs, from the builder's estimate or the elapsed rate
+    /// (user, 2026-12-16).
+    private(set) var remainingSeconds: Double?
+    /// The high-quality pass's steps while it runs, so the panel names each one and the work
+    /// left (user, 2026-12-16).
+    private(set) var enhancementSteps: [HQStep] = []
     private(set) var status: String?
     private(set) var finished: URL?
     @ObservationIgnored private(set) var task: Task<Void, Never>?
+    @ObservationIgnored private var exportStartedAt: Date?
     @ObservationIgnored private let exporter: Exporter
     @ObservationIgnored private let space: @Sendable (URL) throws -> VolumeSpace
     /// Shows a finished export in Finder.
@@ -2309,12 +2316,18 @@ final class ExportModel {
             maxShortEdge: capsAt720p ? 720 : nil, crop: crop?.crop)
         // Every joined piece is written once, so the space check covers them all.
         let seconds = max(duration, pieces().reduce(0) { $0 + $1.seconds })
-        progress = 0
+        exportStartedAt = Date()
+        setProgress(0)
         status = "書き出し中…"
         finished = nil
         task = Task { [exporter, space] in
             // Every path clears the progress, or the button stays disabled for good.
-            defer { progress = nil }
+            defer {
+                progress = nil
+                remainingSeconds = nil
+                exportStartedAt = nil
+                enhancementSteps = []
+            }
             do {
                 try await Self.checkSpace(job, seconds: seconds, space: space)
                 if music != nil {
@@ -2371,11 +2384,13 @@ final class ExportModel {
                 // The stream ends when the write does: draining it first waited on a continuation
                 // that only this task's own exit finishes, so the export wrote the movie and then
                 // stopped before its sidecars, its status and its reveal (user, 2026-12-03).
-                let drain = Task { for await fraction in fractions { progress = fraction } }
+                let drain = Task {
+                    for await fraction in fractions { setProgress(fraction) }
+                }
                 try await done
                 continuation.finish()
                 await drain.value
-                progress = 0.9
+                setProgress(0.9)
                 // Placed sound effects go on last, over the written movie, so a piece's own
                 // section offsets are measured on the finished timeline (user, 2026-11-29).
                 let placements = SEExport.placements(
@@ -2440,9 +2455,20 @@ final class ExportModel {
                 var note: String?
                 if highQuality, let checkout = BGMLibraryModel.checkout {
                     status = "高画質化中…（\(qualityTarget.label)）"
-                    // The high-quality pass holds the bar's last tenth until its own pass returns
-                    // (user, 2026-12-03).
-                    progress = 0.95
+                    // The pass's last tenth is the enhancement's own: the builder's progress file
+                    // names the step and the frames left (user, 2026-12-16).
+                    setProgress(0.9)
+                    startEnhancementSteps(outputs720p: outputs720p)
+                    let watch = ExportHighQuality.progressURL(for: output)
+                    let poller = Task { @MainActor in
+                        while !Task.isCancelled {
+                            if let found = ExportHighQuality.readProgress(watch) {
+                                applyHQProgress(found)
+                            }
+                            try? await Task.sleep(for: .milliseconds(400))
+                        }
+                    }
+                    defer { poller.cancel() }
                     let probe = await Self.frameCount(of: output)
                     let frames =
                         probe.map {
@@ -2460,8 +2486,10 @@ final class ExportModel {
                         // The cancel the user asked for reaches the panel's own cancelled state.
                         throw CancellationError()
                     case .alreadyAtTarget:
+                        finishEnhancementSteps()
                         self.qualityEdge = await ExportHighQuality.movieShortEdge(of: output)
                     case .applied:
+                        finishEnhancementSteps()
                         self.qualityEdge = await ExportHighQuality.movieShortEdge(of: output)
                         highQualityApplied = true
                     }
@@ -2472,6 +2500,7 @@ final class ExportModel {
                     let written = await ExportHighQuality.movieShortEdge(of: output), written > 720
                 {
                     status = "720pに変換中…"
+                    markStep("scale", fraction: 0.5)
                     if let why = await Self.scaleDown(output, shortEdge: 720) {
                         note = "720pにできません: \(why)"
                     } else {
@@ -2483,7 +2512,7 @@ final class ExportModel {
                 if let note {
                     status = "書き出しました: \(output.lastPathComponent)（\(note)）"
                 }
-                progress = 1
+                setProgress(1, remaining: 0)
                 workspace.activateFileViewerSelecting([output])
             } catch is CancellationError {
                 status = "書き出しをキャンセルしました"
@@ -2494,6 +2523,84 @@ final class ExportModel {
     }
 
     func cancel() { task?.cancel() }
+
+    /// The steps the high-quality pass runs: parts, join, verify, apply, then 720p when asked.
+    func startEnhancementSteps(outputs720p: Bool) {
+        var steps = [
+            HQStep(
+                id: "parts", title: "超解像（パート別）", detail: "準備中", fraction: 0,
+                isDone: false),
+            HQStep(
+                id: "join", title: "パートの結合", detail: "映像と音声をまとめる", fraction: 0,
+                isDone: false),
+            HQStep(
+                id: "verify", title: "検証", detail: "レシートを確認", fraction: 0,
+                isDone: false),
+            HQStep(
+                id: "apply", title: "反映", detail: "書き出しファイルを置き換え", fraction: 0,
+                isDone: false),
+        ]
+        if outputs720p {
+            steps.append(
+                HQStep(
+                    id: "scale", title: "720p変換", detail: "書き出しサイズに縮小", fraction: 0,
+                    isDone: false))
+        }
+        enhancementSteps = steps
+    }
+
+    /// Moves the bar and keeps the remaining time beside it: the builder's own estimate when it
+    /// has one, else the elapsed rate (user, 2026-12-16).
+    func setProgress(_ value: Double, remaining: Double? = nil) {
+        progress = value
+        let elapsed = exportStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        remainingSeconds = remaining ?? Self.remainingSeconds(elapsed: elapsed, fraction: value)
+    }
+
+    /// How long a run at the elapsed rate still needs; nil before the rate means anything.
+    nonisolated static func remainingSeconds(elapsed: Double, fraction: Double) -> Double? {
+        guard fraction > 0.02, elapsed > 0 else { return nil }
+        return max(0, elapsed * (1 - min(fraction, 1)) / fraction)
+    }
+
+    /// The builder's last report folded into the bar and the step list.
+    func applyHQProgress(_ found: HQProgress) {
+        let value = 0.9 + 0.1 * min(max(found.fraction, 0), 1)
+        setProgress(value, remaining: found.remainingSeconds)
+        let partDone =
+            found.frames > 0
+            ? min(max(Double(found.done) / Double(found.frames), 0), 1) : 0
+        let detail = "\(found.done)/\(found.frames) フレーム"
+        if found.stage == "join" {
+            markStep("parts", fraction: 1, done: true)
+            markStep("join", fraction: 0.5)
+        } else {
+            markStep("parts", detail: detail, fraction: partDone)
+        }
+        status = "高画質化中…（\(qualityTarget.label)）\(detail)"
+    }
+
+    /// Marks every step of the pass done, leaving the 720p step for the scale that follows.
+    func finishEnhancementSteps() {
+        for id in ["parts", "join", "verify", "apply"] {
+            markStep(id, fraction: 1, done: true)
+        }
+    }
+
+    private func markStep(
+        _ id: String, detail: String? = nil, fraction: Double? = nil, done: Bool? = nil
+    ) {
+        guard let index = enhancementSteps.firstIndex(where: { $0.id == id }) else { return }
+        if let detail { enhancementSteps[index].detail = detail }
+        if let fraction { enhancementSteps[index].fraction = fraction }
+        if let done { enhancementSteps[index].isDone = done }
+    }
+
+    /// `m:ss` for a remaining-seconds estimate.
+    nonisolated static func clock(_ seconds: Double) -> String {
+        let whole = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
 
     /// Scales `movie` down to `shortEdge` in place with ffmpeg. The 720p switch's picture is made
     /// from the high-quality pass's larger one rather than from the source, so the pass's detail survives the
@@ -2519,7 +2626,11 @@ final class ExportModel {
             ffmpeg,
             [
                 "-y", "-i", movie.path(percentEncoded: false),
-                "-vf", "scale=\(size.width):\(size.height):flags=lanczos",
+                // The high-quality pass's soft inputs come out softer than a plain downscale; a
+                // modest luma unsharp keeps the 720p picture at least as sharp as one (user,
+                // 2026-12-16).
+                "-vf",
+                "scale=\(size.width):\(size.height):flags=lanczos,unsharp=5:5:0.8:5:5:0.0",
                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "copy", "-movflags", "+faststart",
                 staged.path(percentEncoded: false),
