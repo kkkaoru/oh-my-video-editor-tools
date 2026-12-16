@@ -66,6 +66,21 @@ def test_slots_are_copied_or_resampled_to_their_exact_length(tmp_path: Path) -> 
     assert tempo.run(voice, tmp_path / "missing.json", tmp_path / "out") == receipt
 
 
+def test_the_kernel_table_matches_the_exact_kaiser_sinc_kernel() -> None:
+    samples = np.random.default_rng(0).integers(-3000, 3000, size=(400, 2)).astype(np.float64)
+    positions = np.arange(100, dtype=np.float64) * 1.0000123 + 40
+    cutoff = 1.0
+    base = np.floor(positions).astype(np.int64)
+    offsets = np.arange(-tempo.HALF_TAPS + 1, tempo.HALF_TAPS + 1)
+    distance = offsets[None, :] - (positions - base)[:, None]
+    window = np.i0(
+        tempo.KAISER_BETA * np.sqrt(np.clip(1 - (distance / tempo.HALF_TAPS) ** 2, 0, None))
+    )
+    kernel = cutoff * np.sinc(cutoff * distance) * window / np.i0(tempo.KAISER_BETA)
+    exact = np.einsum("nk,nkc->nc", kernel, samples[base[:, None] + offsets[None, :]])
+    assert np.max(np.abs(tempo.interpolated(samples, positions, cutoff) - exact)) < 1e-2
+
+
 def test_full_scale_overshoot_is_clipped_and_counted(tmp_path: Path) -> None:
     voice = tmp_path / "voice.wav"
     square = np.where(np.arange(4_000) % 40 < 20, 32767, -32768).astype("<i2")
