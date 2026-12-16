@@ -51,7 +51,7 @@ def restore_if_offloaded(path: Path, *, root: Path, session: Session = r2_worker
     if path.exists():
         return False
     entry = delivery_offload.offloaded(root, path)
-    if entry is None:
+    if entry is None or entry.method == delivery_offload.APPROVED_DELETE:
         return False
     fetch(root, role=entry.role, path=Path(entry.local_path), session=session)
     return True

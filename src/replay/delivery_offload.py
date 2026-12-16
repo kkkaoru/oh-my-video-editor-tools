@@ -42,7 +42,9 @@ UPLOAD_METHOD: Final[str] = "upload-sha256-size-etag"
 # R2's ETag is the MD5 of the object, or for a multipart upload the MD5 of its part MD5s plus the
 # part count. Recomputing it locally proves the copy from the bytes on disk, with no read-back.
 LOCAL_METHOD: Final[str] = "local-md5-size-etag"
-METHODS: Final[frozenset[str]] = frozenset({METHOD, UPLOAD_METHOD, LOCAL_METHOD})
+# A file the user explicitly approved deleting; no R2 copy exists, so it is never restored.
+APPROVED_DELETE: Final[str] = "user-approved-delete"
+METHODS: Final[frozenset[str]] = frozenset({METHOD, UPLOAD_METHOD, LOCAL_METHOD, APPROVED_DELETE})
 # The upload Worker sends 64 MiB parts, so a locally recomputed ETag matches the one R2 reports.
 ETAG_PART_BYTES: Final[int] = 64 * 1024 * 1024
 PARTIAL_SUFFIX: Final[str] = ".r2-partial"
