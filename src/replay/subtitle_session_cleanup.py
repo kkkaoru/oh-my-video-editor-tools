@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from replay import code_dependency_inventory, subtitle_detector, subtitle_eligibility
+from replay import code_dependency_inventory, disk_budget, subtitle_detector, subtitle_eligibility
 from replay import code_generation_compat as compat
 from replay import subtitle_cleanup_assembly as legacy_assembly
 from replay import subtitle_cleanup_workflow as legacy
@@ -901,9 +901,9 @@ def _documents(output: Path, values: tuple[dict[str, object], ...], *, verify: b
 
 
 def _capacity(job: Job, output: Path) -> None:
-    usage = shutil.disk_usage(output)
+    volume = disk_budget.measure(output)
     reserve = len(job.clock.pts) * job.provider.width * job.provider.height * 3
-    if usage.free < max(30 * 1024**3, usage.total // 20) + reserve:
+    if volume.free < volume.floor + reserve:
         raise ValueError("Insufficient capacity for one local repair chunk")
 
 

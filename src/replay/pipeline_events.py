@@ -10,14 +10,13 @@ cheap; only the printed lines cost a reader anything.
 
 import argparse
 import json
-import shutil
 import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from replay import recording_pipeline, workflow_parallel
+from replay import disk_budget, recording_pipeline, workflow_parallel
 
 RUNNER_STALE_SECONDS = 300.0
 MEMORY_FREE_MIN = 20
@@ -145,7 +144,7 @@ def scan(watch: Watch, sources: Sources, health: Health) -> list[str]:
 def measure(disk: Path) -> Health:
     return Health(
         memory_free_percent=workflow_parallel.read_load().memory_free_percent,
-        disk_free_bytes=shutil.disk_usage(disk).free,
+        disk_free_bytes=disk_budget.measure(disk).free,
         now=time.time(),
     )
 

@@ -2,21 +2,19 @@
 
 import fcntl
 import json
-import shutil
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 
 from replay import cleanup_finalization_workflow as flow
 from replay import cleanup_lane_successor as successor
 from replay import delivery_source_assembly as media
+from replay import disk_budget, workflow
 from replay import subtitle_cleanup_assembly as assembly
 from replay import subtitle_cleanup_workflow as cleanup
-from replay import workflow
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import StageError, _fingerprint, file_digest, run_stage
@@ -24,10 +22,8 @@ from replay.subtitle_cleanup_plan import clock_chunks
 from replay.workflow import load_stages
 
 
-class Usage(NamedTuple):
-    total: int
-    used: int
-    free: int
+def space(total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(Path("."), total, free, disk_budget.floor_bytes(total), 0)
 
 
 def write(path: Path, value: object) -> dict[str, str]:
@@ -319,7 +315,7 @@ def test_serial_connection_and_readonly_reverification(
     job = finalize(case)
     flow.run(case.operation, mode="prepare-child")
     flow.run(case.operation, mode="verify-prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 10**12))
 
     def run(arguments: Sequence[str] | None = None) -> int:
         assert arguments is not None
@@ -408,7 +404,7 @@ def test_child_graph_and_completion_are_pinned(case: Case) -> None:
 def test_headroom_denial_has_no_child_effect(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     finalize(case)
     flow.run(case.operation, mode="prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 10**12, 0))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 0))
     with pytest.raises(ValueError, match="headroom"):
         flow.run(case.operation, mode="run-child")
     assert not (case.output / "evidence").exists()
@@ -532,7 +528,7 @@ def test_incomplete_normal_child_has_no_completion_claim(
 ) -> None:
     finalize(case)
     flow.run(case.operation, mode="prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 10**12))
     monkeypatch.setattr(workflow, "main", lambda args: 1)
     with pytest.raises(ValueError, match="did not complete"):
         flow.run(case.operation, mode="run-child")

@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 import wave
@@ -9,6 +8,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from replay import disk_budget
 from replay import fcp_part_assembly as assembly
 from replay import fcp_part_reuse as reuse
 from replay import part_master_publication as publication
@@ -72,10 +72,10 @@ def plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, json.dumps(observation)),
     )
     monkeypatch.setattr(
-        os,
-        "statvfs",
-        lambda path: os.statvfs_result(
-            (4096, 4096, 100_000_000, 90_000_000, 90_000_000, 1, 1, 1, 0, 255)
+        disk_budget,
+        "measure",
+        lambda path: disk_budget.Headroom(
+            path, 409_600_000_000, 368_640_000_000, disk_budget.floor_bytes(409_600_000_000), 0
         ),
     )
     old_proof = assembly.probe(

@@ -1,20 +1,17 @@
 import json
-import shutil
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 from pytest import MonkeyPatch
 
+from replay import disk_budget
 from replay import subtitle_cleanup_workflow as flow
 from replay.local_asr import fingerprint
 from replay.recordings import record
 
 
-class Usage(NamedTuple):
-    total: int
-    used: int
-    free: int
+def space(total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(Path("."), total, free, disk_budget.floor_bytes(total), 0)
 
 
 def document(path: Path, value: object) -> dict[str, str]:
@@ -165,8 +162,8 @@ def test_explicit_media_build_and_repair_preserve_local_evidence(chunk: Path) ->
 
 
 def test_capacity_guard_rejects_before_repair(chunk: Path, monkeypatch: MonkeyPatch) -> None:
-    usage = Usage(100 * 1024**3, 90 * 1024**3, 10 * 1024**3)
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage)
+    usage = space(100 * 1024**3, 10 * 1024**3)
+    monkeypatch.setattr(disk_budget, "measure", lambda path: usage)
     with pytest.raises(ValueError, match="Insufficient free"):
         flow.build_candidate(chunk)
     assert not (chunk.parent / "candidate-config.json").exists()

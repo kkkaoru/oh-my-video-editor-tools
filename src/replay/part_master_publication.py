@@ -5,6 +5,7 @@ import os
 import stat
 from pathlib import Path
 
+from replay import disk_budget
 from replay.artifact_json import _json, _path, _pin
 from replay.core import ReplayError
 from replay.fcp_part_assembly import verify as verify_part
@@ -13,7 +14,6 @@ from replay.recordings import record
 from replay.stages import file_digest
 
 COPY_BLOCK_BYTES = 8 * 1024 * 1024
-MINIMUM_RESERVE_BYTES = 30 * 1024**3
 
 
 def _identity(path: Path) -> tuple[int, int, int, int]:
@@ -77,9 +77,8 @@ def publish(config_path: Path) -> Path:
             "Publication outputs must be distinct, absent and in existing directories"
         )
     identity = _identity(source)
-    space = os.statvfs(destination.parent)
-    reserve = max(MINIMUM_RESERVE_BYTES, space.f_blocks * space.f_frsize // 20)
-    if space.f_bavail * space.f_frsize < identity[2] + reserve:
+    volume = disk_budget.measure(destination.parent)
+    if volume.free < identity[2] + volume.floor:
         raise ReplayError("Insufficient publication space including reserve")
     config_hash = file_digest(config_path)
     completion_hash = file_digest(completion_path)

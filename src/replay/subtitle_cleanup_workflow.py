@@ -4,10 +4,10 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
+from replay import disk_budget
 from replay.caption_io import FrameObservation, native_ocr_frames
 from replay.caption_masks import MaskPolicy
 from replay.delivery_source_assembly import candidate_media_path
@@ -157,12 +157,11 @@ def build_candidate(chunk: Path) -> None:
         storage["mediaOutput"] = data.get("mediaOutput")
         storage["allowedMediaRoot"] = data.get("allowedMediaRoot")
     media = candidate_media_path(storage)
-    usage = shutil.disk_usage(media.parent if "mediaOutput" in storage else directory)
-    minimum = max(30 * 1024**3, usage.total // 20)
+    volume = disk_budget.measure(media.parent if "mediaOutput" in storage else directory)
     # Bound each active encoded output by uncompressed RGB bytes. No raw frame
     # files are produced; this conservative reserve accounts for all workers.
     reserve = len(frames) * frames[0].width * frames[0].height * 3 * workers
-    if usage.free < minimum + reserve:
+    if volume.free < volume.floor + reserve:
         raise ValueError("Insufficient free space for bounded active cleanup chunks")
     profile_inputs = _reference(settings.get("profileInputs"), {})
     profile_complete = _reference(settings.get("profileComplete"), {})

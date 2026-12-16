@@ -5,19 +5,17 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
-from typing import NamedTuple
 
 import pytest
 
 from replay import cleanup_lane_successor as successor
 from replay import code_generation_compat as compat
-from replay import subtitle_candidate
+from replay import disk_budget, subtitle_candidate
 from replay import subtitle_cleanup_workflow as cleanup
 from replay import subtitle_observations as observations
 from replay.core import ReplayError
@@ -60,10 +58,8 @@ def frames(times: tuple[float, ...]) -> list[dict[str, object]]:
     ]
 
 
-class Usage(NamedTuple):
-    total: int
-    used: int
-    free: int
+def space(total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(Path("."), total, free, disk_budget.floor_bytes(total), 0)
 
 
 @dataclass(frozen=True)
@@ -240,9 +236,9 @@ def case(
     monkeypatch.setattr(observations, "_collect_batch", fake_batch)
     monkeypatch.setattr(subtitle_candidate, "render_candidate", rendered)
     monkeypatch.setattr(
-        shutil,
-        "disk_usage",
-        lambda path: Usage(200 * 1024**3, 20 * 1024**3, 180 * 1024**3),
+        disk_budget,
+        "measure",
+        lambda path: space(200 * 1024**3, 180 * 1024**3),
     )
     code = {str(Path(successor.__file__).resolve()): file_digest(Path(successor.__file__))}
     monkeypatch.setattr(successor, "_code", lambda: code)
@@ -508,9 +504,9 @@ def test_capacity_missing_complete_and_invalid_phase(
     fixture = case(tmp_path, monkeypatch)
     prepared = successor.prepare(fixture.request, fixture.output)
     monkeypatch.setattr(
-        shutil,
-        "disk_usage",
-        lambda path: Usage(200 * 1024**3, 199 * 1024**3, 1 * 1024**3),
+        disk_budget,
+        "measure",
+        lambda path: space(200 * 1024**3, 1 * 1024**3),
     )
     with pytest.raises(ValueError, match="capacity"):
         successor.phase(prepared.plan, 0, "ocr")

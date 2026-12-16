@@ -7,7 +7,6 @@ worker, rewrites historical receipts, or treats an occupied partial as complete.
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -16,7 +15,7 @@ from pathlib import Path
 from replay import cleanup_finalization_workflow as common
 from replay import cleanup_generation_recovery as recovery
 from replay import cleanup_lane_successor as original
-from replay import code_dependency_inventory, workflow
+from replay import code_dependency_inventory, disk_budget, workflow
 from replay import delivery_source_assembly as media
 from replay import subtitle_cleanup_assembly as assembly
 from replay.core import ReplayError
@@ -469,10 +468,10 @@ def run(operation: Path, mode: str) -> None:
                     sha256=common._pin(job.root / "finalized/manifest.json")["sha256"],
                     bindings={},
                 )
-                usage = shutil.disk_usage(job.root)
+                volume = disk_budget.measure(job.root)
                 if (
-                    usage.free
-                    < max(30 * 1024**3, usage.total // 20)
+                    volume.free
+                    < volume.floor
                     + sum(chunk.media.stat().st_size for chunk in chunks)
                     + 64 * 1024**2
                 ):

@@ -8,7 +8,6 @@ owns resource admission; workers must be terminal before this finite workflow.
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -17,7 +16,7 @@ from pathlib import Path
 
 from replay import cleanup_finalization_workflow as common
 from replay import cleanup_lane_successor as proof
-from replay import code_dependency_inventory, workflow
+from replay import code_dependency_inventory, disk_budget, workflow
 from replay import code_generation_compat as compat
 from replay import delivery_source_assembly as media
 from replay import subtitle_cleanup_assembly as legacy
@@ -715,12 +714,10 @@ def _continue(job: Job, mode: str) -> None:
             sha256=common._pin(job.root / "finalized/manifest.json")["sha256"],
             bindings={},
         )
-        usage = shutil.disk_usage(job.root)
+        volume = disk_budget.measure(job.root)
         if (
-            usage.free
-            < max(30 * 1024**3, usage.total // 20)
-            + sum(chunk.media.stat().st_size for chunk in chunks)
-            + 64 * 1024**2
+            volume.free
+            < volume.floor + sum(chunk.media.stat().st_size for chunk in chunks) + 64 * 1024**2
         ):
             raise ValueError("Insufficient headroom for exact-clock source assembly")
         if (

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +40,49 @@ def test_measure_reads_the_real_volume(tmp_path: Path) -> None:
     assert volume.need == 7
     assert volume.total > 0
     assert volume.floor >= 30 * GIB
+
+
+class _Process:
+    def __init__(self, returncode: int, stdout: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+
+    def communicate(self, timeout: int | None = None) -> tuple[str, str]:
+        return self.stdout, ""
+
+    def kill(self) -> None:
+        pass
+
+
+def test_macos_available_reads_purgeable_inclusive_capacity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _Process(0, "180\n"))
+    assert disk_budget._macos_available(tmp_path) == 180
+
+
+def test_macos_available_returns_none_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise OSError("osascript unavailable")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    assert disk_budget._macos_available(tmp_path) is None
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _Process(1))
+    assert disk_budget._macos_available(tmp_path) is None
+
+
+def test_available_bytes_prefers_macos_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(disk_budget, "_macos_available", lambda path: 123)
+    assert disk_budget.available_bytes(tmp_path) == 123
+    monkeypatch.setattr(disk_budget, "_macos_available", lambda path: None)
+    assert disk_budget.available_bytes(tmp_path) == shutil.disk_usage(tmp_path).free
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert disk_budget.available_bytes(tmp_path) == shutil.disk_usage(tmp_path).free
 
 
 def test_require_headroom_returns_every_measurement(

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -17,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from replay import cleanup_lane_successor as successor
-from replay import code_dependency_inventory, workflow
+from replay import code_dependency_inventory, disk_budget, workflow
 from replay import delivery_source_assembly as media
 from replay import subtitle_cleanup_assembly as assembly
 from replay import subtitle_cleanup_workflow as cleanup
@@ -479,9 +478,9 @@ def _continue(job: Job, mode: str) -> None:
             sha256=_pin(job.root / "finalized/manifest.json")["sha256"],
             bindings={},
         )
-        usage = shutil.disk_usage(job.root)
+        volume = disk_budget.measure(job.root)
         budget = sum(chunk.media.stat().st_size for chunk in chunks) + 64 * 1024**2
-        if usage.free < max(30 * 1024**3, usage.total // 20) + budget:
+        if volume.free < volume.floor + budget:
             raise ValueError("Insufficient headroom for exact-clock source assembly")
         # The ordinary runner owns cancellation and stops its stage child group.
         if (

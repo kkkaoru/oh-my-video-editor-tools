@@ -1,18 +1,18 @@
 """Contrast original producer capacity with strict read-only artifact admission."""
 
 import json
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from pytest import MonkeyPatch
-from test_subtitle_cleanup_workflow import Usage
 from test_subtitle_cleanup_workflow import chunk as chunk
 from test_subtitle_cleanup_workflow import settings as settings
+from test_subtitle_cleanup_workflow import space
 
 from replay import cleanup_lane_successor as successor
+from replay import disk_budget
 from replay import subtitle_admission_verification as reader
 from replay import subtitle_cleanup_workflow as cleanup
 
@@ -22,7 +22,7 @@ def test_low_space_verifies_existing_but_builder_refuses(
 ) -> None:
     cleanup.build_candidate(chunk)
     before = (chunk.parent / "candidate-config.json").read_bytes()
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(100, 100, 0))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(100, 0))
     result = reader.verify_admission(chunk)
     assert result["originalStageCompleted"] is False
     assert result["qualityApproved"] is False

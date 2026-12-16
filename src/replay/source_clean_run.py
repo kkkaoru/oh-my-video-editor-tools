@@ -29,6 +29,7 @@ from pathlib import Path
 
 from replay import (
     cleanup_learning,
+    disk_budget,
     failure_notify,
     gpu_lease,
     memory_admission,
@@ -249,7 +250,7 @@ def subprocess_runner(command: Sequence[str], log: Path) -> int:
 
 
 def free_bytes() -> int:
-    return shutil.disk_usage("/").free
+    return disk_budget.measure(Path("/")).free
 
 
 def run(

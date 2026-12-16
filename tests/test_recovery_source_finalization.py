@@ -1,21 +1,20 @@
 """Normal Stage receipts connect contrasting recovery generations without OCR."""
 
 import fcntl
-import shutil
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from test_cleanup_finalization_workflow import Usage, chunk, write
+from test_cleanup_finalization_workflow import chunk, space, write
 
 from replay import cleanup_finalization_workflow as common
 from replay import cleanup_generation_recovery as recovery
 from replay import cleanup_lane_successor as old
 from replay import delivery_source_assembly as media
+from replay import disk_budget, workflow
 from replay import recovery_source_finalization as flow
-from replay import workflow
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import Stage, StageError, file_digest, run_stage
@@ -350,7 +349,7 @@ def test_full_original_recovery_assembler_and_readonly_child(
     before = [path.read_bytes() for path in case.states[0].glob("*.json")]
     flow.run(case.operation, "prepare-child")
     flow.run(case.operation, "verify-prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 10**12))
     calls: list[str] = []
 
     def execute(arguments: Sequence[str] | None = None) -> int:
@@ -594,7 +593,9 @@ def test_capacity_and_child_failure_no_completion(
     finalize(case)
     flow.run(case.operation, "prepare-child")
     monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: Usage(10**12, 0, 0 if failure == "capacity" else 10**12)
+        disk_budget,
+        "measure",
+        lambda path: space(10**12, 0 if failure == "capacity" else 10**12),
     )
     monkeypatch.setattr(workflow, "main", lambda args: 1)
     with pytest.raises(ValueError, match="headroom|preserve partial"):

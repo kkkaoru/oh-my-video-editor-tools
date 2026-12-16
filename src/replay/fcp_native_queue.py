@@ -10,7 +10,6 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from replay import disk_budget
 from replay.artifact_json import _json, _path, _pin
 from replay.core import ReplayError
 from replay.native_export_receipt import _dispatch, native_payload
@@ -169,10 +169,10 @@ class SystemHost:
         return time.time_ns()
 
     def free(self, path: Path) -> int:
-        return shutil.disk_usage(path).free
+        return disk_budget.measure(path).free
 
     def floor(self, path: Path) -> int:
-        return max(30 * 1024**3, shutil.disk_usage(path).total // 20)
+        return disk_budget.measure(path).floor
 
 
 @dataclass(frozen=True)

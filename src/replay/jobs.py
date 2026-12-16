@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from replay import disk_budget
 from replay.core import ReplayError, private_directory
 
 
@@ -166,8 +167,7 @@ def relocate_completed(
         partial = target_directory / f".{source.name}.relocate-partial"
         if any(item.exists() or item.is_symlink() for item in (destination, partial)):
             raise ReplayError("Relocation destination or partial copy already exists.")
-        free = os.statvfs(target_directory)
-        if free.f_bavail * free.f_frsize < source.stat().st_size + reserve_bytes:
+        if disk_budget.available_bytes(target_directory) < source.stat().st_size + reserve_bytes:
             raise ReplayError("Destination does not have room for the copy and reserve.")
         expected = file_sha256(source)
         try:

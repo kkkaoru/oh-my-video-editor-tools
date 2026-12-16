@@ -1,7 +1,6 @@
 """Synthetic generations retain old results and run only missing production."""
 
 import json
-import shutil
 import subprocess
 import time
 from collections.abc import Iterator
@@ -10,14 +9,14 @@ from pathlib import Path
 
 import pytest
 from pytest import MonkeyPatch
-from test_subtitle_cleanup_workflow import Usage, document
 from test_subtitle_cleanup_workflow import chunk as chunk
+from test_subtitle_cleanup_workflow import document, space
 from test_subtitle_cleanup_workflow import settings as settings
 
 from replay import cleanup_generation_recovery as recovery
 from replay import cleanup_lane_successor as old
+from replay import disk_budget, subtitle_candidate, subtitle_observations
 from replay import subtitle_admission_verification as admission
-from replay import subtitle_candidate, subtitle_observations
 from replay import subtitle_cleanup_assembly as assembly
 from replay import subtitle_cleanup_workflow as cleanup
 from replay.local_asr import fingerprint
@@ -214,10 +213,10 @@ def test_ocr_capacity_and_source_guards(recovery_request: Path, monkeypatch: Mon
     plan = recovery.prepare(recovery_request, recovery_request.parent / "new")
     chunk = plan.parent / "chunk-00000/chunk.json"
     (chunk.parent / "ocr/complete.json").unlink()
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(100, 100, 0))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(100, 0))
     with pytest.raises(ValueError, match="concurrency capacity"):
         recovery._pending(chunk)
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(100, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(100, 10**12))
     calls: list[str] = []
     monkeypatch.setattr(
         subtitle_observations, "collect_observations", lambda *args, **kwargs: calls.append("ocr")

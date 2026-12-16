@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import time
@@ -17,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from replay import code_dependency_inventory, subtitle_candidate, subtitle_observations
+from replay import code_dependency_inventory, disk_budget, subtitle_candidate, subtitle_observations
 from replay import subtitle_cleanup_assembly as assembly
 from replay import subtitle_cleanup_workflow as cleanup
 from replay.caption_io import native_ocr_frames
@@ -834,7 +833,7 @@ def phase(plan: Path, index: int, operation: str) -> None:
                     saved = _read(receipt, {})
                     if saved != {"status": "running", "fingerprint": _fingerprint(old_stage)}:
                         raise ValueError("Partial original OCR Stage input binding changed")
-            usage = shutil.disk_usage(chunk.parent)
+            volume = disk_budget.measure(chunk.parent)
             seeds, _ = cleanup.collector_frames(
                 _path(_object(settings["profileInputs"])["path"]),
                 _path(_object(settings["profileComplete"])["path"]),
@@ -844,7 +843,7 @@ def phase(plan: Path, index: int, operation: str) -> None:
             reserve = (
                 len(clock.pts) * seeds[0].width * seeds[0].height * 3 * int(str(data["workers"]))
             )
-            if usage.free < max(30 * 1024**3, usage.total // 20) + reserve:
+            if volume.free < volume.floor + reserve:
                 raise ValueError("Insufficient successor capacity for all active lanes")
             subtitle_observations.collect_observations(
                 _path(source["path"], work=False),

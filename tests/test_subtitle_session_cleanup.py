@@ -11,14 +11,13 @@ from dataclasses import dataclass
 from fractions import Fraction
 from io import BufferedWriter
 from pathlib import Path
-from typing import NamedTuple
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from replay import code_generation_compat as compat
-from replay import delivery_source_assembly, subtitle_detector, workflow
+from replay import delivery_source_assembly, disk_budget, subtitle_detector, workflow
 from replay import subtitle_cleanup_workflow as legacy
 from replay import subtitle_session_cleanup as flow
 from replay import subtitle_session_observations as session
@@ -41,10 +40,8 @@ class Case:
     native: Mock
 
 
-class Usage(NamedTuple):
-    total: int
-    used: int
-    free: int
+def space(total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(Path("."), total, free, disk_budget.floor_bytes(total), 0)
 
 
 class Detector:
@@ -551,9 +548,7 @@ def test_capacity_failure_keeps_ocr_and_no_repair(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result = admitted(case)
-    monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: Usage(100 * 1024**3, 99 * 1024**3, 1024**3)
-    )
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(100 * 1024**3, 1024**3))
     with pytest.raises(ValueError, match="capacity"):
         flow.run(result.operation, mode="repair")
     assert (case.output / "ocr-verification.json").is_file()

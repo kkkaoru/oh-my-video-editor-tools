@@ -14,6 +14,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +29,22 @@ BLOCK_BYTES = 512
 DEFAULT_MIN_BYTES = 30 * 1024 * 1024
 DEFAULT_TOP = 15
 PROTECTED_NAMES = frozenset({"private", "downloads", ".git"})
+# macOS reports purgeable space (local snapshots, caches) as used in statvfs; Foundation's
+# capacity for important usage counts it as available because the OS reclaims it on demand.
+_MACOS_AVAILABLE = """
+ObjC.import("Foundation");
+function run(argv) {
+  try {
+    var url = $.NSURL.fileURLWithPath(argv[0]);
+    var values = url.resourceValuesForKeysError(
+      $([$.NSURLVolumeAvailableCapacityForImportantUsageKey]), null);
+    var value = values.objectForKey($.NSURLVolumeAvailableCapacityForImportantUsageKey);
+    return value.isNil() ? "" : String(ObjC.unwrap(value));
+  } catch (error) {
+    return "";
+  }
+}
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +78,41 @@ def floor_bytes(total: int) -> int:
     return max(FLOOR_MIN_BYTES, int(total * FLOOR_FRACTION))
 
 
+def _macos_available(path: Path) -> int | None:
+    # Popen rather than subprocess.run: tests replace run() for ffmpeg/ffprobe calls.
+    try:
+        process = subprocess.Popen(
+            ["osascript", "-l", "JavaScript", "-e", _MACOS_AVAILABLE, str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return None
+    try:
+        stdout, _ = process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    text = stdout.strip() if isinstance(stdout, str) else ""
+    return int(text) if process.returncode == 0 and text.isdigit() else None
+
+
+def available_bytes(path: Path) -> int:
+    """Free bytes the volume can give new work: free plus purgeable where macOS reports it."""
+    if sys.platform == "darwin":
+        measured = _macos_available(path)
+        if measured is not None:
+            return measured
+    return shutil.disk_usage(path).free
+
+
 def measure(path: Path, need: int = 0) -> Headroom:
     usage = shutil.disk_usage(path)
-    return Headroom(path, usage.total, usage.free, floor_bytes(usage.total), need)
+    return Headroom(path, usage.total, available_bytes(path), floor_bytes(usage.total), need)
 
 
 def require_headroom(paths: Iterable[Path], need: int = 0) -> list[Headroom]:

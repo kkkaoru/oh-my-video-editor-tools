@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -16,6 +15,7 @@ from replay import (
     code_dependency_inventory,
     code_generation_compat,
     delivery_source_assembly,
+    disk_budget,
     subtitle_candidate,
     subtitle_observations,
 )
@@ -735,7 +735,7 @@ def _pending(chunk: Path) -> None:
             Path(str(old._object(settings["profileComplete"])["path"])),
             settings,
         )
-        usage = shutil.disk_usage(chunk.parent)
+        volume = disk_budget.measure(chunk.parent)
         reserve = (
             len(clock.pts)
             * seeds[0].width
@@ -743,7 +743,7 @@ def _pending(chunk: Path) -> None:
             * 3
             * int(str(raw["maximumActiveChunks"]))
         )
-        if usage.free < max(30 * 1024**3, usage.total // 20) + reserve:
+        if volume.free < volume.floor + reserve:
             raise ValueError("Insufficient recovery concurrency capacity")
         subtitle_observations.collect_observations(
             Path(str(source["path"])),

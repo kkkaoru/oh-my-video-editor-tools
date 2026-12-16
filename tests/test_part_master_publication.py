@@ -5,10 +5,15 @@ from pathlib import Path
 
 import pytest
 
+from replay import disk_budget
 from replay import fcp_native_progress as progress
 from replay import part_master_publication as publication
 from replay.core import ReplayError
 from replay.stages import file_digest
+
+
+def space(path: Path, total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(path, total, free, disk_budget.floor_bytes(total), 0)
 
 
 @pytest.fixture
@@ -64,11 +69,9 @@ def plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        os,
-        "statvfs",
-        lambda path: os.statvfs_result(
-            (4096, 4096, 100_000_000, 90_000_000, 90_000_000, 1, 1, 1, 0, 255)
-        ),
+        disk_budget,
+        "measure",
+        lambda path: space(path, 409_600_000_000, 368_640_000_000),
     )
     return config
 
@@ -209,11 +212,7 @@ def test_rejects_collisions_incomplete_and_changed_inputs(
     elif change == "same":
         config["destination"] = str(plan.parent / "source.mov")
     elif change == "space":
-        monkeypatch.setattr(
-            os,
-            "statvfs",
-            lambda path: os.statvfs_result((4096, 4096, 100, 0, 0, 1, 1, 1, 0, 255)),
-        )
+        monkeypatch.setattr(disk_budget, "measure", lambda path: space(path, 409_600, 0))
     elif change == "version":
         config["version"] = 2
     elif change == "input":

@@ -2,12 +2,10 @@
 
 import fcntl
 import json
-import shutil
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 
@@ -15,12 +13,12 @@ from replay import cleanup_finalization_workflow as common
 from replay import cleanup_lane_successor as proof
 from replay import code_generation_compat as compat
 from replay import delivery_source_assembly as media
+from replay import disk_budget, workflow
 from replay import subtitle_cleanup_assembly as legacy
 from replay import subtitle_cleanup_workflow as original_domains
 from replay import subtitle_session_cleanup as consumer
 from replay import subtitle_session_cleanup_finalization as flow
 from replay import subtitle_session_cleanup_wave as wave
-from replay import workflow
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import Stage, file_digest, run_stage
@@ -29,10 +27,8 @@ from replay.subtitle_clock import VideoFrameClock
 from replay.subtitle_session_observations import SessionPlan
 
 
-class Usage(NamedTuple):
-    total: int
-    used: int
-    free: int
+def space(total: int, free: int) -> disk_budget.Headroom:
+    return disk_budget.Headroom(Path("."), total, free, disk_budget.floor_bytes(total), 0)
 
 
 @dataclass(frozen=True)
@@ -411,7 +407,7 @@ def test_prepare_and_complete_readonly_reuse(case: Case, monkeypatch: pytest.Mon
     assert workflow.main([str(graph), "--state", str(case.output / "parent-state"), "--check"]) == 0
     flow.run(case.operation, mode="prepare-child")
     flow.run(case.operation, mode="verify-prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 10**12))
 
     def run(arguments: Sequence[str] | None = None) -> int:
         stage = workflow.load_stages(job.root / "child/workflow.json")[0]
@@ -518,7 +514,7 @@ def test_exclusive_outputs_and_cli(case: Case) -> None:
 def test_resource_failure_and_uncertain_output(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     finalize(case)
     flow.run(case.operation, mode="prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 1))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 1))
     with pytest.raises(ValueError, match="headroom"):
         flow.run(case.operation, mode="run-child")
     (case.output / "clean-source.mov").write_bytes(b"unproven partial")
@@ -659,7 +655,7 @@ def test_wave_membership_fail_closed(case: Case, mutation: str) -> None:
 def test_child_failure_preserves_checkpoint(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     finalize(case)
     flow.run(case.operation, mode="prepare-child")
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(10**12, 0, 10**12))
+    monkeypatch.setattr(disk_budget, "measure", lambda path: space(10**12, 10**12))
     monkeypatch.setattr(workflow, "main", lambda arguments: 1)
     with pytest.raises(ValueError, match="stopped"):
         flow.run(case.operation, mode="run-child")
