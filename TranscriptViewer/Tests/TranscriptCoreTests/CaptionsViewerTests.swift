@@ -85,6 +85,8 @@ struct CaptionsModelTests {
         #expect(model.issue == "字幕プランが別の動画（other.mp4）のものです")
         model.report("描画失敗")
         #expect(model.issue == "描画失敗")
+        model.report("")
+        #expect(model.issue == nil)
         let plain = try CaptionPlanFixture()
         defer { #expect(throws: Never.self) { try plain.remove() } }
         model.open(plain.movie)
@@ -770,6 +772,27 @@ struct CaptionOverlayViewTests {
         #expect(overlay.placed.isEmpty)
         overlay.draw(atSeconds: 2.1)
         #expect(reported.count == 1)
+    }
+
+    @Test func aSuccessfulRebuildClearsAPreviousFailure() throws {
+        let fixture = try CaptionPlanFixture(try CaptionPlanFixture.realFont())
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let captions = try Self.loaded(fixture)
+        var reported: [String] = []
+        let overlay = CaptionOverlayView(frame: .zero)
+        overlay.report = { reported.append($0) }
+        overlay.apply(
+            try Self.settings(
+                captions, underlay: false,
+                fill: CaptionFill(top: "red", bottom: "#000000", gradient: true)),
+            player: AVPlayer())
+        #expect(reported.count == 1)
+        #expect(reported.last?.isEmpty == false)
+        // Switching to a valid look rebuilds the overlay and clears the stale warning.
+        overlay.apply(try Self.settings(captions, underlay: false, revision: 1), player: AVPlayer())
+        #expect(reported.count == 2)
+        #expect(reported.last == "")
+        overlay.stopObserving()
     }
 
     @Test func anUndrawableFillIsReportedAndShowsNothing() throws {

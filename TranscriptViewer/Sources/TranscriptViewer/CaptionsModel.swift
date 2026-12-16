@@ -1189,7 +1189,7 @@ final class CaptionsModel {
     }
 
     /// A drawing failure of the open plan, shown beside the caption controls.
-    func report(_ issue: String) { self.issue = issue }
+    func report(_ issue: String) { self.issue = issue.isEmpty ? nil : issue }
 
     /// The plan's look again for the open video (whether captions show stays as chosen).
     func reset() {

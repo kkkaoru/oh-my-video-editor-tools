@@ -49,6 +49,8 @@ final class CaptionOverlayView: NSView {
     var report: (String) -> Void = { _ in }
     private(set) var settings = CaptionOverlaySettings()
     private var overlay: CaptionOverlay?
+    /// Whether the last report was a failure, so a successful rebuild can clear it.
+    private var reportedFailure = false
     /// The drawn layers and their canvas rects, in drawing order (nameplate first).
     private(set) var placed: [(layer: CALayer, rect: CGRect)] = []
     private(set) var images: [CGImage] = []
@@ -96,7 +98,12 @@ final class CaptionOverlayView: NSView {
                     made.spanIcons = settings.spanIcons
                     return made
                 }
+                if reportedFailure {
+                    reportedFailure = false
+                    report("")
+                }
             } catch {
+                reportedFailure = true
                 report("字幕を描けません: \(error)")
             }
         }
@@ -139,6 +146,7 @@ final class CaptionOverlayView: NSView {
         } catch {
             self.overlay = nil
             show([])
+            reportedFailure = true
             report("字幕を描けません: \(error)")
             return
         }
