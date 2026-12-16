@@ -196,4 +196,108 @@ theorem Clip.move_keeps_length (c : Clip) (start : Nat) :
   simp
   omega
 
+/-! ## YuE2 and Magenta RealTime backends
+
+`EngineRunner` never lets a handed-in score run with the score plan switched off: it turns
+`off` into `melody` and says so. `magentaWidth` picks the bit width to hand Magenta RealTime;
+an unsupported width falls back to 8 instead of asking for a model that is not there. -/
+
+inductive CotMode where
+  | full
+  | melody
+  | off
+  deriving Repr, DecidableEq
+
+def effectiveCot (hasScore : Bool) (mode : CotMode) : CotMode :=
+  if hasScore && mode = .off then .melody else mode
+
+/-- A score is never sent to YuE2 with the score plan switched off. -/
+theorem effectiveCot_with_score_not_off (mode : CotMode) :
+    effectiveCot true mode ≠ .off := by
+  cases mode <;> decide
+
+/-- Without a score the chosen plan is kept as it is. -/
+theorem effectiveCot_without_score (mode : CotMode) :
+    effectiveCot false mode = mode := by
+  cases mode <;> decide
+
+/-- With a score, `off` becomes `melody` and every other plan is unchanged. -/
+theorem effectiveCot_with_score (mode : CotMode) :
+    effectiveCot true mode = .melody ∨ effectiveCot true mode = mode := by
+  cases mode <;> decide
+
+def magentaWidths : List Nat := [2, 3, 4, 5, 6, 8, 16, 32]
+
+def magentaWidth (bits : Nat) : Nat :=
+  if bits ∈ magentaWidths then bits else 8
+
+/-- The width handed to Magenta RealTime is always one it ships. -/
+theorem magentaWidth_mem (bits : Nat) : magentaWidth bits ∈ magentaWidths := by
+  unfold magentaWidth
+  by_cases h : bits ∈ magentaWidths
+  · rw [if_pos h]
+    exact h
+  · rw [if_neg h]
+    decide
+
+/-- An unsupported width falls back to 8 bits rather than asking for a missing model. -/
+theorem magentaWidth_fallback (bits : Nat) (h : bits ∉ magentaWidths) :
+    magentaWidth bits = 8 := by
+  unfold magentaWidth
+  rw [if_neg h]
+
+/-! ## Accelerated mixdown
+
+`MetalMix.blend` and `AcceleratedDSP` run `target = target * targetGain + source * sourceGain`
+and a crossfade that weights the two sides by `fade - w` and `w`. The scalar models below check
+the identities the GPU and vDSP paths rely on. -/
+
+def blendSample (target source targetGain sourceGain : Nat) : Nat :=
+  target * targetGain + source * sourceGain
+
+/-- Summing a lane with both gains at one adds the samples. -/
+theorem blend_adds_lanes (a b : Nat) : blendSample a b 1 1 = a + b := by
+  unfold blendSample
+  simp
+
+/-- Adding two lanes does not depend on which one is the target. -/
+theorem blend_lanes_commute (a b : Nat) :
+    blendSample a b 1 1 = blendSample b a 1 1 := by
+  unfold blendSample
+  omega
+
+/-- A source gain of zero leaves the target untouched. -/
+theorem blend_keeps_target_when_source_gain_zero (a b : Nat) :
+    blendSample a b 1 0 = a := by
+  unfold blendSample
+  simp
+
+def crossfadeSample (head tail w fade : Nat) : Nat :=
+  head * (fade - w) + tail * w
+
+/-- The two crossfade weights always add up to the fade length. -/
+theorem crossfade_weights_sum_to_fade (w fade : Nat) (h : w ≤ fade) :
+    (fade - w) + w = fade := by
+  omega
+
+/-- At the start of a fade the head is passed through untouched. -/
+theorem crossfade_start_is_head (head tail fade : Nat) :
+    crossfadeSample head tail 0 fade = head * fade := by
+  unfold crossfadeSample
+  simp
+
+/-- At the end of a fade the tail is passed through untouched. -/
+theorem crossfade_end_is_tail (head tail fade : Nat) :
+    crossfadeSample head tail fade fade = tail * fade := by
+  unfold crossfadeSample
+  simp
+
+/-- The limiter only ever scales a peak down, never up. -/
+theorem limiter_scale_le_one (peak : Nat) (h : 999 ≤ peak) :
+    999 / peak ≤ 1 := by
+  rcases Nat.eq_or_lt_of_le h with rfl | hlt
+  · simp
+  · have : 999 / peak = 0 := Nat.div_eq_of_lt hlt
+    simp [this]
+
 end MusicGenerate

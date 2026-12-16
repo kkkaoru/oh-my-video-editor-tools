@@ -17,3 +17,10 @@ cd native/music-generate-editor/verify
 A green build prints nothing and exits 0. `sorry` anywhere in the tree fails the build because
 `lakefile.toml` has no `sorry` allowance and Lean reports it as a warning-as-error under
 `set_option autoImplicit false`.
+
+## Coverage
+
+`python3 coverage.py` measures the verification coverage of `MusicGenerateVerify/`: every
+`theorem`/`lemma` counts as covered when its proof has no `sorry`/`admit`, and every
+`def`/`abbrev` model counts as covered when at least one theorem refers to it. It prints the
+missing names and exits non-zero below 95%.
