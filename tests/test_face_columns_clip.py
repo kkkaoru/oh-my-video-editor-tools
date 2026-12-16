@@ -502,19 +502,18 @@ def test_faces_are_sampled_in_each_segment_and_at_its_end(
 def test_detect_asks_the_native_tool_in_batches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    answers = iter([
-        [{"faces": [{"x": 1.04, "y": 2, "width": 3, "height": 4}]}] * 8,
-        [{"faces": []}],
-    ])  # fmt: skip
-
     def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, 0, json.dumps(next(answers)))
+        # the batches run in parallel, so answer by the request's samples, not by call order
+        samples = json.loads(Path(command[-1]).read_text(encoding="utf-8"))["samples"]
+        rows = ([{"faces": [{"x": 1.04, "y": 2, "width": 3, "height": 4}]}] * 8
+                if len(samples) == 8 else [{"faces": []}])  # fmt: skip
+        return subprocess.CompletedProcess(command, 0, json.dumps(rows))
 
     monkeypatch.setattr(subprocess, "run", run)
     found = clip.detect(tmp_path / "s.mp4", "NATIVE", [k / 10 for k in range(9)], tmp_path)
     assert found[0] == {"t": 0.0, "faces": [[1.0, 2.0, 3.0, 4.0]]}
     assert found[8] == {"t": 0.8, "faces": []}
-    assert not (tmp_path / "faces-request.json").exists()
+    assert not list(tmp_path.glob("faces-request*.json"))
     monkeypatch.setattr(subprocess, "run", lambda command, **_: subprocess.CompletedProcess(
         command, 0, "[]"))  # fmt: skip
     with pytest.raises(ReplayError, match="different number of frames"):
