@@ -36,11 +36,14 @@ public enum A11y {
 
     /// A colour that follows the appearance it is drawn in.
     public static func adaptive(_ light: String, _ dark: String) -> Color {
-        Color(
-            nsColor: NSColor(name: nil) { appearance in
-                let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                return nsColor(isDark ? dark : light)
-            })
+        Color(nsColor: adaptiveNSColor(light, dark))
+    }
+
+    static func adaptiveNSColor(_ light: String, _ dark: String) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return nsColor(isDark ? dark : light)
+        }
     }
 
     public static func nsColor(_ hex: String) -> NSColor {

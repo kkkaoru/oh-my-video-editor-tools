@@ -71,19 +71,26 @@ public enum AudioExport {
 
     /// Locates ffmpeg: the app bundle first, then the usual Homebrew places, then PATH.
     public static func ffmpeg() -> URL? {
-        var candidates: [URL] = []
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "ffmpeg") {
-            candidates.append(bundled)
-        }
-        candidates += [
+        locateFFmpeg(
+            bundled: Bundle.main.url(forAuxiliaryExecutable: "ffmpeg"),
+            path: ProcessInfo.processInfo.environment["PATH"] ?? "")
+    }
+
+    static func locateFFmpeg(
+        bundled: URL?,
+        path: String,
+        standard: [URL] = [
             URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg"),
             URL(fileURLWithPath: "/usr/local/bin/ffmpeg"),
         ]
+    ) -> URL? {
+        var candidates: [URL] = []
+        if let bundled { candidates.append(bundled) }
+        candidates += standard
         for candidate in candidates
         where FileManager.default.isExecutableFile(atPath: candidate.path) {
             return candidate
         }
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         for folder in path.split(separator: ":") {
             let url = URL(fileURLWithPath: String(folder)).appending(path: "ffmpeg")
             if FileManager.default.isExecutableFile(atPath: url.path) { return url }
