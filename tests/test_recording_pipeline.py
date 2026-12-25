@@ -1024,7 +1024,7 @@ def test_an_ml_step_holds_its_memory_reservation_and_gets_a_measured_cap(
         assert pipeline.admitted_command(ml_stage("onsets"), "1", held) == (
             "/usr/bin/env",
             "PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.2137",
-            "PYTORCH_MPS_LOW_WATERMARK_RATIO=0.2137",
+            "PYTORCH_MPS_LOW_WATERMARK_RATIO=0.1068",
             "py", "-m", "x", "onsets",
         )  # fmt: skip
     with ExitStack() as held:

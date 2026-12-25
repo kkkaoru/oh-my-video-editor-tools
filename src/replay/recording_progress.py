@@ -82,11 +82,10 @@ def open_files(pid: int) -> list[OpenFile]:
 
 def process_table() -> dict[int, tuple[int, str]]:
     """Every process: its parent and command."""
-    listed = subprocess.run(
-        ["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, check=True
-    )
+    listed = subprocess.run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, check=True)
     table: dict[int, tuple[int, str]] = {}
-    for line in listed.stdout.splitlines():
+    # ps prints non-UTF-8 process names; decode them rather than crashing the status listing.
+    for line in listed.stdout.decode("utf-8", "replace").splitlines():
         pid, parent, command = line.split(None, 2)
         table[int(pid)] = (int(parent), command)
     return table

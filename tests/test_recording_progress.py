@@ -129,6 +129,16 @@ def test_running_steps_choose_the_best_measure_and_admit_having_none(
     ]
 
 
+def test_the_process_table_tolerates_non_utf8_ps_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = subprocess.CompletedProcess([], 0, stdout=b"1 0 cmd \xe3\xa0\n2 1 other\n")
+    monkeypatch.setattr(progress.subprocess, "run", lambda *a, **k: listed)
+    table = progress.process_table()
+    assert table[2] == (1, "other")
+    assert table[1][0] == 0
+
+
 def test_the_process_table_lists_this_process() -> None:
     table = progress.process_table()
     assert table[os.getpid()][0] == os.getppid()

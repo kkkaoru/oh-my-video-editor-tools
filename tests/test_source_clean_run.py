@@ -828,7 +828,7 @@ def test_chunks_share_the_machine_memory_budget_and_get_a_measured_cap(tmp_path:
     assert commands[0] == [
         "/usr/bin/env",
         "PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.4274",
-        "PYTORCH_MPS_LOW_WATERMARK_RATIO=0.4274",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO=0.2137",
     ]
     assert memory_admission.reserved(reservations) == 0
 

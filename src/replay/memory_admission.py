@@ -112,6 +112,13 @@ MAX_SETTINGS_BYTES = 4096
 SETTINGS_KEYS = frozenset({"budgetGiB", "headroomGiB", "peaksGiB", "hardCaps"})
 # torch's MPS ceiling scales the device's recommended working set (0.78 of memory measured here).
 MPS_RECOMMENDED_SHARE = 0.78
+# PyTorch's MPS allocator rejects a high/low watermark ratio above 2.0 at process start.
+PYTORCH_MAX_WATERMARK_RATIO = 2.0
+# The low watermark is the soft limit at which the allocator garbage-collects cached blocks.
+# Setting it at the measured footprint (the cap is CAP_FACTOR times that) keeps cached buffers
+# from growing to the cap: with both watermarks at the cap, each run's footprint reached the cap
+# and doubled the next cap, until the ratio exceeded PyTorch's 2.0 limit and every run failed.
+PYTORCH_LOW_WATERMARK_SHARE = 1.0 / CAP_FACTOR
 MARKER = re.compile(
     r"^(?P<job>[a-z-]+)\.(?P<owner>[A-Za-z0-9_-]+)\.[0-9]+\.[0-9]+\.(?P<bytes>[0-9]+)$"
 )
@@ -514,8 +521,14 @@ def cap_environment(job: str, current: Settings, total: int) -> dict[str, str]:
     if not current.hard_caps or job not in current.caps:
         return {}
     ratio = max(current.caps[job] / (MPS_RECOMMENDED_SHARE * total), 0.01)  # 0 lifts the cap
-    value = f"{ratio:.4f}"
-    return {"PYTORCH_MPS_HIGH_WATERMARK_RATIO": value, "PYTORCH_MPS_LOW_WATERMARK_RATIO": value}
+    # PyTorch refuses a high watermark ratio above 2.0 (invalid high watermark ratio), and a cap
+    # above that is larger than the machine anyway: keep the highest ratio it accepts.
+    ratio = min(ratio, PYTORCH_MAX_WATERMARK_RATIO)
+    low = f"{ratio * PYTORCH_LOW_WATERMARK_SHARE:.4f}"
+    return {
+        "PYTORCH_MPS_HIGH_WATERMARK_RATIO": f"{ratio:.4f}",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": low,
+    }
 
 
 class _RusageV4(ctypes.Structure):
@@ -549,8 +562,14 @@ def group_footprint(
     shortcut: a helper that double-forks away from its parent is not counted, add a ppid-less
     match when a job gains one.
     """
+    # Another process's arguments can hold bytes that are not UTF-8 (a non-ASCII filename);
+    # strict decoding killed the peak sampler thread mid-stage and recorded a partial peak.
     listing = subprocess.run(
-        ["/bin/ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=False
+        ["/bin/ps", "-axo", "pid=,ppid=,args="],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
     ).stdout
     rows = [line.split(None, 2) for line in listing.splitlines()]
     rows = [row for row in rows if len(row) == 3 and row[0].isdigit() and row[1].isdigit()]
@@ -589,7 +608,11 @@ def measuring(
 
     def loop() -> None:
         while not stop.wait(interval):
-            value = sample(match)
+            try:
+                value = sample(match)
+            except Exception:  # noqa: BLE001 - a failed sample must not record a peak
+                complete[0] = False
+                continue
             if value is None:
                 complete[0] = False
             else:

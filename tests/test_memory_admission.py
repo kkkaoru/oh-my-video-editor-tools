@@ -206,7 +206,7 @@ def test_caps_apply_only_after_two_complete_measured_runs(tmp_path: Path) -> Non
     admission.record_peak(tmp_path, "onsets", 3 * GIB)
     assert admission.cap_environment("onsets", current(tmp_path), TOTAL) == {
         "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.2137",
-        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.2137",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.1068",
     }
     (tmp_path / "settings.json").write_text('{"hardCaps": false}', "utf-8")
     assert admission.cap_environment("onsets", current(tmp_path), TOTAL) == {}
@@ -216,7 +216,18 @@ def test_caps_apply_only_after_two_complete_measured_runs(tmp_path: Path) -> Non
     admission.record_peak(tmp_path, "asr", 2**20)
     assert admission.cap_environment("asr", current(tmp_path), TOTAL) == {
         "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.0100",
-        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.0100",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.0050",
+    }
+
+
+def test_a_cap_above_pytorchs_maximum_watermark_ratio_is_clamped(tmp_path: Path) -> None:
+    # A 41 GiB cleanup peak caps at 82 GiB, a ratio above 2.0 that PyTorch refuses at process
+    # start ("invalid high watermark ratio"); the cap keeps the highest ratio it accepts.
+    admission.record_peak(tmp_path, "cleanup-chunk", 41 * GIB)
+    admission.record_peak(tmp_path, "cleanup-chunk", 41 * GIB)
+    assert admission.cap_environment("cleanup-chunk", current(tmp_path), TOTAL) == {
+        "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "2.0000",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "1.0000",
     }
 
 
@@ -318,6 +329,31 @@ def test_group_footprint_sums_the_matching_process_groups(monkeypatch: pytest.Mo
     assert unreadable is None
 
 
+def test_group_footprint_survives_ps_output_that_is_not_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def ps(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert options.get("errors") == "replace"
+        return completed(LISTING + "  13 1 python \u30d0\u30ab\ufffd\n")
+
+    monkeypatch.setattr(subprocess, "run", ps)
+    found = admission.group_footprint(
+        lambda arguments: arguments.endswith("onsets /p.json"), read=FOOTPRINT.get
+    )
+    assert found == 3 * GIB + GIB // 4
+
+
+def test_a_raising_sample_is_not_recorded_as_a_peak(tmp_path: Path) -> None:
+    def sample(match: Callable[[str], bool]) -> int | None:
+        raise UnicodeDecodeError("utf-8", b"\xe3", 0, 1, "invalid continuation byte")
+
+    with admission.measuring(
+        tmp_path, "clips", lambda arguments: True, interval=0.01, sample=sample
+    ):
+        pass
+    assert not (tmp_path / "clips.peak").exists() or current(tmp_path).peaks.get("clips") != 0
+
+
 def test_a_small_resident_size_with_a_large_footprint_caps_above_the_footprint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -341,7 +377,7 @@ def test_a_small_resident_size_with_a_large_footprint_caps_above_the_footprint(
     assert settings.caps["onsets"] > measured
     assert admission.cap_environment("onsets", settings, TOTAL) == {
         "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.1736",
-        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.1736",
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": "0.0868",
     }
 
 

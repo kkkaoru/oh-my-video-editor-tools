@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -49,8 +50,16 @@ def controller_down(log: Path, since: int) -> bool:
         return CONTROLLER_DOWN.search(stream.read().decode("utf-8", errors="replace")) is not None
 
 
+# A process's arguments can hold bytes that are not valid in the user's UTF-8 locale (a Japanese
+# filename), and then pgrep/pkill exit 3 ("illegal byte sequence") without matching anything; a
+# healthy job controller read as down restarted Compressor and failed youtube-encode (12-18).
+C_LOCALE = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+
+
 def _running(call: Call, pattern: str) -> bool:
-    return call(["/usr/bin/pgrep", "-f", pattern], capture_output=True, text=True).returncode == 0
+    return call(
+        ["/usr/bin/pgrep", "-f", pattern], capture_output=True, text=True, env=C_LOCALE
+    ).returncode == 0
 
 
 def restart(
@@ -68,7 +77,8 @@ def restart(
     while _running(call, executable) and clock() < deadline:
         sleep(POLL_SECONDS)
     if _running(call, executable):
-        call(["/usr/bin/pkill", "-KILL", "-f", executable], capture_output=True, text=True)
+        call(["/usr/bin/pkill", "-KILL", "-f", executable], capture_output=True, text=True,
+             env=C_LOCALE)  # fmt: skip
     call(["/usr/bin/open", "-g", "-a", str(app)], capture_output=True, text=True, check=True)
     deadline = clock() + READY_SECONDS
     while not _running(call, CONTROLLER):

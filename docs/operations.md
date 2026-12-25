@@ -276,6 +276,9 @@ which includes Metal/MPS memory, summed over the step's process group; `ps` resi
 GPU memory and are never used). A measured footprint also caps the job's torch MPS allocations
 at no less than twice that footprint and never below the reservation, through
 `PYTORCH_MPS_HIGH_WATERMARK_RATIO` (it raises instead of swapping; MLX has only a soft limit).
+The ratio is clamped to PyTorch's 2.0 maximum, and `PYTORCH_MPS_LOW_WATERMARK_RATIO` is half
+the high watermark so cached blocks are collected at the measured footprint instead of growing
+to the cap and doubling the next measurement.
 `settings.json` there may set `budgetGiB`, `headroomGiB`, `peaksGiB` and `hardCaps`. A queue
 with `"slots": "auto"` launches every ready recording, one per tick, while memory admits more.
 yolo-track detects every frame once and streams each frame's caption boxes (grown along their
