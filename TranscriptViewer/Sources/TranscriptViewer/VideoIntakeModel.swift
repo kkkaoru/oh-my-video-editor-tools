@@ -364,8 +364,13 @@ final class VideoIntakeModel {
     /// The job that owns this movie: its filename carries the recording ID whether the file is a
     /// `-review` delivery or the source download still being processed (user, 2026-12-02).
     func job(forMovie url: URL) -> Job? {
+        // A delivery names its exact recording: a finished chunk has no job of its own, and the
+        // whole stream's job (0/31) must not be shown for it (user, 12-18).
+        if let recordingID = RecordingIdentity(movie: url)?.recordingID {
+            return jobs.first { $0.id == recordingID }
+        }
         let stem = url.deletingPathExtension().lastPathComponent
-        return jobs.first { stem.contains($0.id) }
+        return jobs.filter { stem.contains($0.id) }.max { $0.id.count < $1.id.count }
     }
 
     /// The jobs no listed recording covers: a video still being fetched or processed has no movie

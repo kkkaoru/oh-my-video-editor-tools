@@ -77,6 +77,14 @@ struct ClipImageRegistrationTests {
         let bigger = CaptionStandIn.imageSlot(
             width: 1920, height: 1080, imageWidth: 200, imageHeight: 100, scale: 1.5)
         #expect(abs(bigger.width - centred.width * 1.5) < 1)
+        let smallest = CaptionStandIn.imageSlot(
+            width: 1920, height: 1080, imageWidth: 200, imageHeight: 100, scale: 0.1)
+        let largest = CaptionStandIn.imageSlot(
+            width: 1920, height: 1080, imageWidth: 200, imageHeight: 100, scale: 2.0)
+        #expect(abs(smallest.width - centred.width * 0.1) < 1)
+        #expect(abs(largest.width - centred.width * 2.0) < 1)
+        #expect(CaptionStandIn.imageScaleRange == 0.1...2.0)
+        #expect(CaptionStandIn.defaultImageScale == 1.0)
         let nudged = CaptionStandIn.imageSlot(
             width: 1920, height: 1080, imageWidth: 200, imageHeight: 100,
             offsetX: 0.1, offsetY: -0.05)
@@ -147,8 +155,8 @@ struct ClipImageRegistrationTests {
         let model = ExportModel()
         #expect(model.includesCaptions)
         #expect(model.includesBGM)
-        #expect(model.highQuality)
-        #expect(model.qualityTarget == .auto)
+        #expect(!model.highQuality)
+        #expect(model.qualityTarget == .none)
         model.includesCaptions = false
         model.includesBGM = false
         model.highQuality = false
@@ -158,7 +166,10 @@ struct ClipImageRegistrationTests {
     }
 
     @Test func theQualityTargetsAskTheirOwnMachines() {
-        #expect(QualityTarget.allCases.map(\.label) == ["自動", "Mac", "my-win", "Google Colab"])
+        #expect(
+            QualityTarget.allCases.map(\.label)
+                == ["無し", "自動", "Mac", "my-win", "Google Colab"])
+        #expect(QualityTarget.none.backends == nil)
         #expect(QualityTarget.auto.backends == nil)
         #expect(QualityTarget.mac.backends == ["mac"])
         #expect(QualityTarget.myWin.backends == ["my-win", "mac"])

@@ -30,7 +30,8 @@ struct ClipImageSheet: View {
                         .frame(width: 110, height: 110)
                         .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
                     VStack(alignment: .leading, spacing: 8) {
-                        setting("大きさ", value: scale, in: 0.2...1.6, step: 0.05)
+                        setting(
+                            "大きさ", value: scale, in: CaptionStandIn.imageScaleRange, step: 0.05)
                         setting("左右", value: offsetX, in: -0.4...0.4, step: 0.01)
                         setting("上下", value: offsetY, in: -0.4...0.4, step: 0.01)
                         Divider()
@@ -95,8 +96,16 @@ struct ClipImageSheet: View {
 
     private var scale: Binding<Double> {
         value(
-            get: { $0.imageScale ?? 1 },
-            set: { range, new in range.imageScale = abs(new - 1) < 0.005 ? nil : new })
+            get: { $0.imageScale ?? CaptionStandIn.defaultImageScale },
+            set: { range, new in
+                let clamped = min(
+                    max(
+                        new.isFinite ? new : CaptionStandIn.defaultImageScale,
+                        CaptionStandIn.imageScaleRange.lowerBound),
+                    CaptionStandIn.imageScaleRange.upperBound)
+                range.imageScale =
+                    abs(clamped - CaptionStandIn.defaultImageScale) < 0.005 ? nil : clamped
+            })
     }
 
     private var offsetX: Binding<Double> {
@@ -162,8 +171,9 @@ struct ClipImageSheet: View {
                     Slider(value: seconds, in: 0.05...2, step: 0.05)
                         .frame(width: 120)
                         .accessibilityLabel("\(title)の時間")
-                    Text(String(format: "%.2f", seconds.wrappedValue))
-                        .font(.caption.monospacedDigit()).frame(width: 34)
+                    AnimationSecondsField(
+                        title: "\(title)の時間（秒）", limits: 0.05...2, step: 0.05,
+                        value: seconds)
                     Picker("\(title)のイージング", selection: easing) {
                         ForEach(ClipImageEasing.allCases, id: \.self) { choice in
                             Text(choice.label).tag(choice)

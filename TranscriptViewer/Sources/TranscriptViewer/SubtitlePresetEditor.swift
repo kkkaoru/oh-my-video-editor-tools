@@ -95,13 +95,22 @@ struct SubtitlePresetEditor: View {
 /// 字幕 window or the sidebar (user, 2026-11-24).
 struct SubtitlePresetPanel: View {
     @Bindable var captions: CaptionsModel
+    /// The sidebar's selected movies; the open movie alone when only it is selected.
+    var selectedMovies: [URL] = []
     var close: () -> Void
     @State private var adding = false
+
+    private var targets: [URL] {
+        selectedMovies.isEmpty ? (captions.movie.map { [$0] } ?? []) : selectedMovies
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("字幕プリセット").font(.headline)
+                if targets.count > 1 {
+                    Text("\(targets.count)本に適用").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
                 Button {
                     adding = true
@@ -143,8 +152,13 @@ struct SubtitlePresetPanel: View {
     private func row(_ preset: SubtitlePreset, isStandard: Bool) -> some View {
         let applied =
             isStandard ? captions.preset == nil : captions.preset?.preset == preset.id
+        let movies = targets
         return Button {
-            if isStandard { captions.clearPreset() } else { captions.apply(preset: preset) }
+            if isStandard {
+                captions.clearPreset(in: movies)
+            } else {
+                captions.apply(preset: preset, to: movies)
+            }
         } label: {
             HStack(spacing: 8) {
                 SubtitlePresetSample(preset: preset, size: 18)
@@ -159,7 +173,7 @@ struct SubtitlePresetPanel: View {
             .padding(.vertical, 3)
         }
         .buttonStyle(.plain)
-        .disabled(captions.movie == nil)
+        .disabled(movies.isEmpty)
         .accessibilityLabel(
             isStandard ? "既定の字幕を適用" : "\(preset.name) を適用")
     }

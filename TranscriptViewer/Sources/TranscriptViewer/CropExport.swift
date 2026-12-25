@@ -155,6 +155,7 @@ enum CropExportError: Error, LocalizedError, Equatable {
     case exists(String)
     case musicNeedsWholeRate
     case captionsNeedWholeRate(String)
+    case cropNeedsWholeRate(String)
     case ffmpeg(String)
 
     var errorDescription: String? {
@@ -165,6 +166,8 @@ enum CropExportError: Error, LocalizedError, Equatable {
             "この動画は23.976fpsなど端数のあるフレームレートです。書き出しはできますが、BGMは付けられません"
         case .captionsNeedWholeRate(let name):
             "\(name) は端数のあるフレームレートで、字幕を焼き込んで書き出せません"
+        case .cropNeedsWholeRate(let name):
+            "\(name) は端数のあるフレームレートで、顔追従クロップを書き出せません"
         case .ffmpeg(let output): "書き出しに失敗しました: \(output.suffix(400))"
         }
     }

@@ -37,6 +37,11 @@ public enum CaptionStandIn {
         public var safeLeft: Int
         public var safeRight: Int
         public var safeTop: Int
+        /// The card's own position, saved per video and shared by the viewer and export.
+        public var positionMode: String?
+        public var offsetX: Double?
+        public var offsetY: Double?
+        public var safeBottom: Int?
         public var intervals: [Interval]
     }
 
@@ -62,20 +67,44 @@ public enum CaptionStandIn {
         width: Int, height: Int, safeLeft: Int, safeRight: Int, safeTop: Int,
         imageWidth: Int, imageHeight: Int
     ) -> CGRect {
+        marshmallowSlot(
+            width: width, height: height, safeLeft: safeLeft, safeRight: safeRight,
+            safeTop: safeTop, safeBottom: 0, imageWidth: imageWidth, imageHeight: imageHeight,
+            positionMode: "plan", offsetX: 0, offsetY: 0)
+    }
+
+    /// The marshmallow card's canvas rect for the video's saved position: top (default),
+    /// bottom or centre inside the card's safe margins, then shifted by the pixel offsets.
+    public static func marshmallowSlot(
+        width: Int, height: Int, safeLeft: Int, safeRight: Int, safeTop: Int, safeBottom: Int,
+        imageWidth: Int, imageHeight: Int, positionMode: String, offsetX: Double,
+        offsetY: Double
+    ) -> CGRect {
         let left = Double(max(0, safeLeft))
         let right = Double(max(0, safeRight))
         let top = Double(max(0, safeTop))
+        let bottom = Double(max(0, safeBottom))
         let safeWidth = max(1, Double(width) - left - right)
-        let wantedHeight =
-            (safeWidth * Double(max(1, imageHeight)) / Double(max(1, imageWidth))).rounded()
-        let maxHeight = max(1, Double(height) - top)
-        if wantedHeight <= maxHeight {
-            return CGRect(x: left, y: top, width: safeWidth, height: wantedHeight)
+        let availableHeight = max(1, Double(height) - top - bottom)
+        let ratio = Double(max(1, imageHeight)) / Double(max(1, imageWidth))
+        var cardWidth = safeWidth
+        var cardHeight = (safeWidth * ratio).rounded()
+        if cardHeight > availableHeight {
+            cardHeight = availableHeight
+            cardWidth = (availableHeight / ratio).rounded()
         }
-        let cardWidth =
-            (maxHeight * Double(max(1, imageWidth)) / Double(max(1, imageHeight))).rounded()
+        let x = left + (safeWidth - cardWidth) / 2
+        let y: Double =
+            switch positionMode {
+            case "bottom": Double(height) - bottom - cardHeight
+            case "center": top + (availableHeight - cardHeight) / 2
+            default: top
+            }
+        let dx = offsetX.isFinite ? offsetX : 0
+        let dy = offsetY.isFinite ? offsetY : 0
         return CGRect(
-            x: left + (safeWidth - cardWidth) / 2, y: top, width: cardWidth, height: maxHeight)
+            x: (x + dx).rounded(), y: (y + dy).rounded(),
+            width: max(1, cardWidth).rounded(), height: max(1, cardHeight).rounded())
     }
 
     /// Where a clip's registered image sits on the frame: the clip group's own corner, centred
@@ -145,12 +174,17 @@ public enum CaptionStandIn {
         }
     }
 
+    /// The valid image size coefficient and its default (user, 2026-12-24).
+    public static let imageScaleRange: ClosedRange<Double> = 0.1...2.0
+    public static let defaultImageScale: Double = 1.0
+
     /// The rect an image of `(imageWidth, imageHeight)` occupies on a `width`x`height` canvas:
     /// fitted, in aspect, inside the safe area, placed at `anchor`, then scaled about its centre
     /// and nudged by `offsetX`/`offsetY` (fractions of the canvas). Centred by default.
     public static func imageSlot(
         width: Int, height: Int, imageWidth: Int, imageHeight: Int,
-        anchor: Anchor = .center, scale: Double = 1, offsetX: Double = 0, offsetY: Double = 0
+        anchor: Anchor = .center, scale: Double = defaultImageScale, offsetX: Double = 0,
+        offsetY: Double = 0
     ) -> CGRect {
         let canvasWidth = Double(max(1, width))
         let canvasHeight = Double(max(1, height))
@@ -171,7 +205,9 @@ public enum CaptionStandIn {
         if fitted.height > fitArea.height {
             fitted = CGSize(width: (fitArea.height * ratio).rounded(), height: fitArea.height)
         }
-        let chosen = min(max(scale.isFinite ? scale : 1, 0.1), 2)
+        let chosen = min(
+            max(scale.isFinite ? scale : defaultImageScale, imageScaleRange.lowerBound),
+            imageScaleRange.upperBound)
         let size = CGSize(
             width: max(1, fitted.width * chosen), height: max(1, fitted.height * chosen))
         let x: Double =

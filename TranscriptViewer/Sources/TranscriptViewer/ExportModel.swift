@@ -80,7 +80,15 @@ struct ExportGroup: Identifiable, Equatable {
     /// The picture this group was last exported with, kept with the group so the choice is not
     /// lost when it is selected again (user, 2026-11-30). nil is the app's own default.
     var highQuality: Bool? = nil
+    var qualityTarget: QualityTarget? = nil
     var outputs720p: Bool? = nil
+    /// Whether this group crops to the face (user, 2026-12-23). Off keeps the whole frame.
+    var cropEnabled: Bool = false
+    /// Whether this group uses the Viewer's vertical 9:16 character crop. Kept per group so a
+    /// linked group can be enabled/disabled and its zoom preserved independently.
+    var verticalCropEnabled: Bool = true
+    /// The crop zoom factor; 1.0 is no crop (the whole frame) and the default.
+    var cropZoom: Double = 1.0
 
     /// The fade a segment gets when neither it nor its group was changed: long enough to hear as
     /// a fade, short enough not to cover the start of the next segment's speech.
@@ -91,7 +99,9 @@ struct ExportGroup: Identifiable, Equatable {
         transition: GroupTransition = .cut, fadeSeconds: Double = 0.5,
         imageAnchor: ImageAnchor = .center, bgmFadeSeconds: Double = ExportGroup.defaultBGMFade,
         bgm: GroupBGM = GroupBGM(), sounds: [GroupSound] = [],
-        highQuality: Bool? = nil, outputs720p: Bool? = nil
+        highQuality: Bool? = nil, qualityTarget: QualityTarget? = nil, outputs720p: Bool? = nil,
+        cropEnabled: Bool = false, cropZoom: Double = 1.0,
+        verticalCropEnabled: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -103,7 +113,11 @@ struct ExportGroup: Identifiable, Equatable {
         self.bgm = bgm
         self.sounds = sounds
         self.highQuality = highQuality
+        self.qualityTarget = qualityTarget
         self.outputs720p = outputs720p
+        self.cropEnabled = cropEnabled
+        self.cropZoom = cropZoom
+        self.verticalCropEnabled = verticalCropEnabled
     }
 
     /// A group written as its ranges followed by its links.
@@ -112,13 +126,18 @@ struct ExportGroup: Identifiable, Equatable {
         transition: GroupTransition = .cut, fadeSeconds: Double = 0.5,
         links: [LinkedGroup] = [], imageAnchor: ImageAnchor = .center,
         bgmFadeSeconds: Double = ExportGroup.defaultBGMFade, bgm: GroupBGM = GroupBGM(),
-        sounds: [GroupSound] = [], highQuality: Bool? = nil, outputs720p: Bool? = nil
+        sounds: [GroupSound] = [], highQuality: Bool? = nil, qualityTarget: QualityTarget? = nil,
+        outputs720p: Bool? = nil,
+        cropEnabled: Bool = false, cropZoom: Double = 1.0,
+        verticalCropEnabled: Bool = true
     ) {
         self.init(
             id: id, name: name, items: ranges.map(GroupItem.range) + links.map(GroupItem.link),
             transition: transition, fadeSeconds: fadeSeconds, imageAnchor: imageAnchor,
             bgmFadeSeconds: bgmFadeSeconds, bgm: bgm, sounds: sounds,
-            highQuality: highQuality, outputs720p: outputs720p)
+            highQuality: highQuality, qualityTarget: qualityTarget, outputs720p: outputs720p,
+            cropEnabled: cropEnabled, cropZoom: cropZoom,
+            verticalCropEnabled: verticalCropEnabled)
     }
 
     var ranges: [ExportRange] { items.compactMap(\.range) }
@@ -140,6 +159,16 @@ struct ExportGroup: Identifiable, Equatable {
     /// `speakerMuted(at:)` for ranges whose group is not to hand (a joined piece).
     static func speakerMuted(ranges: [ExportRange], at seconds: Double) -> Bool {
         ranges.first { seconds >= $0.start && seconds < $0.end }?.speakerMuted ?? false
+    }
+
+    /// Whether the segment under `seconds` draws captions (user, 2026-12-18).
+    func showsCaptions(at seconds: Double) -> Bool {
+        Self.showsCaptions(ranges: ranges, at: seconds)
+    }
+
+    /// `showsCaptions(at:)` for ranges whose group is not to hand (a joined piece).
+    static func showsCaptions(ranges: [ExportRange], at seconds: Double) -> Bool {
+        ranges.first { seconds >= $0.start && seconds < $0.end }?.showsCaptions ?? true
     }
 
     /// `bgmFactor(at:)` for ranges whose group is not to hand (a joined piece).
@@ -174,12 +203,14 @@ enum GroupItem: Identifiable, Equatable {
     case range(ExportRange)
     case link(LinkedGroup)
     case movie(InsertedMovie)
+    case effect(ClipEffect)
 
     var id: UUID {
         switch self {
         case .range(let range): range.id
         case .link(let link): link.id
         case .movie(let movie): movie.id
+        case .effect(let effect): effect.id
         }
     }
 
@@ -195,6 +226,11 @@ enum GroupItem: Identifiable, Equatable {
 
     var inserted: InsertedMovie? {
         if case .movie(let movie) = self { return movie }
+        return nil
+    }
+
+    var effect: ClipEffect? {
+        if case .effect(let effect) = self { return effect }
         return nil
     }
 }
@@ -348,7 +384,12 @@ struct ExportRange: Identifiable, Equatable {
     var showsMarshmallow: Bool
     /// Whether subtitles are shown while the marshmallow card is on screen in this interval.
     var showsCaptionsInMarshmallow: Bool
-    /// Optional display duration (seconds) from the first frame of this interval; nil uses the full interval.
+    /// Whether this section draws the movie's captions; off hides titles in the viewer and the
+    /// export (user, 2026-12-18).
+    var showsCaptions: Bool = true
+    /// Optional start offset (seconds from this interval's first frame); nil starts at 0.
+    var marshmallowStartSeconds: Double?
+    /// Optional display duration (seconds) after the start; nil uses 5 seconds.
     var marshmallowDurationSeconds: Double?
     /// How this interval meets the interval before it; nil follows the group's transition
     /// (user, 2026-11-20: the animation is chosen per range, not per group).
@@ -397,11 +438,13 @@ struct ExportRange: Identifiable, Equatable {
     /// Sound effects placed inside this section, each at its own offset from its first frame
     /// (user, 2026-11-29).
     var sounds: [ClipSound] = []
+    /// This section's own crop zoom override; nil follows its clip group (user, 2026-12-23).
+    var cropZoom: Double? = nil
 
     init(
         start: Double, end: Double,
-        showsMarshmallow: Bool = false, showsCaptionsInMarshmallow: Bool = false,
-        marshmallowDurationSeconds: Double? = nil,
+        showsMarshmallow: Bool = false, showsCaptionsInMarshmallow: Bool = true,
+        marshmallowStartSeconds: Double? = nil, marshmallowDurationSeconds: Double? = nil,
         transition: GroupTransition? = nil, fadeSeconds: Double? = nil,
         imagePath: String? = nil, imageScale: Double? = nil,
         imageOffsetX: Double? = nil, imageOffsetY: Double? = nil,
@@ -411,13 +454,16 @@ struct ExportRange: Identifiable, Equatable {
         imageEntrySeconds: Double? = nil, imageExitSeconds: Double? = nil,
         imageEntryEasing: ClipImageEasing? = nil, imageExitEasing: ClipImageEasing? = nil,
         bgmMuted: Bool = false, bgmLevel: Double? = nil, bgmFadeIn: Double? = nil,
-        bgmFadeOut: Double? = nil, speakerMuted: Bool = false, sounds: [ClipSound] = []
+        bgmFadeOut: Double? = nil,
+        speakerMuted: Bool = false, sounds: [ClipSound] = [],
+        showsCaptions: Bool = true, cropZoom: Double? = nil
     ) {
         id = UUID()
         self.start = start
         self.end = end
         self.showsMarshmallow = showsMarshmallow
         self.showsCaptionsInMarshmallow = showsCaptionsInMarshmallow
+        self.marshmallowStartSeconds = marshmallowStartSeconds
         self.marshmallowDurationSeconds = marshmallowDurationSeconds
         self.transition = transition
         self.fadeSeconds = fadeSeconds
@@ -439,6 +485,8 @@ struct ExportRange: Identifiable, Equatable {
         self.bgmFadeOut = bgmFadeOut
         self.speakerMuted = speakerMuted
         self.sounds = sounds
+        self.showsCaptions = showsCaptions
+        self.cropZoom = cropZoom
     }
 
     /// How long this range's image takes to come in and to go out, and the shape each ramp takes
@@ -488,13 +536,19 @@ struct ExportRange: Identifiable, Equatable {
     /// The fade length for that transition.
     func fadeSeconds(group: Double) -> Double { fadeSeconds ?? group }
 
-    /// The effective marshmallow end time (always starting from `start`, clamped to `end`).
-    var marshmallowEndSeconds: Double {
-        guard let seconds = marshmallowDurationSeconds, seconds.isFinite, seconds > 0 else {
-            return end
-        }
-        return min(end, max(start + 0.05, start + seconds))
+    /// The effective marshmallow window inside this interval: start offset defaults to 0,
+    /// display duration defaults to 0, which keeps the card until the interval ends; a positive
+    /// duration is clamped to the interval (user, 2026-12-25).
+    var marshmallowWindow: (start: Double, end: Double) {
+        let length = max(0, end - start)
+        let offset = min(max(marshmallowStartSeconds ?? 0, 0), length)
+        let first = start + offset
+        let seconds = marshmallowDurationSeconds ?? 0
+        if seconds <= 0 { return (first, end) }
+        return (first, min(end, first + max(0.05, seconds)))
     }
+
+    var marshmallowEndSeconds: Double { marshmallowWindow.end }
 
     var duration: Double { end - start }
     /// Whole milliseconds, for the numeric fields.
@@ -506,6 +560,19 @@ struct ExportRange: Identifiable, Equatable {
         get { Int((end * 1000).rounded()) }
         set { end = Double(newValue) / 1000 }
     }
+}
+
+/// What one export recorded about the high-quality pass, written beside the output so a
+/// processing failure or an unenhanced video is inspectable by a program (user, 2026-12-25).
+struct ExportReport: Codable, Equatable {
+    let output: String
+    let highQualityRequested: Bool
+    let qualityTarget: String
+    let highQualityApplied: Bool
+    let qualityEdge: Int?
+    let shortEdge: Int?
+    let note: String?
+    let status: String?
 }
 
 /// What one export writes: the movie's ranges joined in order, with the captions as the viewer
@@ -538,6 +605,10 @@ struct ExportJob: Sendable {
     var maxShortEdge: Int? = nil
     /// The window the picture is written as; the open movie's 9:16 crop (user, 2026-11-21).
     var crop: CaptionCropRect? = nil
+    /// One face-anchored crop rect per output frame (user, 2026-12-23); takes precedence over crop.
+    var cropTrack: [CaptionCropRect]? = nil
+    /// Report-driven voice correction applied while writing the audio; nil leaves it untouched.
+    var audioCorrection: AudioCorrectionConfiguration? = nil
 }
 
 /// The files beside a clip exported with BGM, and beside the movie it came from: the movie's
@@ -561,6 +632,7 @@ enum LoopClipFiles {
         var end: Double? = nil
         var marshmallow: Bool? = nil
         var marshmallowCaptions: Bool? = nil
+        var marshmallowStart: Double? = nil
         var marshmallowDuration: Double? = nil
         var linkedMovie: String? = nil
         var linkedGroup: String? = nil
@@ -598,6 +670,12 @@ enum LoopClipFiles {
         var sounds: [SavedSound]? = nil
         /// Version 12: this segment plays without the speaker's audio (user, 2026-12-03).
         var speakerMuted: Bool? = nil
+        /// Version 13: this section draws the movie's captions (user, 2026-12-18).
+        var showsCaptions: Bool? = nil
+        /// Version 14: this section's crop zoom override (user, 2026-12-23).
+        var cropZoom: Double? = nil
+        /// Inserted effect item (image + text + sound effect).
+        var effect: ClipEffect? = nil
     }
 
     /// One sound effect as the sidecar keeps it: the library id, where it starts in its section
@@ -614,6 +692,7 @@ enum LoopClipFiles {
         let ranges: [CaptionExportRange]
         var marshmallow: [Bool]? = nil
         var marshmallowCaptions: [Bool]? = nil
+        var marshmallowStarts: [Double?]? = nil
         var marshmallowDurations: [Double?]? = nil
         // Optional so a file written before per-group transitions still reads.
         var transition: String? = nil
@@ -635,12 +714,20 @@ enum LoopClipFiles {
         var items: [SavedItem]? = nil
         /// The picture this group was last exported with (user, 2026-11-30).
         var highQuality: Bool? = nil
+        var qualityTarget: String? = nil
         var outputs720p: Bool? = nil
+        /// Version 14: this group's face-anchored crop and zoom (user, 2026-12-23).
+        var cropEnabled: Bool? = nil
+        var cropZoom: Double? = nil
+        /// Per-group vertical screen crop switch (user, 2026-12-25).
+        var verticalCropEnabled: Bool? = nil
     }
 
     struct SavedGroups: Codable, Equatable {
         let version: Int
         let groups: [SavedGroup]
+        /// Per-video master switch for the Viewer's vertical crop (user, 2026-12-25).
+        var verticalCropEnabled: Bool? = nil
     }
 
     static func groupsURL(of movie: URL) -> URL {
@@ -692,12 +779,15 @@ enum LoopClipFiles {
                     showsCaptionsInMarshmallow: group.marshmallowCaptions?.indices.contains(
                         index) == true
                         ? group.marshmallowCaptions![index] : false,
+                    marshmallowStartSeconds: group.marshmallowStarts?.indices.contains(index)
+                        == true
+                        ? group.marshmallowStarts![index] : nil,
                     marshmallowDurationSeconds: group.marshmallowDurations?.indices.contains(
                         index) == true
                         ? group.marshmallowDurations![index] : nil,
                     // The mark lives on the saved range as well as on its item: a group written
                     // before items carried it would otherwise lose the mute (user, 2026-12-03).
-                    speakerMuted: item.speakerMuted)
+                    speakerMuted: item.speakerMuted, showsCaptions: item.showsCaptions)
             }
             let linked = Self.linked(movie: group.linkedMovie, group: group.linkedGroup)
             let adopted = Self.adoptedSounds(
@@ -713,7 +803,12 @@ enum LoopClipFiles {
                     track: group.bgmTrack, off: group.bgmOff ?? false,
                     volume: group.bgmVolume),
                 sounds: adopted.sounds,
-                highQuality: group.highQuality, outputs720p: group.outputs720p)
+                highQuality: group.highQuality,
+                qualityTarget: group.qualityTarget.flatMap(QualityTarget.init(rawValue:)),
+                outputs720p: group.outputs720p,
+                cropEnabled: group.cropEnabled ?? false,
+                cropZoom: group.cropZoom ?? 1.0,
+                verticalCropEnabled: group.verticalCropEnabled ?? true)
         }
     }
 
@@ -773,6 +868,10 @@ enum LoopClipFiles {
         var order = ranges.makeIterator()
         var items: [GroupItem] = []
         for item in saved {
+            if let effect = item.effect {
+                items.append(.effect(effect))
+                continue
+            }
             if let link = Self.linked(
                 movie: item.linkedMovie, group: item.linkedGroup,
                 transition: item.linkTransition.flatMap(GroupTransition.init(rawValue:)),
@@ -804,11 +903,23 @@ enum LoopClipFiles {
                     ClipImageEasing.init(rawValue:))
                 range.imageExitEasing = item.imageExitEasing.flatMap(
                     ClipImageEasing.init(rawValue:))
+                if let marshmallow = item.marshmallow { range.showsMarshmallow = marshmallow }
+                if let marshmallowCaptions = item.marshmallowCaptions {
+                    range.showsCaptionsInMarshmallow = marshmallowCaptions
+                }
+                if let marshmallowStart = item.marshmallowStart {
+                    range.marshmallowStartSeconds = marshmallowStart
+                }
+                if let marshmallowDuration = item.marshmallowDuration {
+                    range.marshmallowDurationSeconds = marshmallowDuration
+                }
+                range.cropZoom = item.cropZoom
                 range.bgmMuted = item.bgmMuted ?? false
                 range.bgmLevel = item.bgmLevel
                 range.bgmFadeIn = item.bgmFadeIn
                 range.bgmFadeOut = item.bgmFadeOut
                 range.speakerMuted = item.speakerMuted ?? false
+                range.showsCaptions = item.showsCaptions ?? true
                 range.sounds = (item.sounds ?? []).map {
                     ClipSound(
                         id: $0.id ?? UUID(), track: $0.track, offset: $0.offset, gain: $0.gain)
@@ -831,11 +942,21 @@ enum LoopClipFiles {
             fadeSeconds: fadeSeconds)
     }
 
-    static func saveGroups(_ groups: [ExportGroup], for movie: URL) {
+    static func savedVerticalCrop(of movie: URL) -> Bool {
+        guard let data = try? Data(contentsOf: groupsURL(of: movie)),
+            let saved = try? JSONDecoder().decode(SavedGroups.self, from: data)
+        else { return false }
+        return saved.verticalCropEnabled ?? false
+    }
+
+    static func saveGroups(
+        _ groups: [ExportGroup], for movie: URL, verticalCropEnabled: Bool? = nil
+    ) {
         let payload = SavedGroups(
-            version: 12,
+            version: 14,
             groups: groups.map { group in
                 let hasMarshmallow = group.ranges.contains(where: \.showsMarshmallow)
+                let hasStart = group.ranges.contains { $0.marshmallowStartSeconds != nil }
                 let hasDuration = group.ranges.contains { $0.marshmallowDurationSeconds != nil }
                 return SavedGroup(
                     name: group.name,
@@ -847,6 +968,8 @@ enum LoopClipFiles {
                     marshmallow: hasMarshmallow ? group.ranges.map(\.showsMarshmallow) : nil,
                     marshmallowCaptions: hasMarshmallow
                         ? group.ranges.map(\.showsCaptionsInMarshmallow) : nil,
+                    marshmallowStarts: hasStart
+                        ? group.ranges.map(\.marshmallowStartSeconds) : nil,
                     marshmallowDurations: hasDuration
                         ? group.ranges.map(\.marshmallowDurationSeconds) : nil,
                     transition: group.transition == .cut ? nil : group.transition.rawValue,
@@ -880,11 +1003,15 @@ enum LoopClipFiles {
                                 insertedMovie: inserted.url.path(percentEncoded: false),
                                 insertedDuration: inserted.duration)
                         }
+                        if let effect = item.effect {
+                            return SavedItem(effect: effect)
+                        }
                         guard let range = item.range else { return SavedItem() }
                         return SavedItem(
                             start: range.start, end: range.end,
                             marshmallow: range.showsMarshmallow,
                             marshmallowCaptions: range.showsCaptionsInMarshmallow,
+                            marshmallowStart: range.marshmallowStartSeconds,
                             marshmallowDuration: range.marshmallowDurationSeconds,
                             image: range.imagePath,
                             imageScale: range.imageScale,
@@ -905,11 +1032,17 @@ enum LoopClipFiles {
                             bgmFadeIn: range.bgmFadeIn,
                             bgmFadeOut: range.bgmFadeOut,
                             sounds: nil,
-                            speakerMuted: range.speakerMuted ? true : nil)
+                            speakerMuted: range.speakerMuted ? true : nil,
+                            showsCaptions: range.showsCaptions ? nil : false,
+                            cropZoom: range.cropZoom)
                     },
                     highQuality: group.highQuality,
-                    outputs720p: group.outputs720p)
-            })
+                    qualityTarget: group.qualityTarget?.rawValue,
+                    outputs720p: group.outputs720p,
+                    cropEnabled: group.cropEnabled ? true : nil,
+                    cropZoom: group.cropZoom == 1.0 ? nil : group.cropZoom,
+                    verticalCropEnabled: group.verticalCropEnabled)
+            }, verticalCropEnabled: verticalCropEnabled)
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: groupsURL(of: movie), options: .atomic)
         }
@@ -931,7 +1064,9 @@ enum LoopClipFiles {
             let saved = try? JSONDecoder().decode(SavedRanges.self, from: data)
         else { return [] }
         return saved.ranges.map {
-            ExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+            ExportRange(
+                start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
+                showsCaptions: $0.showsCaptions)
         }
     }
 
@@ -1160,6 +1295,10 @@ final class ExportModel {
     /// model so the running window's check can flip it and see the panel change
     /// (user, 2026-11-30).
     var groupAudioTab: GroupAudioTab = .bgm
+    /// The Viewer's shared correction switch, read when an export job is built.
+    @ObservationIgnored var audioCorrectionModel: AudioCorrectionModel?
+    /// The captions model whose marshmallow view follows this model's selected group.
+    @ObservationIgnored weak var captionsModel: CaptionsModel?
 
     /// The open movie's ranges in the selected group's order; links are not ranges.
     var ranges: [ExportRange] {
@@ -1202,8 +1341,28 @@ final class ExportModel {
     var loopsBGM = true
     /// Burns the captions as the viewer shows them (default on).
     var includesCaptions = true
-    /// Upscales the written movie with `replay.export_upscale` (default on).
-    var highQuality = true
+    /// One master switch for the Viewer's 9:16 character crop, used by playback and export,
+    /// saved per video beside its groups.
+    var verticalCropEnabled = false {
+        didSet {
+            guard !loadingVerticalCrop, verticalCropEnabled != oldValue, movie != nil else {
+                return
+            }
+            saveGroups()
+        }
+    }
+    @ObservationIgnored private var loadingVerticalCrop = false
+    /// Compatibility aliases: playback and export follow the one footer switch.
+    var liveCropEnabled: Bool {
+        get { verticalCropEnabled }
+        set { verticalCropEnabled = newValue }
+    }
+    var exportCropEnabled: Bool {
+        get { verticalCropEnabled }
+        set { verticalCropEnabled = newValue }
+    }
+    /// Upscales the written movie with `replay.export_upscale` (default off / 無し).
+    var highQuality = false
     /// The edge the high-quality pass left before the 720p switch's picture was made from it, or nil when
     /// no high-quality pass ran. The 720p output is written after this pass, so the check can prove the
     /// order instead of reading the settings (user, 2026-11-30).
@@ -1211,7 +1370,19 @@ final class ExportModel {
     /// Whether that pass raised the picture itself, rather than finding it already at the edge.
     private(set) var highQualityApplied = false
     /// Where the high-quality pass's parts are made (user, 2026-11-22).
-    var qualityTarget: QualityTarget = .auto
+    var qualityTarget: QualityTarget = .none
+
+    /// Picks 高画質化 and saves it with the selected group so reopening/exporting keeps it.
+    func setHighQuality(_ target: QualityTarget) {
+        if target == .none {
+            highQuality = false
+            qualityTarget = .none
+        } else {
+            qualityTarget = target
+            highQuality = true
+        }
+        saveGroups()
+    }
     /// Scales the exported video so its short edge is at most 720 px (default on).
     var outputs720p = true
     /// Whether the write is capped at 720p. The high-quality pass asks for a bigger picture, so it wins over
@@ -1223,13 +1394,19 @@ final class ExportModel {
     var groups: [ExportGroup] = [ExportGroup(name: "1")]
     var selectedGroupIndex: Int = 0
     /// The waveform can be expanded this far; finer than that is not useful on the measured bins.
-    static let maximumWaveformZoom = 1_024.0
+    nonisolated static let maximumWaveformZoom = 1_024.0
     /// Timeline zoom factor (1 = whole movie; > 1 zooms in around the playhead or visible window).
     /// Clipping opens at 512x so a cut is placed on the sample-level detail, not the whole movie
     /// (user, 2026-11-29).
-    var waveformZoom: Double = ExportModel.defaultWaveformZoom
+    var waveformZoom: Double = ExportModel.defaultWaveformZoom {
+        didSet {
+            guard let movie, waveformZoom != oldValue else { return }
+            Self.saveWaveformZoom(waveformZoom, for: movie, defaults: waveformDefaults)
+        }
+    }
     /// Where the clipping waveform opens unless the user zooms out.
-    static let defaultWaveformZoom = 512.0
+    nonisolated static let defaultWaveformZoom = 512.0
+    nonisolated static let waveformZoomKey = "TranscriptViewer.waveformZoom"
     /// Normalized start of the visible waveform window (0...1).
     var waveformWindowStart: Double = 0.0
     private(set) var movie: URL?
@@ -1246,15 +1423,28 @@ final class ExportModel {
     @ObservationIgnored private var exportStartedAt: Date?
     @ObservationIgnored private let exporter: Exporter
     @ObservationIgnored private let space: @Sendable (URL) throws -> VolumeSpace
+    @ObservationIgnored private let waveformDefaults: UserDefaults
+    @ObservationIgnored var effectVideos: [UUID: URL] = [:]
+    @ObservationIgnored var effectDurations: [UUID: Double] = [:]
+    /// Saved effect presets, loaded from the checkout's Effects Library file.
+    var effectLibrary: EffectLibrary
+    /// Overrides the checkout's Effects Library file in tests; nil uses the checkout file.
+    @ObservationIgnored private let effectLibraryURL: URL?
     /// Shows a finished export in Finder.
     @ObservationIgnored var workspace = NSWorkspace.shared
 
     init(
         exporter: @escaping Exporter = ExportModel.run,
-        space: @escaping @Sendable (URL) throws -> VolumeSpace = ExportModel.volumeSpace
+        space: @escaping @Sendable (URL) throws -> VolumeSpace = ExportModel.volumeSpace,
+        waveformDefaults: UserDefaults = .standard,
+        effectLibraryURL: URL? = nil
     ) {
         self.exporter = exporter
         self.space = space
+        self.waveformDefaults = waveformDefaults
+        self.effectLibraryURL = effectLibraryURL
+        self.effectLibrary = EffectLibraryStore.load(
+            from: effectLibraryURL ?? EffectLibraryStore.url())
     }
 
     var isExporting: Bool { progress != nil }
@@ -1275,6 +1465,147 @@ final class ExportModel {
 
     var cropAvailable: Bool {
         frameSize.flatMap { CropWindow.centered(width: $0.width, height: $0.height) } != nil
+    }
+
+    /// The open movie's face track (faces.json), used for the face-anchored crop (user, 2026-12-23).
+    private(set) var faces: CaptionFaces?
+    /// The active picture inside black letterbox bars, used to keep vertical crops bar-free.
+    private(set) var contentBounds: CropContent.Normalized?
+
+    var contentRect: CGRect? {
+        guard let frameSize else { return nil }
+        return contentBounds?.rect(in: frameSize)
+    }
+
+    /// The face-anchored crop window shown at playback seconds for the selected group, or nil
+    /// when its crop is off or its zoom is 1.0 (user, 2026-12-23).
+    func playbackCrop(at seconds: Double) -> CropWindow? {
+        guard groups.indices.contains(selectedGroupIndex), let frameSize else { return nil }
+        let group = groups[selectedGroupIndex]
+        if verticalCropEnabled, group.verticalCropEnabled {
+            let zoom = liveCropZoom()
+            let rect =
+                contentRect
+                ?? CGRect(
+                    x: 0, y: 0, width: frameSize.width, height: frameSize.height)
+            return FaceCrop.verticalWindow(
+                zoom: zoom, center: (Double(rect.midX), Double(rect.midY)),
+                frame: (frameSize.width, frameSize.height), content: contentRect)
+        }
+        guard let group = effectiveCropGroup(group, active: false) else { return nil }
+        let range = group.ranges.first { $0.start <= seconds && seconds < $0.end }
+        let zoom =
+            range.map { FaceCrop.effectiveZoom(group: group, range: $0) }
+            ?? CropWindow.clampedZoom(group.cropZoom)
+        return FaceCrop.window(
+            zoom: zoom, frame: (frameSize.width, frameSize.height), faces: faces,
+            seconds: seconds)
+    }
+
+    /// The crop zoom coefficient over the 9:16 vertical crop (1.0 default, 0.1...2.0).
+    func liveCropZoom() -> Double {
+        guard groups.indices.contains(selectedGroupIndex) else { return CropWindow.defaultZoom }
+        return CropWindow.clampedZoom(groups[selectedGroupIndex].cropZoom)
+    }
+
+    /// The crop group with the Viewer's master switch and a usable default zoom applied.
+    func effectiveCropGroup(_ group: ExportGroup, active: Bool) -> ExportGroup? {
+        guard active || group.cropEnabled else { return nil }
+        var chosen = group
+        chosen.cropEnabled = true
+        if chosen.cropZoom <= 1.0 && !verticalCropEnabled { chosen.cropZoom = 1.2 }
+        return chosen
+    }
+
+    /// The whole movie's smooth crop track for the selected group, used by playback's video
+    /// composition so only the original footage zooms and the player stays whole (user, 2026-12-23).
+    func playbackCropTrack() -> [CropWindow]? {
+        guard groups.indices.contains(selectedGroupIndex), let frameSize else { return nil }
+        let group = groups[selectedGroupIndex]
+        let frameCount = max(1, (faces?.samples.last?.frame ?? 0) + 1)
+        if verticalCropEnabled, group.verticalCropEnabled {
+            return FaceCrop.verticalPlaybackTrack(
+                frameCount: frameCount, frame: (frameSize.width, frameSize.height), faces: faces,
+                group: group, content: contentRect)
+        }
+        guard let chosen = effectiveCropGroup(group, active: false) else { return nil }
+        return FaceCrop.playbackTrack(
+            frameCount: frameCount, frame: (frameSize.width, frameSize.height), faces: faces,
+            group: chosen)
+    }
+
+    /// Changes whenever the selected group's crop, its zoom, its sections or the face track
+    /// changes, so playback knows to rebuild its crop composition (user, 2026-12-23).
+    var playbackCropSignature: String {
+        guard groups.indices.contains(selectedGroupIndex) else { return "" }
+        let group = groups[selectedGroupIndex]
+        let ranges = group.ranges.map {
+            "\($0.start)-\($0.end)-\($0.cropZoom ?? -1)"
+        }.joined(separator: ",")
+        let size = frameSize.map { "\($0.width)x\($0.height)" } ?? "nil"
+        let content =
+            contentRect.map {
+                "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height))"
+            } ?? "nil"
+        return [
+            "\(selectedGroupIndex)", "\(group.cropEnabled)", "\(verticalCropEnabled)",
+            "\(group.verticalCropEnabled)", "\(group.cropZoom)", ranges,
+            "\(faces?.samples.count ?? 0)", size, content,
+        ].joined(separator: "|")
+    }
+
+    /// Turns the selected clip group's crop on or off (user, 2026-12-23).
+    func setGroupCrop(enabled: Bool) {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        groups[selectedGroupIndex].cropEnabled = enabled
+        saveGroups()
+    }
+
+    /// The selected clip group's vertical screen crop switch.
+    func setGroupVerticalCrop(enabled: Bool) {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        groups[selectedGroupIndex].verticalCropEnabled = enabled
+        saveGroups()
+    }
+
+    /// The selected clip group's crop zoom factor; 1.0 keeps the whole frame.
+    func setGroupCropZoom(_ zoom: Double) {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        groups[selectedGroupIndex].cropZoom = CropWindow.clampedZoom(zoom)
+        saveGroups()
+    }
+
+    /// A linked group's own saved crop settings, read from the other movie's sidecar.
+    func linkedGroupSettings(for link: LinkedGroup) -> ExportGroup? {
+        LoopClipFiles.savedGroups(of: link.movie).first { $0.name == link.group }
+    }
+
+    /// Saves one linked group's vertical crop switch in its own movie's sidecar.
+    func setLinkedGroupVerticalCrop(_ enabled: Bool, for link: LinkedGroup) {
+        updateLinkedGroup(link) { $0.verticalCropEnabled = enabled }
+    }
+
+    /// Saves one linked group's crop magnification in its own movie's sidecar.
+    func setLinkedGroupCropZoom(_ zoom: Double, for link: LinkedGroup) {
+        updateLinkedGroup(link) { $0.cropZoom = CropWindow.clampedZoom(zoom) }
+    }
+
+    private func updateLinkedGroup(
+        _ link: LinkedGroup, _ change: (inout ExportGroup) -> Void
+    ) {
+        var saved = LoopClipFiles.savedGroups(of: link.movie)
+        guard let index = saved.firstIndex(where: { $0.name == link.group }) else { return }
+        change(&saved[index])
+        LoopClipFiles.saveGroups(
+            saved, for: link.movie,
+            verticalCropEnabled: LoopClipFiles.savedVerticalCrop(of: link.movie))
+    }
+
+    /// One clip section's own crop zoom override; nil follows its group.
+    func setCropZoom(_ zoom: Double?, for range: ExportRange) {
+        updating(range) { chosen in
+            chosen.cropZoom = zoom.map { CropWindow.clampedZoom($0) }
+        }
     }
 
     /// Turns the crop on with the largest centred window, or off again.
@@ -1307,17 +1638,32 @@ final class ExportModel {
     func open(_ movie: URL?) {
         guard movie != self.movie else { return }
         self.movie = movie
-        crop = movie.flatMap(CropSettings.load)
+        crop = nil
         showsCropEditor = false
         frameSize = nil
+        faces = nil
+        contentBounds = nil
         if let movie {
             Task { [weak self] in
                 let size = await CropSettings.frameSize(of: movie)
                 guard let self, self.movie == movie else { return }
                 frameSize = size
             }
+            Task { [weak self] in
+                let bounds = await CropContent.bounds(of: movie)
+                guard let self, self.movie == movie else { return }
+                contentBounds = bounds
+            }
+            Task { [weak self] in
+                let url = DeliveryCaptions.sibling(of: movie, CaptionFaces.suffix)
+                let loaded: CaptionFaces? =
+                    (try? Data(contentsOf: url)).flatMap { try? CaptionFaces.decode($0) }
+                guard let self, self.movie == movie else { return }
+                faces = loaded
+            }
         }
         let loadedGroups = movie.map(LoopClipFiles.savedGroups) ?? []
+        let hadSavedGroups = !loadedGroups.isEmpty
         if !loadedGroups.isEmpty {
             groups = loadedGroups
             selectedGroupIndex = 0
@@ -1326,7 +1672,9 @@ final class ExportModel {
             groups = [ExportGroup(name: "1", ranges: legacy)]
             selectedGroupIndex = 0
         }
-        if let movie, !ranges.isEmpty, !ranges.contains(where: \.showsMarshmallow),
+        // Only a legacy movie without saved groups adopts the old global sidecar intervals;
+        // groups with their own saved settings must not be overwritten by another group's sidecar.
+        if let movie, !hadSavedGroups, !ranges.isEmpty, !ranges.contains(where: \.showsMarshmallow),
             let data = try? Data(contentsOf: CaptionStandIn.marshmallowSidecarURL(beside: movie)),
             let sidecar = try? JSONDecoder().decode(
                 CaptionStandIn.MarshmallowSidecar.self, from: data),
@@ -1342,6 +1690,10 @@ final class ExportModel {
                 }) {
                     chosen[index].showsMarshmallow = true
                     chosen[index].showsCaptionsInMarshmallow = !(match.hidesCaptions ?? true)
+                    let offsetFrames = max(0, match.startFrame - startFrame)
+                    if offsetFrames > 0 {
+                        chosen[index].marshmallowStartSeconds = Double(offsetFrames) / rate
+                    }
                     let fullFrames = max(1, endFrame - startFrame)
                     let shownFrames = max(1, match.endFrame - match.startFrame)
                     if shownFrames < fullFrames - 1 {
@@ -1349,14 +1701,17 @@ final class ExportModel {
                     }
                 }
             }
-            if !chosen.contains(where: \.showsMarshmallow) {
-                chosen[0].showsMarshmallow = true
-                chosen[0].showsCaptionsInMarshmallow =
-                    !(sidecar.intervals[0].hidesCaptions ?? true)
+            if chosen.contains(where: \.showsMarshmallow) {
+                ranges = chosen
+                saveGroups()
             }
-            ranges = chosen
-            saveGroups()
         }
+        loadingVerticalCrop = true
+        verticalCropEnabled = movie.map { LoopClipFiles.savedVerticalCrop(of: $0) } ?? false
+        loadingVerticalCrop = false
+        highQuality = groups.first?.highQuality ?? false
+        qualityTarget = groups.first?.qualityTarget ?? .none
+        outputs720p = groups.first?.outputs720p ?? true
         // A movie whose own audio already carries music is exported with that music, never with a
         // library BGM on top: two beds at once is the doubling the viewer plays without.
         includesBGM = !ranges.isEmpty && !(movie.map(LoopClipFiles.holdsBGM) ?? false)
@@ -1364,12 +1719,16 @@ final class ExportModel {
         includesCaptions = true
         pendingStart = nil
         allowsBurned = false
-        waveformZoom = Self.defaultWaveformZoom
+        waveformZoom =
+            movie.map { Self.savedWaveformZoom(for: $0, defaults: waveformDefaults) }
+            ?? Self.defaultWaveformZoom
         waveformWindowStart = 0.0
+        if let captionsModel { syncMarshmallow(captions: captionsModel) }
         if !isExporting {
             status = nil
             finished = nil
         }
+        Task { await renderEffects() }
     }
 
     /// Selects clip group `index`.
@@ -1378,8 +1737,11 @@ final class ExportModel {
         selectedGroupIndex = index
         // The group keeps the picture it was last exported with (user, 2026-11-30).
         highQuality = groups[index].highQuality ?? highQuality
+        qualityTarget = groups[index].qualityTarget ?? qualityTarget
         outputs720p = groups[index].outputs720p ?? outputs720p
         pendingStart = nil
+        if let captionsModel { syncMarshmallow(captions: captionsModel) }
+        Task { await renderEffects() }
     }
 
     /// Adds a new numbered clip group (1, 2, 3, ...) and switches to it.
@@ -1449,6 +1811,17 @@ final class ExportModel {
             var chosen = items[index].range
         else { return }
         chosen.speakerMuted = muted
+        items[index] = .range(chosen)
+        saveGroups()
+    }
+
+    /// Whether this segment draws the movie's captions (user, 2026-12-18). Saved with the
+    /// group, so the viewer and the export hide them the same way next time.
+    func setShowsCaptions(_ shows: Bool, for range: ExportRange) {
+        guard let index = items.firstIndex(where: { $0.range?.id == range.id }),
+            var chosen = items[index].range
+        else { return }
+        chosen.showsCaptions = shows
         items[index] = .range(chosen)
         saveGroups()
     }
@@ -1668,6 +2041,22 @@ final class ExportModel {
             bed = bed?.withGain(Float(volume))
         }
         let fitted = (try? await bed?.fitted(seconds: joinSeconds)) ?? bed
+        // Keep a short join's bed on one continuous stretch when the track is long enough:
+        // wrapping exactly at an effect boundary made the BGM end before the effect and restart
+        // after it (user, 2026-12-25).
+        if let fitted, let fit = fitted.fit, joinSeconds <= 60, fit.length < joinSeconds,
+            let trackSeconds = try? await AVURLAsset(url: fitted.file).load(.duration).seconds,
+            trackSeconds >= joinSeconds + 5
+        {
+            let whole = CaptionExportMusic(
+                file: fitted.file, gain: fitted.gain,
+                compressorEnabled: fitted.compressorEnabled,
+                fit: CaptionExportMusicFit(
+                    start: fit.start, length: joinSeconds, similarity: fit.similarity),
+                from: fitted.from, start: fitted.start, loops: fitted.loops,
+                segments: fitted.segments)
+            return whole.segmenting(segments)
+        }
         return fitted?.segmenting(segments)
     }
 
@@ -1950,9 +2339,13 @@ final class ExportModel {
         // the choice instead of the app's default (user, 2026-11-30).
         if groups.indices.contains(selectedGroupIndex) {
             groups[selectedGroupIndex].highQuality = highQuality
+            groups[selectedGroupIndex].qualityTarget =
+                highQuality && qualityTarget != .none ? qualityTarget : nil
             groups[selectedGroupIndex].outputs720p = outputs720p
         }
-        LoopClipFiles.saveGroups(groups, for: movie)
+        LoopClipFiles.saveGroups(
+            groups, for: movie, verticalCropEnabled: verticalCropEnabled)
+        if let captionsModel { syncMarshmallow(captions: captionsModel) }
     }
 
     /// Moves one edge of a cut section to `seconds`, keeping the section at least a twentieth of
@@ -1971,6 +2364,30 @@ final class ExportModel {
         } else {
             ranges[index].end = max(min(limit, seconds), ranges[index].start + 0.05)
         }
+    }
+
+    /// The last waveform zoom saved for `movie`, or the default when none is stored.
+    nonisolated static func savedWaveformZoom(
+        for movie: URL, defaults: UserDefaults = .standard
+    ) -> Double {
+        guard let data = defaults.data(forKey: waveformZoomKey),
+            let zooms = try? JSONDecoder().decode([String: Double].self, from: data),
+            let saved = zooms[PlaybackResume.key(for: movie)], saved.isFinite
+        else { return defaultWaveformZoom }
+        return min(max(saved, 1), maximumWaveformZoom)
+    }
+
+    /// Saves the movie's current waveform zoom so reopening it restores the same rate.
+    nonisolated static func saveWaveformZoom(
+        _ zoom: Double, for movie: URL, defaults: UserDefaults = .standard
+    ) {
+        guard zoom.isFinite else { return }
+        var zooms =
+            defaults.data(forKey: waveformZoomKey).flatMap {
+                try? JSONDecoder().decode([String: Double].self, from: $0)
+            } ?? [:]
+        zooms[PlaybackResume.key(for: movie)] = min(max(zoom, 1), maximumWaveformZoom)
+        defaults.set(try? JSONEncoder().encode(zooms), forKey: waveformZoomKey)
     }
 
     /// Adjusts `waveformZoom` around `anchorFraction` (0...1 of the movie) and clamps the window.
@@ -2081,7 +2498,180 @@ final class ExportModel {
     /// groups, so 順に再生 plays what the join export writes.
     var joinPieces: [ExportJoin.Piece] {
         guard let movie, groups.indices.contains(selectedGroupIndex) else { return [] }
-        return ExportJoin.pieces(groups: [groups[selectedGroupIndex]], movie: movie)
+        return ExportJoin.pieces(
+            groups: [groups[selectedGroupIndex]], movie: movie,
+            effectClip: { effect in
+                guard let url = self.effectVideos[effect.id],
+                    let seconds = self.effectDurations[effect.id]
+                else { return nil }
+                return (url, seconds)
+            })
+    }
+
+    /// Saves a library change to the checkout file (or the test override) and updates the model.
+    private func saveEffectLibrary(_ library: EffectLibrary, failure: String) {
+        do {
+            try EffectLibraryStore.save(
+                library, to: effectLibraryURL ?? EffectLibraryStore.url())
+            effectLibrary = library
+        } catch {
+            status = "\(failure): \(Self.reason(error))"
+        }
+    }
+
+    /// Registers an effect in the Effects Library (deduplicated by its settings).
+    func registerEffectInLibrary(_ effect: ClipEffect, name: String? = nil) {
+        var library = effectLibrary
+        if let index = library.presets.firstIndex(where: { $0.effect == effect }) {
+            if let name { library.presets[index].name = name }
+        } else {
+            let presetName = name ?? effect.text.split(separator: "\n").first.map(String.init)
+                ?? "エフェクト"
+            library.presets.append(EffectLibraryPreset(name: presetName, effect: effect))
+        }
+        saveEffectLibrary(library, failure: "エフェクトライブラリに登録できません")
+    }
+
+    /// Registers every effect in the selected group.
+    func registerGroupEffectsInLibrary() {
+        for item in items {
+            if let effect = item.effect { registerEffectInLibrary(effect) }
+        }
+    }
+
+    /// Inserts a saved library effect at the end of the selected group.
+    func insertEffectFromLibrary(_ preset: EffectLibraryPreset) {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        let effect = ClipEffect(copying: preset.effect)
+        items.append(.effect(effect))
+        saveGroups()
+        Task { await renderEffects() }
+    }
+
+    /// Removes a preset from the library; effects already inserted in groups are independent copies.
+    func removeLibraryPreset(_ preset: EffectLibraryPreset) {
+        var library = effectLibrary
+        library.presets.removeAll { $0.id == preset.id }
+        saveEffectLibrary(library, failure: "エフェクトライブラリから削除できません")
+    }
+
+    /// Renames a library preset without changing inserted copies.
+    func renameLibraryPreset(_ preset: EffectLibraryPreset, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var library = effectLibrary
+        guard let index = library.presets.firstIndex(where: { $0.id == preset.id }) else { return }
+        library.presets[index].name = trimmed
+        saveEffectLibrary(library, failure: "エフェクト名を変更できません")
+    }
+
+    /// Updates a library preset's effect without touching inserted copies.
+    func updateLibraryPreset(_ preset: EffectLibraryPreset, effect: ClipEffect) {
+        var library = effectLibrary
+        guard let index = library.presets.firstIndex(where: { $0.id == preset.id }) else { return }
+        library.presets[index].effect = ClipEffect(id: preset.effect.id, copying: effect)
+        saveEffectLibrary(library, failure: "エフェクトを変更できません")
+    }
+
+    /// The selected group's join piece for an effect, once its rendered clip exists.
+    func effectPiece(_ effect: ClipEffect) -> ExportJoin.Piece? {
+        joinPieces.first { $0.effect?.id == effect.id }
+    }
+
+    /// Reloads the library from disk, so a window opened after an external change sees it.
+    func reloadEffectLibrary() {
+        effectLibrary = EffectLibraryStore.load(
+            from: effectLibraryURL ?? EffectLibraryStore.url())
+    }
+
+    /// Adds a new default effect preset to the library; inserted copies stay independent.
+    func createNewEffectPreset() {
+        var library = effectLibrary
+        var effect = ClipEffect()
+        if let style = captionsModel?.captions?.plan.style {
+            effect.fontFamily = style.fontName
+            effect.fontSize = style.fontSize
+        }
+        var name = "新しいエフェクト"
+        var suffix = 2
+        while library.presets.contains(where: { $0.name == name }) {
+            name = "新しいエフェクト \(suffix)"
+            suffix += 1
+        }
+        library.presets.append(EffectLibraryPreset(name: name, effect: effect))
+        saveEffectLibrary(library, failure: "新しいエフェクトを作成できません")
+    }
+
+    /// Creates a new empty Effects Library file.
+    func createNewEffectLibrary() {
+        let library = EffectLibrary()
+        saveEffectLibrary(library, failure: "新しいエフェクトライブラリを作成できません")
+    }
+
+    /// Adds a new effect after the selected group's current items.
+    func addEffect() {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        var effect = ClipEffect()
+        if let style = captionsModel?.captions?.plan.style {
+            effect.fontFamily = style.fontName
+            effect.fontSize = style.fontSize
+        }
+        items.append(.effect(effect))
+        saveGroups()
+        Task { await renderEffects() }
+    }
+
+    func updateEffect(_ effect: ClipEffect) {
+        guard let index = items.firstIndex(where: { $0.effect?.id == effect.id }) else { return }
+        items[index] = .effect(effect)
+        saveGroups()
+        Task { await renderEffects() }
+    }
+
+    func removeEffect(_ id: UUID) {
+        items.removeAll { $0.effect?.id == id }
+        effectVideos[id] = nil
+        effectDurations[id] = nil
+        saveGroups()
+    }
+
+    /// Renders every effect in the selected group using the preceding item's last frame as its
+    /// background; the generated clips join and export like any inserted movie.
+    func renderEffects() async {
+        guard let movie, groups.indices.contains(selectedGroupIndex) else { return }
+        let root = SELibrary.root(near: Bundle.main.bundleURL)
+        let sounds = root.map { SELibrary.load(in: $0).sounds } ?? []
+        let checkout = BGMLibraryModel.checkout ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let folder = checkout.appending(path: "edits/work/effects", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var bgMovie: URL? = movie
+        var bgSeconds = 0.0
+        for item in items {
+            switch item {
+            case .range(let range):
+                bgMovie = movie
+                bgSeconds = range.end
+            case .link(let link):
+                if let last = link.ranges?.last { bgMovie = link.movie; bgSeconds = last.end }
+            case .movie(let inserted):
+                bgMovie = inserted.url
+                bgSeconds = inserted.duration
+            case .effect(let effect):
+                guard let source = bgMovie else { continue }
+                let output = folder.appending(path: "\(effect.id.uuidString).mp4")
+                let sound = effect.soundID.flatMap { SELibrary.track(id: $0, in: sounds) }
+                if let duration = await EffectRenderer.render(
+                    effect, backgroundMovie: source, backgroundSeconds: bgSeconds,
+                    checkout: checkout, output: output, sound: sound,
+                    canvas: captionsModel.flatMap { $0.captions }.map {
+                        ($0.plan.width, $0.plan.height)
+                    })
+                {
+                    effectVideos[effect.id] = output
+                    effectDurations[effect.id] = duration
+                }
+            }
+        }
     }
 
     /// The ranges as a clip, to preview them with the clips' playback.
@@ -2156,19 +2746,113 @@ final class ExportModel {
         return chosen.isEmpty ? ranges : chosen
     }
 
-    /// Frame intervals where the marshmallow card is enabled in `ranges`, starting from each
-    /// interval's first frame for its configured duration (or the full interval when unset).
-    func marshmallowIntervals(rate: Int = 30) -> [CaptionStandIn.MarshmallowSidecar.Interval] {
+    /// Frame intervals where the marshmallow card is enabled in `ranges`, merged where adjacent
+    /// segments show it continuously with the same caption rule.
+    nonisolated static func marshmallowIntervals(
+        in ranges: [ExportRange], rate: Int = 30
+    ) -> [CaptionStandIn.MarshmallowSidecar.Interval] {
         let fps = Double(max(1, rate))
-        return ranges.filter(\.showsMarshmallow).compactMap { range in
-            let first = Int((range.start * fps).rounded())
-            let rangeEnd = Int((range.end * fps).rounded())
-            let last = min(rangeEnd, Int((range.marshmallowEndSeconds * fps).rounded()))
-            guard first < last else { return nil }
-            return CaptionStandIn.MarshmallowSidecar.Interval(
-                startFrame: first, endFrame: last,
-                hidesCaptions: !range.showsCaptionsInMarshmallow)
+        let raw: [CaptionStandIn.MarshmallowSidecar.Interval] =
+            ranges.filter(\.showsMarshmallow).compactMap { range in
+                // Count from the segment's own 0th frame, so a start time of 0 begins on that
+                // frame instead of drifting by a frame when the range's seconds are fractional.
+                let segmentStart = Int((range.start * fps).rounded())
+                let segmentEnd = Int((range.end * fps).rounded())
+                let offset = Int(((range.marshmallowStartSeconds ?? 0) * fps).rounded())
+                let first = min(max(segmentStart + max(0, offset), segmentStart), segmentEnd)
+                let duration = range.marshmallowDurationSeconds ?? 0
+                let last =
+                    duration <= 0
+                    ? segmentEnd
+                    : min(segmentEnd, first + max(1, Int((max(0.05, duration) * fps).rounded())))
+                guard first < last else { return nil }
+                return CaptionStandIn.MarshmallowSidecar.Interval(
+                    startFrame: first, endFrame: last,
+                    hidesCaptions: !range.showsCaptionsInMarshmallow)
+            }
+        var merged: [CaptionStandIn.MarshmallowSidecar.Interval] = []
+        for interval in raw.sorted(by: {
+            $0.startFrame < $1.startFrame
+                || ($0.startFrame == $1.startFrame && $0.endFrame < $1.endFrame)
+        }) {
+            if let index = merged.indices.last,
+                merged[index].hidesCaptions == interval.hidesCaptions,
+                interval.startFrame <= merged[index].endFrame
+            {
+                merged[index].endFrame = max(merged[index].endFrame, interval.endFrame)
+            } else {
+                merged.append(interval)
+            }
         }
+        return merged
+    }
+
+    func marshmallowIntervals(rate: Int = 30) -> [CaptionStandIn.MarshmallowSidecar.Interval] {
+        Self.marshmallowIntervals(in: ranges, rate: rate)
+    }
+
+    /// Makes the Viewer show exactly the selected group's marshmallow windows and caption rule.
+    func syncMarshmallow(captions: CaptionsModel) {
+        let rate = captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
+        captions.syncMarshmallow(
+            enabled: ranges.contains(where: \.showsMarshmallow),
+            intervals: marshmallowIntervals(rate: rate))
+    }
+
+    /// The marshmallow card for a set of ranges of the open movie, using the selected video's
+    /// image/layout but the ranges' own windows.
+    func exportMarshmallowStandIn(
+        captions: CaptionsModel, ranges: [ExportRange], plan: CaptionPlan?
+    ) -> CaptionExportStandIn? {
+        let rate = captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
+        let intervals = Self.marshmallowIntervals(in: ranges, rate: rate)
+        guard !intervals.isEmpty,
+            let image = captions.marshmallowImage
+                ?? (captions.marshmallowSidecar == nil ? captions.effectiveStandIn : nil),
+            let slot = captions.marshmallowSlot(for: plan ?? captions.captions?.plan)
+        else { return nil }
+        return CaptionExportStandIn(
+            image: image, slot: slot,
+            windows: intervals.map { ($0.startFrame, $0.endFrame) },
+            hiddenCaptionWindows: intervals.filter { $0.hidesCaptions ?? true }
+                .map { ($0.startFrame, $0.endFrame) },
+            fadeSeconds: 0)
+    }
+
+    /// A piece's own marshmallow card: linked groups keep their own windows, and another
+    /// movie's linked group reads its own sidecar image/layout.
+    nonisolated static func pieceMarshmallowStandIn(
+        ranges: [ExportRange], movie: URL, plan: CaptionPlan?,
+        openStandIn: CaptionExportStandIn?, openMovie: URL?, rate: Int
+    ) -> CaptionExportStandIn? {
+        let intervals = marshmallowIntervals(in: ranges, rate: rate)
+        guard !intervals.isEmpty else { return nil }
+        let windows = intervals.map { ($0.startFrame, $0.endFrame) }
+        let hidden = intervals.filter { $0.hidesCaptions ?? true }
+            .map { ($0.startFrame, $0.endFrame) }
+        if movie == openMovie, let open = openStandIn {
+            return CaptionExportStandIn(
+                image: open.image, slot: open.slot, windows: windows,
+                hiddenCaptionWindows: hidden, fadeSeconds: 0)
+        }
+        guard let data = try? Data(contentsOf: CaptionStandIn.marshmallowSidecarURL(beside: movie)),
+            let record = try? JSONDecoder().decode(
+                CaptionStandIn.MarshmallowSidecar.self, from: data),
+            let source = CGImageSourceCreateWithURL(
+                CaptionStandIn.marshmallowURL(beside: movie) as CFURL, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        let width = plan?.width ?? record.width
+        let height = plan?.height ?? record.height
+        let slot = CaptionStandIn.marshmallowSlot(
+            width: width, height: height, safeLeft: record.safeLeft,
+            safeRight: record.safeRight, safeTop: record.safeTop,
+            safeBottom: record.safeBottom ?? 0, imageWidth: image.width, imageHeight: image.height,
+            positionMode: record.positionMode ?? "plan",
+            offsetX: record.offsetX ?? 0, offsetY: record.offsetY ?? 0)
+        return CaptionExportStandIn(
+            image: image, slot: slot, windows: windows, hiddenCaptionWindows: hidden,
+            fadeSeconds: 0)
     }
 
     /// Where a debug export goes: the checkout's ignored work root, never the delivery's folder,
@@ -2271,23 +2955,24 @@ final class ExportModel {
             return
         }
         // The plan as the player shows it: placed, without hidden speakers.
-        if captions.marshmallowEnabled {
-            let rate = captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
-            let chosen = marshmallowIntervals(rate: rate)
-            if !chosen.isEmpty {
-                captions.updateMarshmallowIntervals(chosen)
-            }
-        }
+        syncMarshmallow(captions: captions)
         let shown = captions.isShown ? captions.placed : nil
-        let standIn = captions.effectiveStandIn.flatMap { image in
-            captions.standInSlot.map { slot in
-                CaptionExportStandIn(
-                    image: image, slot: slot,
-                    windows: captions.effectiveStandInWindows,
-                    hiddenCaptionWindows: captions.effectiveStandInHiddenCaptionWindows,
-                    fadeSeconds: captions.effectiveStandInFadeSeconds)
-            }
-        }
+        let exportPieces = pieces()
+        let ownExportRanges = Self.jobRanges(ranges, pieces: exportPieces, movie: movie)
+        let marshmallowStandIn = exportMarshmallowStandIn(
+            captions: captions, ranges: ownExportRanges,
+            plan: captions.captions?.plan)
+        let legacyStandIn: CaptionExportStandIn? =
+            captions.marshmallowSidecar == nil && includesCaptions && captions.isShown
+            ? captions.effectiveStandIn.flatMap { image in
+                captions.standInSlot.map { slot in
+                    CaptionExportStandIn(
+                        image: image, slot: slot, windows: captions.effectiveStandInWindows,
+                        hiddenCaptionWindows: captions.effectiveStandInHiddenCaptionWindows,
+                        fadeSeconds: captions.effectiveStandInFadeSeconds)
+                }
+            } : nil
+        let standIn = marshmallowStandIn ?? legacyStandIn
         let countdown: CaptionExportCountdown? =
             captions.countdownFrames.flatMap { span in
                 captions.countdown.isEmpty
@@ -2299,23 +2984,34 @@ final class ExportModel {
         var job = ExportJob(
             movie: movie, plan: includesCaptions ? shown : nil,
             ranges: Self.jobRanges(ranges, pieces: pieces(), movie: movie).map {
-                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+                CaptionExportRange(
+                    start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
+                    showsCaptions: $0.showsCaptions)
             },
             fill: captions.fill, shadow: captions.shadow,
             speakerFills: captions.speakerFills, style: captions.presetStyle,
             nameplate: shown == nil ? nil : captions.underlay?.bitmap,
             iconless: shown == nil ? nil : captions.iconless?.bitmap,
             spanIcons: shown == nil ? [] : captions.spanIcons,
-            standIn: includesCaptions && captions.isShown ? standIn : nil,
+            standIn: standIn,
             standIns: registeredStandIns(captions: captions, plan: shown),
             countdown: includesCaptions && captions.isShown ? countdown : nil,
             allowBurned: allowsBurned, output: output, music: music,
             // The high-quality pass asks for a bigger picture, so it wins over the 720p switch: a movie
             // written at 720p was then reported as already at the target and never made high quality
             // (user, 2026-12-02).
-            maxShortEdge: capsAt720p ? 720 : nil, crop: crop?.crop)
+            maxShortEdge: capsAt720p ? 720 : nil, crop: nil,
+            audioCorrection: audioCorrectionModel?.exportConfiguration)
         // Every joined piece is written once, so the space check covers them all.
         let seconds = max(duration, pieces().reduce(0) { $0 + $1.seconds })
+        let cropGroup =
+            groups.indices.contains(selectedGroupIndex) ? groups[selectedGroupIndex] : nil
+        let cropFrame =
+            frameSize
+            ?? (captions.captions?.plan).map { (width: $0.width, height: $0.height) }
+            ?? faces.map { (width: $0.width, height: $0.height) }
+        let cropFaces = faces
+        let cropRate = captions.captions?.plan.rate ?? faces?.rate ?? 30
         exportStartedAt = Date()
         setProgress(0)
         status = "書き出し中…"
@@ -2338,32 +3034,102 @@ final class ExportModel {
                     // a stand-in left on the old boundary was missing for the frames the snap
                     // added, which is the picture vanishing at 00:36 (user, 2026-11-24).
                     job.standIns = registeredStandIns(captions: captions, plan: shown)
-                    if captions.marshmallowEnabled {
+                    syncMarshmallow(captions: captions)
+                    if let old = job.standIn {
                         let rate =
                             captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
-                        let updated = marshmallowIntervals(rate: rate)
+                        let updatedRanges = Self.jobRanges(ranges, pieces: self.pieces(), movie: movie)
+                        let updated = Self.marshmallowIntervals(in: updatedRanges, rate: rate)
                         if !updated.isEmpty {
-                            captions.updateMarshmallowIntervals(updated)
-                            if let old = job.standIn {
-                                job.standIn = CaptionExportStandIn(
-                                    image: old.image, slot: old.slot,
-                                    windows: captions.effectiveStandInWindows,
-                                    hiddenCaptionWindows: captions
-                                        .effectiveStandInHiddenCaptionWindows,
-                                    fadeSeconds: old.fadeSeconds)
-                            }
+                            job.standIn = CaptionExportStandIn(
+                                image: old.image, slot: old.slot,
+                                windows: updated.map { ($0.startFrame, $0.endFrame) },
+                                hiddenCaptionWindows: updated.filter { $0.hidesCaptions ?? true }
+                                    .map { ($0.startFrame, $0.endFrame) },
+                                fadeSeconds: old.fadeSeconds)
                         }
                     }
                 }
-                let job = job
+                var job = job
+                await self.renderEffects()
+                let pieces = self.pieces()
+                let joins = ExportJoin.joins(pieces, movie: movie)
+                // The face-anchored crop is calculated before writing, with its own progress in
+                // the export bar (user, 2026-12-23).
+                var cropTracks: [[CaptionCropRect]?] = []
+                var cropBase = 0.0
+                if let cropGroup,
+                    let chosenCrop = effectiveCropGroup(
+                        cropGroup, active: verticalCropEnabled),
+                    let cropFrame,
+                    (!verticalCropEnabled || cropGroup.verticalCropEnabled)
+                {
+                    let cropGroup = chosenCrop
+                    let targets: [(Int, [ExportRange])] =
+                        joins
+                        ? pieces.enumerated().filter { $0.element.movie == movie }
+                            .map { ($0.offset, $0.element.ranges) }
+                        : [(0, ranges)]
+                    let totalFrames = targets.reduce(0) { sum, target in
+                        sum
+                            + target.1.reduce(0) { count, range in
+                                let start = Int((range.start * Double(cropRate)).rounded())
+                                let end = Int((range.end * Double(cropRate)).rounded())
+                                return count + max(0, end - start)
+                            }
+                    }
+                    if totalFrames > 0 {
+                        setProgress(0)
+                        status = "クロップ計算中…"
+                        var tracks: [Int: [CaptionCropRect]] = [:]
+                        var doneBefore = 0
+                        for (index, targetRanges) in targets {
+                            let progress: (Int, Int) -> Void = { done, _ in
+                                let overall = doneBefore + done
+                                let fraction =
+                                    totalFrames > 0
+                                    ? Double(overall) / Double(totalFrames) : 1
+                                self.setProgress(fraction * 0.05)
+                                self.status =
+                                    "クロップ計算中… " + String(overall) + "/"
+                                    + String(totalFrames)
+                            }
+                            let track =
+                                verticalCropEnabled
+                                ? FaceCrop.verticalTrack(
+                                    ranges: targetRanges, group: cropGroup, frame: cropFrame,
+                                    faces: cropFaces, rate: cropRate, content: contentRect,
+                                    progress: progress)
+                                : FaceCrop.track(
+                                    ranges: targetRanges, group: cropGroup, frame: cropFrame,
+                                    faces: cropFaces, rate: cropRate, progress: progress)
+                            if let track { tracks[index] = track }
+                            doneBefore += targetRanges.reduce(0) { count, range in
+                                let start = Int((range.start * Double(cropRate)).rounded())
+                                let end = Int((range.end * Double(cropRate)).rounded())
+                                return count + max(0, end - start)
+                            }
+                        }
+                        if joins {
+                            cropTracks = pieces.enumerated().map { tracks[$0.offset] }
+                            cropBase = tracks.isEmpty ? 0 : 0.05
+                        } else if let track = tracks[0] {
+                            job.cropTrack = track
+                            cropBase = 0.05
+                        }
+                    }
+                }
+                status = "書き出し中…"
                 let (fractions, continuation) = AsyncStream.makeStream(
                     of: Double.self, bufferingPolicy: .bufferingNewest(1))
                 // The bar is the job's, not the pieces': the high-quality pass that follows the write
                 // reports the last tenth instead of leaving the bar complete while it runs
                 // (user, 2026-12-03).
                 defer { continuation.finish() }
-                let report: @Sendable (Double) -> Void = { continuation.yield($0 * 0.9) }
-                let pieces = self.pieces()
+                let progressBase = cropBase
+                let report: @Sendable (Double) -> Void = { fraction in
+                    continuation.yield(progressBase + fraction * (0.9 - progressBase))
+                }
                 // The bed's fitted loop and gain go beside the export: the level it was mixed at
                 // is what a check has to compare against, not a scale guessed from the audio.
                 var written = job
@@ -2373,14 +3139,15 @@ final class ExportModel {
                 }
                 let recorded = written
                 async let done: Void =
-                    ExportJoin.joins(pieces, movie: movie)
+                    joins
                     ? Self.join(
-                        pieces, job: written, output: output,
+                        pieces, job: recorded, output: output,
                         jingle: JingleLibrary.firstMovieURL(),
+                        cropTracks: cropTracks, verticalCrop: verticalCropEnabled,
                         progress: { done, total in
                             report(total > 0 ? Double(done) / Double(total) : 0)
                         }, finish: {})
-                    : Self.write(written, exporter, report)
+                    : Self.write(recorded, exporter, report)
                 // The stream ends when the write does: draining it first waited on a continuation
                 // that only this task's own exit finishes, so the export wrote the movie and then
                 // stopped before its sidecars, its status and its reveal (user, 2026-12-03).
@@ -2447,7 +3214,7 @@ final class ExportModel {
                 // there made 「高画質化」 a no-op for a 1080 source and left the 720p file a plain
                 // downscale of the write (user, 2026-11-30).
                 let order = self.pieces()
-                let passEdge = ExportHighQuality.renderEdge
+                let passEdge = ExportHighQuality.passEdge(outputs720p: outputs720p)
                 let ownEdge = await ExportHighQuality.movieShortEdge(of: output) ?? passEdge
                 // The picture the 720p file is made from, recorded before the pass so a write that
                 // never reached the high-quality pass's edge is visible to the check (user, 2026-11-30).
@@ -2455,11 +3222,36 @@ final class ExportModel {
                 var note: String?
                 if highQuality, let checkout = BGMLibraryModel.checkout {
                     status = "高画質化中…（\(qualityTarget.label)）"
+                    // Titles are drawn after the high-quality pass when the join can be mapped
+                    // onto one timeline: upscaling burned subtitles changed their rendering
+                    // (user, 2026-12-25).
+                    var titleless: URL?
+                    if joins, captions.isShown, pieces.contains(where: { $0.effect == nil }),
+                        pieces.dropFirst().allSatisfy({ ($0.transition ?? .cut) == .cut })
+                    {
+                        let candidate = output.deletingLastPathComponent().appending(
+                            path: output.deletingPathExtension().lastPathComponent + "-titleless.mp4")
+                        try? FileManager.default.removeItem(at: candidate)
+                        do {
+                            try await Self.join(
+                                pieces, job: recorded, output: candidate,
+                                jingle: JingleLibrary.firstMovieURL(),
+                                cropTracks: cropTracks, verticalCrop: verticalCropEnabled,
+                                renderTitles: false, progress: { _, _ in }, finish: {})
+                            titleless = candidate
+                        } catch {
+                            note = "高画質化なし: 字幕なし映像を作れません: \(Self.reason(error))"
+                        }
+                    }
+                    defer {
+                        if let titleless { try? FileManager.default.removeItem(at: titleless) }
+                    }
+                    let hqMovie = titleless ?? output
                     // The pass's last tenth is the enhancement's own: the builder's progress file
                     // names the step and the frames left (user, 2026-12-16).
                     setProgress(0.9)
                     startEnhancementSteps(outputs720p: outputs720p)
-                    let watch = ExportHighQuality.progressURL(for: output)
+                    let watch = ExportHighQuality.progressURL(for: hqMovie)
                     let poller = Task { @MainActor in
                         while !Task.isCancelled {
                             if let found = ExportHighQuality.readProgress(watch) {
@@ -2469,7 +3261,7 @@ final class ExportModel {
                         }
                     }
                     defer { poller.cancel() }
-                    let probe = await Self.frameCount(of: output)
+                    let probe = await Self.frameCount(of: hqMovie)
                     let frames =
                         probe.map {
                             ExportHighQuality.rangeFrames(
@@ -2477,21 +3269,79 @@ final class ExportModel {
                                 frames: $0.frames)
                         } ?? []
                     switch await ExportHighQuality.run(
-                        movie: output, ranges: frames, target: qualityTarget, checkout: checkout,
+                        movie: hqMovie, ranges: frames, target: qualityTarget, checkout: checkout,
                         shortEdge: passEdge)
                     {
                     case .failed(let failure):
                         note = "高画質化なし: \(failure)"
+                        highQualityApplied = false
                     case .cancelled:
                         // The cancel the user asked for reaches the panel's own cancelled state.
                         throw CancellationError()
                     case .alreadyAtTarget:
                         finishEnhancementSteps()
-                        self.qualityEdge = await ExportHighQuality.movieShortEdge(of: output)
+                        self.qualityEdge = await ExportHighQuality.movieShortEdge(of: hqMovie)
                     case .applied:
-                        finishEnhancementSteps()
-                        self.qualityEdge = await ExportHighQuality.movieShortEdge(of: output)
-                        highQualityApplied = true
+                        let edge = await ExportHighQuality.movieShortEdge(of: hqMovie)
+                        if let titleless {
+                            if outputs720p {
+                                if let why = await Self.scaleDown(titleless, shortEdge: 720) {
+                                    note = "720pにできません: \(why)"
+                                }
+                            }
+                            let asset = AVURLAsset(url: titleless)
+                            let duration = (try? await asset.load(.duration).seconds) ?? 0
+                            let hqProbe = await Self.frameCount(of: titleless)
+                            let hqRate = Int((hqProbe?.rate ?? 30).rounded())
+                            let hqFrames = hqProbe?.frames ?? frames.reduce(0, +)
+                            let track = try? await asset.loadTracks(withMediaType: .video).first
+                            let natural = try? await track?.load(.naturalSize)
+                            let outW = Int((natural?.width ?? 720).rounded())
+                            let outH = Int((natural?.height ?? 1280).rounded())
+                            if duration > 0,
+                                let plan = try? Self.combinedCaptionPlan(
+                                    pieces: pieces, movie: movie, openPlan: job.plan,
+                                    rate: hqRate, frames: hqFrames, name: output.lastPathComponent,
+                                    width: outW, height: outH)
+                            {
+                                let finalTemp = output.deletingLastPathComponent().appending(
+                                    path: output.deletingPathExtension().lastPathComponent
+                                        + "-captioned.mp4")
+                                try? FileManager.default.removeItem(at: finalTemp)
+                                do {
+                                    _ = try await CaptionExport.export(
+                                        movie: titleless, plan: plan,
+                                        ranges: [CaptionExportRange(start: 0, end: duration)],
+                                        output: finalTemp, allowBurned: false, music: nil,
+                                        audioCorrection: nil)
+                                    if FileManager.default.fileExists(
+                                        atPath: finalTemp.path(percentEncoded: false))
+                                    {
+                                        _ = try FileManager.default.replaceItemAt(
+                                            output, withItemAt: finalTemp)
+                                        finishEnhancementSteps()
+                                        self.qualityEdge = edge
+                                        highQualityApplied = true
+                                        note = outputs720p
+                                            ? "高画質化→720p"
+                                            : "\(edge.map(String.init) ?? "?")p"
+                                    } else {
+                                        note = "高画質化なし: 字幕を描けません"
+                                        highQualityApplied = false
+                                    }
+                                } catch {
+                                    note = "高画質化なし: 字幕処理に失敗: \(Self.reason(error))"
+                                    highQualityApplied = false
+                                }
+                            } else {
+                                note = "高画質化なし: 字幕プランを結合できません"
+                                highQualityApplied = false
+                            }
+                        } else {
+                            finishEnhancementSteps()
+                            self.qualityEdge = edge
+                            highQualityApplied = true
+                        }
                     }
                 }
                 // The 720p switch still decides the delivered picture, and it is made from the
@@ -2503,14 +3353,29 @@ final class ExportModel {
                     markStep("scale", fraction: 0.5)
                     if let why = await Self.scaleDown(output, shortEdge: 720) {
                         note = "720pにできません: \(why)"
-                    } else {
-                        note = highQualityApplied ? "高画質化→720p" : "720p"
+                    } else if highQualityApplied {
+                        note = "高画質化→720p"
+                    } else if note == nil {
+                        note = "720p"
                     }
                 } else if highQualityApplied, let edge = self.qualityEdge {
                     note = "\(edge)p"
+                } else if highQuality, note == nil {
+                    note = "高画質化なし"
                 }
                 if let note {
                     status = "書き出しました: \(output.lastPathComponent)（\(note)）"
+                }
+                let exportReport = ExportReport(
+                    output: output.path(percentEncoded: false),
+                    highQualityRequested: highQuality, qualityTarget: qualityTarget.rawValue,
+                    highQualityApplied: highQualityApplied, qualityEdge: qualityEdge,
+                    shortEdge: await ExportHighQuality.movieShortEdge(of: output), note: note,
+                    status: status)
+                if let data = try? JSONEncoder().encode(exportReport) {
+                    try? data.write(
+                        to: DeliveryCaptions.sibling(of: output, ".export-report.json"),
+                        options: .atomic)
                 }
                 setProgress(1, remaining: 0)
                 workspace.activateFileViewerSelecting([output])
@@ -2630,8 +3495,8 @@ final class ExportModel {
                 // modest luma unsharp keeps the 720p picture at least as sharp as one (user,
                 // 2026-12-16).
                 "-vf",
-                "scale=\(size.width):\(size.height):flags=lanczos,unsharp=5:5:0.8:5:5:0.0",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                "scale=\(size.width):\(size.height):flags=lanczos+accurate_rnd+full_chroma_int,unsharp=5:5:1.0:5:5:0.0",
+                "-c:v", "libx264", "-preset", "slow", "-crf", "15", "-pix_fmt", "yuv420p",
                 "-c:a", "copy", "-movflags", "+faststart",
                 staged.path(percentEncoded: false),
             ], in: folder,
@@ -2751,6 +3616,66 @@ final class ExportModel {
     /// Renders every piece on its own movie, then joins them with the effects their groups ask
     /// for. The temporary folder beside the output is removed whatever happens; the output name
     /// was checked to be free before the render started.
+    /// One caption plan for a joined group, with each piece's titles moved onto the join's
+    /// timeline. Used when high-quality processing runs before titles are drawn.
+    static func combinedCaptionPlan(
+        pieces: [ExportJoin.Piece], movie: URL, openPlan: CaptionPlan?, rate: Int,
+        frames: Int, name: String, width: Int, height: Int
+    ) throws -> CaptionPlan? {
+        var base: CaptionPlan?
+        var combined: [MotionCaptionTitle] = []
+        var outFrame = 0
+        for piece in pieces {
+            if piece.effect != nil {
+                outFrame += Int((piece.seconds * Double(rate)).rounded())
+                continue
+            }
+            let plan: CaptionPlan?
+            if piece.movie == movie {
+                plan = openPlan
+            } else {
+                plan = try DeliveryCaptions.load(movie: piece.movie)?.plan
+            }
+            guard let plan else {
+                outFrame += Int((piece.seconds * Double(rate)).rounded())
+                continue
+            }
+            if base == nil { base = plan }
+            for range in piece.ranges {
+                let sf = Int((range.start * Double(plan.rate)).rounded())
+                let ef = Int((range.end * Double(plan.rate)).rounded())
+                let length = Int((range.duration * Double(rate)).rounded())
+                for title in plan.titles where title.endFrame > sf && title.startFrame < ef {
+                    let start = max(title.startFrame, sf)
+                    let end = min(title.endFrame, ef)
+                    guard start < end else { continue }
+                    let shift = outFrame - sf
+                    let onsets = title.graphemeFrames.map {
+                        min(max($0, start), end - 1) + shift
+                    }
+                    combined.append(
+                        MotionCaptionTitle(
+                            text: title.text, startFrame: start + shift, endFrame: end + shift,
+                            x: title.x, y: title.y, graphemeFrames: onsets, style: title.style,
+                            alignment: title.alignment, speaker: title.speaker,
+                            droppedMark: title.droppedMark))
+                }
+                outFrame += length
+            }
+        }
+        guard let base, !combined.isEmpty else { return nil }
+        let titles = combined.sorted { $0.startFrame < $1.startFrame }
+        let encodedBase = try JSONEncoder().encode(base)
+        guard var object = try JSONSerialization.jsonObject(with: encodedBase) as? [String: Any]
+        else { return nil }
+        object["titles"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(titles))
+        object["frames"] = frames
+        object["movie"] = name
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let plan = try JSONDecoder().decode(CaptionPlan.self, from: data)
+        return try plan.scaled(toWidth: width, height: height)
+    }
+
     /// The movie seconds a join's pieces make, which its BGM loop must span.
     nonisolated static func joinSeconds(_ pieces: [ExportJoin.Piece]) -> Double {
         pieces.reduce(0.0) { total, piece in
@@ -2758,8 +3683,10 @@ final class ExportModel {
         }
     }
 
-    nonisolated static func join(
+    @MainActor static func join(
         _ pieces: [ExportJoin.Piece], job: ExportJob, output: URL, jingle: URL?,
+        cropTracks: [[CaptionCropRect]?] = [], verticalCrop: Bool = false,
+        renderTitles: Bool = true,
         progress: @escaping @Sendable (Int, Int) -> Void,
         finish: @escaping @Sendable () -> Void
     ) async throws {
@@ -2781,6 +3708,9 @@ final class ExportModel {
         // starts there, not a fade later, so the music keeps its place across a switch instead
         // of skipping by the fade length (user, 2026-11-21).
         let begins = ExportJoin.bedStarts(pieces)
+        var lastBackgroundMovie = job.movie
+        var lastBackgroundSeconds = 0.0
+        var lastBackgroundCrop: CaptionCropRect? = nil
         for (index, piece) in pieces.enumerated() {
             progress(index, pieces.count + 1)
             let same = piece.movie == job.movie
@@ -2796,6 +3726,51 @@ final class ExportModel {
                 same: same, open: (job.fill, job.shadow, job.speakerFills), look: look,
                 plan: own?.plan)
             let file = folder.appending(path: String(format: "piece-%03d.mp4", index))
+            if let effect = piece.effect {
+                let root = SELibrary.root(near: Bundle.main.bundleURL)
+                let sounds = root.map { SELibrary.load(in: $0).sounds } ?? []
+                let sound = effect.soundID.flatMap { SELibrary.track(id: $0, in: sounds) }
+                let checkout =
+                    BGMLibraryModel.checkout
+                    ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                let bgMovie = lastBackgroundMovie
+                let bgSeconds = lastBackgroundSeconds
+                let bed = await Self.pieceBed(
+                    piece, video: videoBed, joinSeconds: joinSeconds,
+                    playsBefore: index > 0 && !pieces[index - 1].bgm.off,
+                    playsAfter: index + 1 < pieces.count && !pieces[index + 1].bgm.off)
+                guard
+                    let duration = await EffectRenderer.render(
+                        effect, backgroundMovie: bgMovie, backgroundSeconds: bgSeconds,
+                        checkout: checkout, output: file, sound: sound, crop: lastBackgroundCrop,
+                        canvas: canvas)
+                else { throw ExportJoinError.ffmpeg("effect render failed") }
+                if let bed {
+                    let mixed = folder.appending(path: "piece-\(index)-bgm.mp4")
+                    _ = try await CaptionExport.export(
+                        movie: file, plan: nil,
+                        ranges: [CaptionExportRange(start: 0, end: duration)],
+                        output: mixed, music: bed.starting(at: begins[index]))
+                    try? FileManager.default.removeItem(at: file)
+                    try? FileManager.default.moveItem(at: mixed, to: file)
+                }
+                rendered.append(file)
+                durations.append(duration)
+                lastBackgroundMovie = file
+                lastBackgroundSeconds = duration
+                lastBackgroundCrop = nil
+                if canvas == nil {
+                    let asset = AVURLAsset(url: file)
+                    if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                        let size = try? await track.load(.naturalSize)
+                    {
+                        canvas = (Int(size.width.rounded()), Int(size.height.rounded()))
+                        let fps = (try? await track.load(.nominalFrameRate)) ?? 30
+                        rate = max(1, Int(fps.rounded()))
+                    }
+                }
+                continue
+            }
             let piecePlan = same ? job.plan : own?.plan
             let pieceStyle =
                 same ? job.style : (try? SubtitlePresetStore.load(beside: piece.movie))??.style
@@ -2804,9 +3779,30 @@ final class ExportModel {
             let missing = Self.missingImages(ranges: piece.ranges, movie: piece.movie)
             guard missing.isEmpty else { throw ExportJoinError.missingImages(missing) }
             let pieceRanges = piece.ranges.map {
-                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+                CaptionExportRange(
+                    start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
+                    showsCaptions: $0.showsCaptions)
             }
             let pieceCrop = same ? job.crop : nil
+            var pieceCropTrack =
+                same && cropTracks.indices.contains(index) ? cropTracks[index] : nil
+            // A linked group from another movie keeps its own faces/frame/content and crop zoom:
+            // passing only the open movie's crop track left those pieces uncropped (user, 2026-12-25).
+            if verticalCrop && piece.verticalCropEnabled && (!same || piece.linked || pieceCropTrack == nil),
+                let frame = await CropSettings.frameSize(of: piece.movie)
+            {
+                let facesURL = DeliveryCaptions.sibling(of: piece.movie, CaptionFaces.suffix)
+                let pieceFaces =
+                    (try? Data(contentsOf: facesURL)).flatMap { try? CaptionFaces.decode($0) }
+                let content = await CropContent.bounds(of: piece.movie)?.rect(in: frame)
+                let cropRate = piecePlan?.rate ?? pieceFaces?.rate ?? (rate > 0 ? rate : 30)
+                let cropGroup = ExportGroup(
+                    name: "crop", ranges: piece.ranges, cropEnabled: true,
+                    cropZoom: piece.cropZoom)
+                pieceCropTrack = FaceCrop.verticalTrack(
+                    ranges: piece.ranges, group: cropGroup, frame: frame, faces: pieceFaces,
+                    rate: cropRate, content: content)
+            }
             // The bed this piece plays: its own group's, which for a link is the linked group's
             // (user, 2026-11-29).
             // A piece whose neighbour carries the bed on gets no fade at that join: the bed is
@@ -2824,10 +3820,14 @@ final class ExportModel {
                 // The bed is mixed by the caption renderer, so a piece it cannot write would
                 // leave a hole in it: say so instead of writing one.
                 guard bed == nil else { throw CropExportError.musicNeedsWholeRate }
+                guard pieceCropTrack == nil else {
+                    throw CropExportError.cropNeedsWholeRate(piece.movie.lastPathComponent)
+                }
                 let pieceJob = ExportJob(
                     movie: piece.movie, plan: nil, ranges: pieceRanges, fill: nil, shadow: nil,
                     speakerFills: [:], nameplate: nil, allowBurned: false, output: file,
-                    maxShortEdge: job.maxShortEdge, crop: pieceCrop)
+                    maxShortEdge: job.maxShortEdge, crop: pieceCrop,
+                    audioCorrection: job.audioCorrection)
                 try await CropExport.run(pieceJob, progress: { _, _ in })
                 rendered.append(file)
                 durations.append(
@@ -2843,12 +3843,24 @@ final class ExportModel {
                     canvas = (Int(size.width.rounded()), Int(size.height.rounded()))
                     rate = max(1, Int((try await track.load(.nominalFrameRate)).rounded()))
                 }
+                lastBackgroundMovie = piece.movie
+                lastBackgroundSeconds = piece.ranges.last?.end ?? 0
+                lastBackgroundCrop = pieceCropTrack?.last
                 continue
             }
+            let pieceRate = Self.standInRate(canvas: rate, plan: piecePlan)
+            let pieceStandIn = Self.pieceMarshmallowStandIn(
+                ranges: piece.ranges, movie: piece.movie, plan: piecePlan,
+                openStandIn: same ? job.standIn : nil, openMovie: job.movie, rate: pieceRate)
+            let sourcePlan = same ? job.plan : own?.plan
+            let drawnPlan: CaptionPlan? =
+                renderTitles ? sourcePlan : sourcePlan.flatMap { try? $0.replacing(titles: []) }
             let report = try await CaptionExport.export(
-                movie: piece.movie, plan: same ? job.plan : own?.plan,
+                movie: piece.movie, plan: drawnPlan,
                 ranges: piece.ranges.map {
-                    CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+                    CaptionExportRange(
+                        start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
+                        showsCaptions: $0.showsCaptions)
                 },
                 layout: same ? nil : own?.layout, faces: same ? nil : own?.faces,
                 style: pieceStyle,
@@ -2856,11 +3868,10 @@ final class ExportModel {
                 speakerFills: drawnLook.fills,
                 nameplate: drawn.nameplate, iconless: drawn.iconless,
                 spanIcons: drawn.spanIcons,
-                standIn: same ? job.standIn : nil,
+                standIn: pieceStandIn,
                 standIns: Self.registeredStandIns(
                     ranges: piece.ranges, movie: piece.movie, plan: piecePlan,
-                    anchor: piece.imageAnchor,
-                    rate: Self.standInRate(canvas: rate, plan: piecePlan)),
+                    anchor: piece.imageAnchor, rate: pieceRate),
                 countdown: same ? job.countdown : nil,
                 output: file, allowBurned: same && job.allowBurned,
                 // The written movie keeps the open movie's BGM for every piece, other movies'
@@ -2868,7 +3879,9 @@ final class ExportModel {
                 music: bed?.starting(at: begins[index]),
                 // The open movie's 9:16 window is how its own pieces are written; another movie's
                 // footage keeps its own frame and the join pads it onto the canvas.
-                maxShortEdge: job.maxShortEdge, crop: same ? job.crop : nil)
+                maxShortEdge: job.maxShortEdge, crop: pieceCrop, cropTrack: pieceCropTrack,
+                audioCorrection: job.audioCorrection,
+                speakerFadeOut: 0)
             rendered.append(file)
             durations.append(report.duration)
             if canvas == nil {
@@ -2880,6 +3893,9 @@ final class ExportModel {
                 canvas = (Int(size.width.rounded()), Int(size.height.rounded()))
                 rate = max(1, Int((try await track.load(.nominalFrameRate)).rounded()))
             }
+            lastBackgroundMovie = piece.movie
+            lastBackgroundSeconds = piece.ranges.last?.end ?? 0
+            lastBackgroundCrop = pieceCropTrack?.last
         }
         guard let canvas, rate > 0 else {
             throw ExportJoinError.noVideo(output.lastPathComponent)
@@ -3078,6 +4094,9 @@ final class ExportModel {
             guard job.plan == nil else {
                 throw CropExportError.captionsNeedWholeRate(job.movie.lastPathComponent)
             }
+            guard job.cropTrack == nil else {
+                throw CropExportError.cropNeedsWholeRate(job.movie.lastPathComponent)
+            }
             return try await CropExport.run(job, progress: progress)
         }
         _ = try await CaptionExport.export(
@@ -3088,7 +4107,7 @@ final class ExportModel {
             standIn: job.standIn, standIns: job.standIns, countdown: job.countdown,
             output: job.output, allowBurned: job.allowBurned,
             music: job.music, maxShortEdge: job.maxShortEdge, crop: job.crop,
-            progress: progress)
+            cropTrack: job.cropTrack, audioCorrection: job.audioCorrection, progress: progress)
     }
 }
 

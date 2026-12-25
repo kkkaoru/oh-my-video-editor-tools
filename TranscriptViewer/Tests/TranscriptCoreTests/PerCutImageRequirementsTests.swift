@@ -144,9 +144,9 @@ struct PerCutImageRequirementsTests {
         try sheet.inspect().vStack().callOnAppear()
         let before = try #require(captions.previewSlot)
         try sheet.inspect().find(viewWithAccessibilityLabel: "大きさ").slider()
-            .setValue((1.5 - 0.2) / 1.4)
+            .setValue((1.5 - 0.1) / 1.9)
         let after = try #require(captions.previewSlot)
-        #expect(model.ranges[0].imageScale == 1.5)
+        #expect(abs((model.ranges[0].imageScale ?? 0) - 1.5) < 0.001)
         #expect(after.width > before.width)
         #expect(captions.previewImage != nil)
         #expect(model.ranges.count == 1)
@@ -240,7 +240,7 @@ struct PerCutImageRequirementsTests {
 
     // MARK: - 8. 高画質化は既定オン・オフ可能
 
-    @Test func theHighQualityStartsOnAndSwitchesOff() throws {
+    @Test func theHighQualityStartsOffAndCanBeChosen() throws {
         let movie = try Self.movie("high-quality.mp4")
         let session = Self.opened(movie)
         defer {
@@ -250,12 +250,16 @@ struct PerCutImageRequirementsTests {
         let model = session.export
         model.ranges = [ExportRange(start: 0, end: 1)]
         let inspected = try ExportFooter(session: session).inspect()
-        #expect(model.highQuality)
-        #expect(Self.pickerLabels(inspected).contains("高画質化の計算"))
-        try Self.toggle(inspected, "高画質化").tap()
         #expect(!model.highQuality)
-        // The compute picker goes with it, and the written config names no high-quality pass.
-        #expect(!Self.pickerLabels(inspected).contains("高画質化の計算"))
+        #expect(model.qualityTarget == .none)
+        #expect(Self.pickerLabels(inspected).contains("高画質化"))
+        let picker = try inspected.find(viewWithAccessibilityLabel: "高画質化").picker()
+        try picker.select(value: QualityTarget.auto)
+        #expect(model.highQuality)
+        #expect(model.qualityTarget == .auto)
+        try picker.select(value: QualityTarget.none)
+        #expect(!model.highQuality)
+        #expect(model.qualityTarget == .none)
     }
 
     // MARK: - 9. 計算するマシンを選べる／自動は負荷で割り当てる
@@ -269,7 +273,9 @@ struct PerCutImageRequirementsTests {
             session.stopObserving()
         }
         #expect(
-            QualityTarget.allCases.map(\.label) == ["自動", "Mac", "my-win", "Google Colab"])
+            QualityTarget.allCases.map(\.label)
+                == ["無し", "自動", "Mac", "my-win", "Google Colab"])
+        #expect(QualityTarget.none.backends == nil)
         #expect(QualityTarget.auto.backends == nil)
         #expect(QualityTarget.mac.backends == ["mac"])
         #expect(QualityTarget.myWin.backends == ["my-win", "mac"])
@@ -283,6 +289,9 @@ struct PerCutImageRequirementsTests {
             movie: movie, output: output, ranges: [30, 30], target: .myWin)
         #expect(named["backends"] as? [String] == ["my-win", "mac"])
         #expect(ExportHighQuality.shortEdge == 1080)
+        #expect(ExportHighQuality.renderEdge == 2160)
+        #expect(ExportHighQuality.passEdge(outputs720p: true) == ExportHighQuality.renderEdge)
+        #expect(ExportHighQuality.passEdge(outputs720p: false) == ExportHighQuality.renderEdge)
     }
 
     // MARK: - 10. 高画質化後の書き出しは1080pか720p

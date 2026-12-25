@@ -6,9 +6,11 @@ public struct SETrack: Identifiable, Equatable, Sendable {
     public let title: String
     public let description: String
     public let category: String
+    /// Optional Sound Effect group (e.g. かみぬき) for filtering the library.
+    public let group: String?
     /// The 効果音ラボ page it was registered from, when the index names one.
     public let pageURL: URL?
-    /// `ROOT/<id>.mp3`, written by `python -m replay.se_library register`.
+    /// `ROOT/<file>`, written by `python -m replay.se_library register` or moved from Downloads.
     public let audioURL: URL
 }
 
@@ -31,7 +33,9 @@ public enum SELibrary {
         let title: String
         let description: String?
         let category: String
+        let group: String?
         let page: String?
+        let file: String?
     }
 
     private struct Index: Decodable {
@@ -85,7 +89,8 @@ public enum SELibrary {
         var sounds: [SETrack] = []
         var issues: [String] = []
         for record in decoded.sounds {
-            let audio = root.appending(path: "\(record.id).mp3")
+            let file = record.file ?? "\(record.id).mp3"
+            let audio = root.appending(path: file)
             guard fileManager.fileExists(atPath: audio.path(percentEncoded: false)) else {
                 issues.append(record.id)
                 continue
@@ -93,7 +98,7 @@ public enum SELibrary {
             sounds.append(
                 SETrack(
                     id: record.id, title: record.title, description: record.description ?? "",
-                    category: record.category,
+                    category: record.category, group: record.group,
                     pageURL: record.page.flatMap(URL.init(string:)), audioURL: audio))
         }
         return (sounds, issues)
@@ -105,7 +110,7 @@ public enum SELibrary {
         guard !words.isEmpty else { return sounds }
         return sounds.filter { sound in
             let haystack =
-                "\(sound.title) \(sound.description) \(sound.category)".lowercased()
+                "\(sound.title) \(sound.description) \(sound.category) \(sound.group ?? "")".lowercased()
             return words.allSatisfy { haystack.contains($0) }
         }
     }
@@ -119,5 +124,14 @@ public enum SELibrary {
     public static func categories(_ sounds: [SETrack]) -> [String] {
         var seen: Set<String> = []
         return sounds.compactMap { seen.insert($0.category).inserted ? $0.category : nil }
+    }
+
+    /// The named Sound Effect groups present, in library order.
+    public static func groups(_ sounds: [SETrack]) -> [String] {
+        var seen: Set<String> = []
+        return sounds.compactMap { sound in
+            guard let group = sound.group, !group.isEmpty else { return nil }
+            return seen.insert(group).inserted ? group : nil
+        }
     }
 }

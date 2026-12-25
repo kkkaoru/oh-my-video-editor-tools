@@ -148,6 +148,7 @@ struct SoundEffectWindowView: View {
 
     @State private var query = ""
     @State private var category: String?
+    @State private var seGroup: String?
     @State private var selected: String?
     @State private var gain = 1.0
     @State private var previewFailed = false
@@ -156,7 +157,8 @@ struct SoundEffectWindowView: View {
 
     private var categories: [String] { SELibrary.categories(sounds) }
     private var matches: [SETrack] {
-        let pool = category.map { chosen in sounds.filter { $0.category == chosen } } ?? sounds
+        var pool = category.map { chosen in sounds.filter { $0.category == chosen } } ?? sounds
+        if let seGroup { pool = pool.filter { $0.group == seGroup } }
         return Array(SELibrary.search(pool, query: query).prefix(40))
     }
     private var videoName: String {
@@ -296,6 +298,14 @@ struct SoundEffectWindowView: View {
             }
             .fixedSize()
             .accessibilityLabel("効果音のカテゴリ")
+            Picker("SEグループ", selection: $seGroup) {
+                Text("グループ無し").tag(String?.none)
+                ForEach(SELibrary.groups(sounds), id: \.self) { name in
+                    Text(name).tag(String?.some(name))
+                }
+            }
+            .fixedSize()
+            .accessibilityLabel("効果音のSEグループ")
             TextField("検索", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("効果音を検索")

@@ -354,15 +354,29 @@ final class CaptionsModel {
     /// choices are dropped: the preset is what colours its captions.
     func apply(preset chosen: SubtitlePreset) {
         guard let movie else { return }
-        do {
-            let stored = SubtitlePresetSelection(chosen)
-            try SubtitlePresetStore.save(stored, beside: movie)
+        apply(preset: chosen, to: [movie])
+    }
+
+    /// Stores `preset` beside every selected movie, so one choice replaces the style of all of
+    /// them at once; the open movie redraws when it is among them (user, 2026-12-23).
+    func apply(preset chosen: SubtitlePreset, to movies: [URL]) {
+        let stored = SubtitlePresetSelection(chosen)
+        var failure: String?
+        var applied: [URL] = []
+        for target in movies {
+            do {
+                try SubtitlePresetStore.save(stored, beside: target)
+                applied.append(target)
+            } catch {
+                failure = "字幕プリセットを保存できません: \(error.localizedDescription)"
+            }
+        }
+        if let movie, applied.contains(movie) {
             preset = stored
             clearLook()
             refresh()
-        } catch {
-            issue = "字幕プリセットを保存できません: \(error.localizedDescription)"
         }
+        if let failure { issue = failure }
     }
 
     /// Adds a preset the person made and applies it to the open movie.
@@ -382,9 +396,18 @@ final class CaptionsModel {
     /// The open movie draws the standard preset (style 20) again, as a video with no choice does.
     func clearPreset() {
         guard let movie else { return }
-        try? FileManager.default.removeItem(at: SubtitlePresetStore.url(beside: movie))
-        preset = nil
-        refresh()
+        clearPreset(in: [movie])
+    }
+
+    /// The selected movies draw the standard preset (style 20) again.
+    func clearPreset(in movies: [URL]) {
+        for target in movies {
+            try? FileManager.default.removeItem(at: SubtitlePresetStore.url(beside: target))
+        }
+        if let movie, movies.contains(movie) {
+            preset = nil
+            refresh()
+        }
     }
 
     /// Forgets the open movie's own colour choices, so the preset's colours show.
@@ -543,6 +566,9 @@ final class CaptionsModel {
         }
     }
 
+    /// The cut section under the playhead draws captions or not (user, 2026-12-18).
+    var sectionShowsCaptions = true
+
     var isShown: Bool {
         get {
             guard let movie, let captions else { return false }
@@ -647,7 +673,7 @@ final class CaptionsModel {
         CaptionOverlaySettings(
             captions: captions, plan: placed, revision: revision, fill: fill,
             shadow: shadow, speakerFills: speakerFills, style: presetStyle,
-            showsCaptions: isShown, underlay: underlay,
+            showsCaptions: isShown && sectionShowsCaptions, underlay: underlay,
             safeZone: safeZone, iconless: iconless, spanIcons: spanIcons,
             standIn: previewImage ?? effectiveStandIn,
             standInSlot: previewImage != nil ? previewSlot : standInSlot,
@@ -655,6 +681,7 @@ final class CaptionsModel {
             standInHiddenCaptionWindows: previewImage != nil
                 ? [] : effectiveStandInHiddenCaptionWindows,
             standInFadeSeconds: effectiveStandInFadeSeconds,
+            standInRate: marshmallowSidecar?.rate ?? captions?.plan.rate ?? 30,
             countdown: countdown, countdownFrames: countdownFrames, countdownBox: countdownBox)
     }
 
@@ -679,6 +706,9 @@ final class CaptionsModel {
     /// Per-video marshmallow card sidecar and image, when present beside the movie.
     private(set) var marshmallowSidecar: CaptionStandIn.MarshmallowSidecar?
     private(set) var marshmallowImage: CGImage?
+    /// The selected clip group's marshmallow windows, kept apart from the video's sidecar so
+    /// groups do not overwrite one another.
+    private(set) var marshmallowIntervalOverride: [CaptionStandIn.MarshmallowSidecar.Interval]?
     var marshmallowEnabled = false {
         didSet {
             guard marshmallowEnabled != oldValue else { return }
@@ -690,20 +720,54 @@ final class CaptionsModel {
     var marshmallowTextShare = 0.038
     var marshmallowSpacing = 1.9
     var marshmallowTextInset = 0.06
+    @ObservationIgnored private var loadingMarshmallowLayout = false
+    /// The marshmallow card's own position (per video), saved in its sidecar and used by both
+    /// the viewer and export.
+    var marshmallowPositionMode: CaptionLayout.Mode = .plan {
+        didSet {
+            guard !loadingMarshmallowLayout, marshmallowPositionMode != oldValue else { return }
+            persistMarshmallowSidecar()
+            refresh()
+        }
+    }
+    var marshmallowOffsetX: Double = 0 {
+        didSet {
+            guard !loadingMarshmallowLayout, marshmallowOffsetX != oldValue else { return }
+            persistMarshmallowSidecar()
+            refresh()
+        }
+    }
+    var marshmallowOffsetY: Double = 0 {
+        didSet {
+            guard !loadingMarshmallowLayout, marshmallowOffsetY != oldValue else { return }
+            persistMarshmallowSidecar()
+            refresh()
+        }
+    }
+    var marshmallowSafe = SafePercents(left: 7.5, right: 7.5, top: 10, bottom: 0) {
+        didSet {
+            guard !loadingMarshmallowLayout, marshmallowSafe != oldValue else { return }
+            persistMarshmallowSidecar()
+            refresh()
+        }
+    }
     private(set) var generatingMarshmallow = false
     var effectiveStandIn: CGImage? {
         if marshmallowEnabled, let marshmallowImage { return marshmallowImage }
         return marshmallowSidecar == nil ? standIn : nil
     }
+    private var activeMarshmallowIntervals: [CaptionStandIn.MarshmallowSidecar.Interval] {
+        marshmallowIntervalOverride ?? marshmallowSidecar?.intervals ?? []
+    }
     var effectiveStandInWindows: [(start: Int, end: Int)] {
-        if marshmallowEnabled, let sidecar = marshmallowSidecar {
-            return sidecar.intervals.map { ($0.startFrame, $0.endFrame) }
+        if marshmallowEnabled {
+            return activeMarshmallowIntervals.map { ($0.startFrame, $0.endFrame) }
         }
         return standInWindows
     }
     var effectiveStandInHiddenCaptionWindows: [(start: Int, end: Int)] {
-        guard marshmallowEnabled, let sidecar = marshmallowSidecar else { return [] }
-        return sidecar.intervals.filter { $0.hidesCaptions ?? true }
+        guard marshmallowEnabled else { return [] }
+        return activeMarshmallowIntervals.filter { $0.hidesCaptions ?? true }
             .map { ($0.startFrame, $0.endFrame) }
     }
     var effectiveStandInFadeSeconds: Double {
@@ -743,26 +807,60 @@ final class CaptionsModel {
         countdownBox = edits.countdown?.box
     }
 
+    /// The marshmallow card's slot on `plan`'s canvas, independent of which group currently
+    /// enables it (the export also uses this for linked groups).
+    func marshmallowSlot(for plan: CaptionPlan?) -> CGRect? {
+        guard let plan, let image = marshmallowImage ?? (marshmallowSidecar == nil ? standIn : nil)
+        else { return nil }
+        let defaultTop = Int((Self.defaultSafeZone.top * Double(plan.height) / 100).rounded())
+        let safeLeft = marshmallowSidecar?.safeLeft ?? plan.safeLeft ?? 0
+        let safeRight = marshmallowSidecar?.safeRight ?? plan.safeRight ?? 0
+        let safeTop = marshmallowSidecar?.safeTop ?? plan.safeTop ?? defaultTop
+        return CaptionStandIn.marshmallowSlot(
+            width: plan.width, height: plan.height,
+            safeLeft: safeLeft, safeRight: safeRight, safeTop: safeTop,
+            safeBottom: marshmallowSidecar?.safeBottom ?? 0,
+            imageWidth: image.width, imageHeight: image.height,
+            positionMode: marshmallowPositionMode.rawValue,
+            offsetX: marshmallowOffsetX, offsetY: marshmallowOffsetY)
+    }
+
+    func nudgeMarshmallow(x: Double = 0, y: Double = 0) {
+        marshmallowOffsetX += x
+        marshmallowOffsetY += y
+    }
+
+    func resetMarshmallowPosition() {
+        loadingMarshmallowLayout = true
+        marshmallowPositionMode = .plan
+        marshmallowOffsetX = 0
+        marshmallowOffsetY = 0
+        loadingMarshmallowLayout = false
+        persistMarshmallowSidecar()
+        refresh()
+    }
+
+    func setMarshmallowSafe(_ safe: SafePercents) { marshmallowSafe = safe }
+
     var standInSlot: CGRect? {
         guard let plan = captions?.plan else { return nil }
-        if marshmallowEnabled, let image = marshmallowImage {
-            let defaultTop = Int((Self.defaultSafeZone.top * Double(plan.height) / 100).rounded())
-            let safeLeft = plan.safeLeft ?? marshmallowSidecar?.safeLeft ?? 0
-            let safeRight = plan.safeRight ?? marshmallowSidecar?.safeRight ?? 0
-            let safeTop =
-                plan.safeTop
-                ?? (marshmallowSidecar?.safeTop).flatMap { $0 > 0 ? $0 : nil }
-                ?? defaultTop
-            return CaptionStandIn.topSafeZoneSlot(
-                width: plan.width, height: plan.height,
-                safeLeft: safeLeft, safeRight: safeRight, safeTop: safeTop,
-                imageWidth: image.width, imageHeight: image.height)
-        }
+        if marshmallowEnabled, let slot = marshmallowSlot(for: plan) { return slot }
         return CaptionStandIn.slot(
             width: plan.width, height: plan.height, logoBox: plan.logo?.box)
     }
 
     func loadStandIn() {
+        loadingMarshmallowLayout = true
+        defer { loadingMarshmallowLayout = false }
+        marshmallowIntervalOverride = nil
+        marshmallowText = ""
+        marshmallowTextShare = 0.038
+        marshmallowSpacing = 1.9
+        marshmallowTextInset = 0.06
+        marshmallowPositionMode = .plan
+        marshmallowOffsetX = 0
+        marshmallowOffsetY = 0
+        marshmallowSafe = SafePercents(left: 7.5, right: 7.5, top: 10, bottom: 0)
         guard let movie else {
             standIn = nil
             marshmallowSidecar = nil
@@ -787,6 +885,17 @@ final class CaptionsModel {
             marshmallowTextShare = decoded.textShare ?? 0.038
             marshmallowSpacing = decoded.spacing ?? 1.9
             marshmallowTextInset = decoded.textInset ?? 0.06
+            marshmallowPositionMode =
+                decoded.positionMode.flatMap(CaptionLayout.Mode.init(rawValue:)) ?? .plan
+            marshmallowOffsetX = decoded.offsetX ?? 0
+            marshmallowOffsetY = decoded.offsetY ?? 0
+            let width = Double(max(1, decoded.width))
+            let height = Double(max(1, decoded.height))
+            marshmallowSafe = SafePercents(
+                left: Double(decoded.safeLeft) * 100 / width,
+                right: Double(decoded.safeRight) * 100 / width,
+                top: Double(decoded.safeTop) * 100 / height,
+                bottom: Double(decoded.safeBottom ?? 0) * 100 / height)
             let cardURL = CaptionStandIn.marshmallowURL(beside: movie)
             marshmallowImage =
                 CGImageSourceCreateWithURL(cardURL as CFURL, nil)
@@ -800,12 +909,30 @@ final class CaptionsModel {
     }
 
     func updateMarshmallowIntervals(_ intervals: [CaptionStandIn.MarshmallowSidecar.Interval]) {
+        marshmallowIntervalOverride = intervals
         guard var sidecar = marshmallowSidecar else { return }
-        guard sidecar.intervals != intervals else { return }
+        guard sidecar.intervals != intervals else {
+            refresh()
+            return
+        }
         sidecar.intervals = intervals
         marshmallowSidecar = sidecar
         persistMarshmallowSidecar()
         refresh()
+    }
+
+    /// Applies the selected group's/segment's windows without rewriting the video's sidecar
+    /// intervals, so changing groups cannot erase another group's marshmallow settings.
+    func syncMarshmallow(
+        enabled: Bool, intervals: [CaptionStandIn.MarshmallowSidecar.Interval]
+    ) {
+        let changed = marshmallowIntervalOverride != intervals || marshmallowEnabled != enabled
+        marshmallowIntervalOverride = intervals
+        if marshmallowEnabled != enabled {
+            marshmallowEnabled = enabled
+        } else if changed {
+            refresh()
+        }
     }
 
     func persistMarshmallowSidecar() {
@@ -815,6 +942,15 @@ final class CaptionsModel {
         sidecar.textShare = marshmallowTextShare
         sidecar.spacing = marshmallowSpacing
         sidecar.textInset = marshmallowTextInset
+        sidecar.positionMode = marshmallowPositionMode.rawValue
+        sidecar.offsetX = marshmallowOffsetX == 0 ? nil : marshmallowOffsetX
+        sidecar.offsetY = marshmallowOffsetY == 0 ? nil : marshmallowOffsetY
+        let width = Double(max(1, sidecar.width))
+        let height = Double(max(1, sidecar.height))
+        sidecar.safeLeft = Int((marshmallowSafe.left * width / 100).rounded())
+        sidecar.safeRight = Int((marshmallowSafe.right * width / 100).rounded())
+        sidecar.safeTop = Int((marshmallowSafe.top * height / 100).rounded())
+        sidecar.safeBottom = Int((marshmallowSafe.bottom * height / 100).rounded())
         marshmallowSidecar = sidecar
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -842,6 +978,10 @@ final class CaptionsModel {
         let textShare = marshmallowTextShare
         let spacing = marshmallowSpacing
         let textInset = marshmallowTextInset
+        let savedMode = marshmallowPositionMode
+        let savedX = marshmallowOffsetX
+        let savedY = marshmallowOffsetY
+        let savedSafe = marshmallowSafe
         let startSec = Double(intervals.first?.startFrame ?? 0) / Double(plan?.rate ?? 30)
         let endSec = Double(intervals.first?.endFrame ?? 600) / Double(plan?.rate ?? 30)
         Task { [weak self] in
@@ -873,6 +1013,13 @@ final class CaptionsModel {
                 return
             }
             loadStandIn()
+            loadingMarshmallowLayout = true
+            marshmallowPositionMode = savedMode
+            marshmallowOffsetX = savedX
+            marshmallowOffsetY = savedY
+            marshmallowSafe = savedSafe
+            loadingMarshmallowLayout = false
+            persistMarshmallowSidecar()
             if !intervals.isEmpty {
                 updateMarshmallowIntervals(intervals)
             }

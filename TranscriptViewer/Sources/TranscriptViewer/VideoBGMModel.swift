@@ -214,6 +214,25 @@ final class VideoBGMModel {
         refresh()
     }
 
+    /// Stops the bed immediately when a join or effect preview ends, without changing the track.
+    func pausePlayback() {
+        videoPlaying = false
+        player.pause()
+    }
+
+    /// Keeps the continuous join track at its position after restoring the selected movie, so
+    /// the bed does not jump back to the loop's start after an effect.
+    func resumeSequence(at seconds: Double) {
+        sequence = true
+        guard track != nil, player.currentItem != nil else { return }
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero,
+            toleranceAfter: .zero)
+        self.seconds = seconds
+        player.volume = volume
+        if videoPlaying, !stopped { player.play() }
+    }
+
     /// Where the BGM itself is while it plays, for the app's own self-check: the order must
     /// carry one track on without a jump (user, 2026-11-21).
     var playingSeconds: Double? {

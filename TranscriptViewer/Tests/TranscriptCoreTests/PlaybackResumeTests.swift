@@ -268,6 +268,24 @@ struct PlaybackResumeSessionTests {
         try drag.callOnEnded(value: value)
     }
 
+    @Test func theWidthHandleResizesByDragAndAdjustmentWithinRange() throws {
+        let (binding, width) = Self.box(Double(Chrome.playerWidth))
+        let handle = PlayerWidthHandle(width: binding)
+        let shape = try handle.inspect().find(
+            viewWithAccessibilityIdentifier: "player-width-handle")
+        handle.adjust(.increment)
+        #expect(width() == Double(Chrome.playerWidth) + Chrome.playerWidthStep)
+        handle.adjust(.decrement)
+        #expect(width() == Double(Chrome.playerWidth))
+        let drag = try shape.gesture(DragGesture.self)
+        let value = DragGesture.Value(
+            time: Date(), location: CGPoint(x: 2_000, y: 0), startLocation: .zero,
+            velocity: .zero)
+        try drag.callOnChanged(value: value)
+        #expect(width() == Chrome.playerWidthRange.upperBound)
+        try drag.callOnEnded(value: value)
+    }
+
     @Test func rootViewShowsTheHandleNoticesAndRoutesPanelActions() async throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

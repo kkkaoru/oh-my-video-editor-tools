@@ -252,23 +252,272 @@ struct ExportModelTests {
             ExportModel.debugOutput(movie: movie, ranges: [], in: directory).lastPathComponent
                 == "2026_JST_youtube-a-review-debug-0s.mp4")
 
-        // Marshmallow interval defaults to starting at the interval's first frame for its full length,
-        // and supports individual per-interval display duration.
+        // Marshmallow interval defaults to starting at the interval's first frame and lasts until
+        // the interval ends (duration 0), and supports an individual start offset/duration.
         let model = ExportModel(exporter: { _, _ in })
         model.ranges = [
             ExportRange(start: 10, end: 30, showsMarshmallow: true),
             ExportRange(
                 start: 40, end: 60, showsMarshmallow: true, showsCaptionsInMarshmallow: true,
-                marshmallowDurationSeconds: 5),
+                marshmallowStartSeconds: 2, marshmallowDurationSeconds: 5),
         ]
         let intervals = model.marshmallowIntervals(rate: 30)
         #expect(
             intervals == [
                 CaptionStandIn.MarshmallowSidecar.Interval(
-                    startFrame: 300, endFrame: 900, hidesCaptions: true),
+                    startFrame: 300, endFrame: 900, hidesCaptions: false),
                 CaptionStandIn.MarshmallowSidecar.Interval(
-                    startFrame: 1200, endFrame: 1350, hidesCaptions: false),
+                    startFrame: 1260, endFrame: 1410, hidesCaptions: false),
             ])
+    }
+
+    @Test func verticalCropAndMagnificationPersistPerVideo() throws {
+        let root = try transcriptTestWorkRoot().appending(
+            path: "vertical-crop-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let first = root.appending(path: "first.mp4")
+        let second = root.appending(path: "second.mp4")
+        let group = ExportGroup(
+            name: "1", ranges: [ExportRange(start: 0, end: 10)], cropEnabled: true,
+            cropZoom: 1.08)
+        LoopClipFiles.saveGroups([group], for: first, verticalCropEnabled: true)
+        let model = ExportModel()
+        model.open(first)
+        #expect(model.verticalCropEnabled)
+        #expect(abs(model.liveCropZoom() - 1.08) < 0.0001)
+        model.open(second)
+        #expect(!model.verticalCropEnabled)
+        #expect(model.liveCropZoom() == 1.0)
+        model.open(first)
+        #expect(model.verticalCropEnabled)
+        #expect(abs(model.liveCropZoom() - 1.08) < 0.0001)
+    }
+
+    @Test func verticalCropAndZoomPersistPerGroupAndLinkedGroup() throws {
+        let root = try transcriptTestWorkRoot().appending(
+            path: "group-vertical-crop-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let mainMovie = root.appending(path: "main.mp4")
+        let linkedMovie = root.appending(path: "linked.mp4")
+        let linkedGroup = ExportGroup(
+            name: "3", ranges: [ExportRange(start: 0, end: 5)], cropZoom: 1.25,
+            verticalCropEnabled: false)
+        LoopClipFiles.saveGroups([linkedGroup], for: linkedMovie, verticalCropEnabled: true)
+        let savedLinked = LoopClipFiles.savedGroups(of: linkedMovie)
+        #expect(!savedLinked[0].verticalCropEnabled)
+        #expect(savedLinked[0].cropZoom == 1.25)
+        let model = ExportModel()
+        let link = LinkedGroup(movie: linkedMovie, group: "3")
+        #expect(model.linkedGroupSettings(for: link)?.verticalCropEnabled == false)
+        model.setLinkedGroupVerticalCrop(true, for: link)
+        model.setLinkedGroupCropZoom(1.4, for: link)
+        let updatedLinked = LoopClipFiles.savedGroups(of: linkedMovie)
+        #expect(updatedLinked[0].verticalCropEnabled)
+        #expect(abs(updatedLinked[0].cropZoom - 1.4) < 0.0001)
+
+        let group = ExportGroup(
+            name: "1", ranges: [ExportRange(start: 0, end: 10)], cropZoom: 1.08,
+            verticalCropEnabled: true)
+        LoopClipFiles.saveGroups([group], for: mainMovie, verticalCropEnabled: true)
+        let first = ExportModel()
+        first.open(mainMovie)
+        #expect(first.groups[0].verticalCropEnabled)
+        #expect(abs(first.groups[0].cropZoom - 1.08) < 0.0001)
+        first.setGroupVerticalCrop(enabled: false)
+        first.setGroupCropZoom(1.5)
+        let reopened = ExportModel()
+        reopened.open(mainMovie)
+        #expect(!reopened.groups[0].verticalCropEnabled)
+        #expect(abs(reopened.groups[0].cropZoom - 1.5) < 0.0001)
+    }
+
+    @Test func marshmallowStandInUsesSegmentSettingsForExport() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.movie
+        let bitmap = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 20, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try #require(bitmap.representation(using: .png, properties: [:])).write(
+            to: CaptionStandIn.marshmallowURL(beside: movie))
+        let stem = movie.deletingPathExtension().lastPathComponent
+        let sidecar = """
+            {"version":1,"movie":"\(stem).mp4","image":"\(stem).marshmallow.png",
+            "width":1080,"height":1920,"rate":30,"safeLeft":54,"safeRight":54,
+            "safeTop":192,"enabled":true,"intervals":[]}
+            """
+        try Data(sidecar.utf8).write(
+            to: CaptionStandIn.marshmallowSidecarURL(beside: movie))
+        let captions = CaptionsModel()
+        captions.open(movie)
+        await captions.loading?.value
+        let model = ExportModel()
+        model.captionsModel = captions
+        model.open(movie)
+        model.ranges = [
+            ExportRange(
+                start: 0, end: 2, showsMarshmallow: true, marshmallowStartSeconds: 0.5,
+                marshmallowDurationSeconds: 1)
+        ]
+        model.syncMarshmallow(captions: captions)
+        let standIn = try #require(
+            model.exportMarshmallowStandIn(
+                captions: captions, ranges: model.ranges, plan: captions.captions?.plan))
+        #expect(standIn.windows.map { [$0.start, $0.end] } == [[15, 45]])
+        #expect(captions.effectiveStandInWindows.map(\.start) == [15])
+    }
+
+    @Test func marshmallowStartZeroBeginsAtSegmentFirstFrame() {
+        let range = ExportRange(
+            start: 10.02, end: 20, showsMarshmallow: true, marshmallowStartSeconds: 0,
+            marshmallowDurationSeconds: 2)
+        let intervals = ExportModel.marshmallowIntervals(in: [range], rate: 30)
+        let segmentStart = Int((10.02 * 30).rounded())
+        #expect(intervals.first?.startFrame == segmentStart)
+        #expect(intervals.first?.endFrame == segmentStart + 60)
+        let offset = ExportRange(
+            start: 10.02, end: 20, showsMarshmallow: true, marshmallowStartSeconds: 0.02,
+            marshmallowDurationSeconds: 2)
+        #expect(
+            ExportModel.marshmallowIntervals(in: [offset], rate: 30).first?.startFrame
+                == segmentStart + 1)
+    }
+
+    @Test func marshmallowIntervalsMergeAdjacentSegments() {
+        let ranges = [
+            ExportRange(start: 0, end: 3, showsMarshmallow: true),
+            ExportRange(start: 3, end: 6, showsMarshmallow: true),
+        ]
+        let merged = ExportModel.marshmallowIntervals(in: ranges, rate: 30)
+        #expect(
+            merged == [
+                CaptionStandIn.MarshmallowSidecar.Interval(
+                    startFrame: 0, endFrame: 180, hidesCaptions: false)
+            ])
+        let mixed = [
+            ExportRange(start: 0, end: 3, showsMarshmallow: true),
+            ExportRange(
+                start: 3, end: 6, showsMarshmallow: true, showsCaptionsInMarshmallow: false),
+        ]
+        let split = ExportModel.marshmallowIntervals(in: mixed, rate: 30)
+        #expect(split.count == 2)
+        #expect(split[0].endFrame == split[1].startFrame)
+    }
+
+    @Test func marshmallowWindowsFollowSelectedGroup() {
+        let model = ExportModel()
+        let captions = CaptionsModel()
+        model.captionsModel = captions
+        model.groups = [
+            ExportGroup(
+                name: "1",
+                ranges: [
+                    ExportRange(
+                        start: 10, end: 20, showsMarshmallow: true,
+                        showsCaptionsInMarshmallow: false)
+                ]),
+            ExportGroup(
+                name: "2",
+                ranges: [
+                    ExportRange(
+                        start: 30, end: 40, showsMarshmallow: true,
+                        showsCaptionsInMarshmallow: true)
+                ]),
+            ExportGroup(name: "3", ranges: [ExportRange(start: 50, end: 60)]),
+        ]
+        model.selectGroup(at: 0)
+        #expect(captions.marshmallowEnabled)
+        #expect(captions.effectiveStandInWindows.map(\.start) == [300])
+        #expect(captions.effectiveStandInHiddenCaptionWindows.count == 1)
+        model.selectGroup(at: 1)
+        #expect(captions.marshmallowEnabled)
+        #expect(captions.effectiveStandInWindows.map(\.start) == [900])
+        #expect(captions.effectiveStandInHiddenCaptionWindows.isEmpty)
+        model.selectGroup(at: 2)
+        #expect(!captions.marshmallowEnabled)
+        #expect(captions.effectiveStandInWindows.isEmpty)
+    }
+
+    @Test func marshmallowSettingsPersistPerGroupAndSegment() throws {
+        let root = try transcriptTestWorkRoot().appending(
+            path: "marshmallow-groups-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let movie = root.appending(path: "movie.mp4")
+        let groups = [
+            ExportGroup(
+                name: "1",
+                ranges: [
+                    ExportRange(
+                        start: 10, end: 20, showsMarshmallow: true,
+                        showsCaptionsInMarshmallow: false, marshmallowStartSeconds: 1,
+                        marshmallowDurationSeconds: 3)
+                ]),
+            ExportGroup(
+                name: "2",
+                ranges: [
+                    ExportRange(
+                        start: 30, end: 40, showsMarshmallow: true,
+                        showsCaptionsInMarshmallow: true, marshmallowStartSeconds: 2,
+                        marshmallowDurationSeconds: 4)
+                ]),
+        ]
+        LoopClipFiles.saveGroups(groups, for: movie)
+        let loaded = LoopClipFiles.savedGroups(of: movie)
+        #expect(loaded.count == 2)
+        #expect(loaded[0].ranges[0].showsMarshmallow)
+        #expect(loaded[0].ranges[0].marshmallowStartSeconds == 1)
+        #expect(loaded[0].ranges[0].marshmallowDurationSeconds == 3)
+        #expect(!loaded[0].ranges[0].showsCaptionsInMarshmallow)
+        #expect(loaded[1].ranges[0].showsMarshmallow)
+        #expect(loaded[1].ranges[0].marshmallowStartSeconds == 2)
+        #expect(loaded[1].ranges[0].marshmallowDurationSeconds == 4)
+        #expect(loaded[1].ranges[0].showsCaptionsInMarshmallow)
+
+        let itemOnly = LoopClipFiles.SavedGroups(
+            version: 14,
+            groups: [
+                LoopClipFiles.SavedGroup(
+                    name: "1", ranges: [CaptionExportRange(start: 10, end: 20)],
+                    items: [
+                        LoopClipFiles.SavedItem(
+                            start: 10, end: 20, marshmallow: true,
+                            marshmallowCaptions: true, marshmallowStart: 1.5,
+                            marshmallowDuration: 2.5)
+                    ])
+            ])
+        try JSONEncoder().encode(itemOnly).write(
+            to: LoopClipFiles.groupsURL(of: movie), options: .atomic)
+        let itemLoaded = LoopClipFiles.savedGroups(of: movie)
+        #expect(itemLoaded[0].ranges[0].showsMarshmallow)
+        #expect(itemLoaded[0].ranges[0].showsCaptionsInMarshmallow)
+        #expect(itemLoaded[0].ranges[0].marshmallowStartSeconds == 1.5)
+        #expect(itemLoaded[0].ranges[0].marshmallowDurationSeconds == 2.5)
+    }
+
+    @Test func marshmallowLayoutDoesNotLeakBetweenVideos() {
+        let captions = CaptionsModel()
+        captions.marshmallowText = "old"
+        captions.marshmallowTextShare = 0.05
+        captions.marshmallowSpacing = 2.2
+        captions.marshmallowTextInset = 0.1
+        captions.syncMarshmallow(
+            enabled: true,
+            intervals: [
+                CaptionStandIn.MarshmallowSidecar.Interval(
+                    startFrame: 0, endFrame: 30)
+            ])
+        captions.open(nil)
+        #expect(captions.marshmallowText == "")
+        #expect(captions.marshmallowTextShare == 0.038)
+        #expect(captions.marshmallowSpacing == 1.9)
+        #expect(captions.marshmallowTextInset == 0.06)
+        #expect(!captions.marshmallowEnabled)
+        #expect(captions.effectiveStandInWindows.isEmpty)
     }
 
     @Test func aDebugExportNeedsACheckout() throws {
@@ -345,10 +594,8 @@ struct ExportModelTests {
         let output = fixture.folder.appending(path: "default.mp4")
         model.export(to: output, captions: captions)
         await model.task?.value
-        // The 720p switch names how the picture was made: this export has no high-quality pass to run on the
-        // movie's own cuts, so the 720p file is made from the write's own larger picture
-        // (user, 2026-11-30).
-        #expect(model.status == "書き出しました: default.mp4（720p）")
+        // High quality now defaults to 無し, so the 720p switch writes the 720p picture directly.
+        #expect(model.status == "書き出しました: default.mp4")
         #expect(workspace.revealed == [output])
         #expect(ExportSpaceError.unknownVolume.errorDescription == "保存先の空き容量を読めません")
         #expect(throws: CocoaError.self) {
@@ -1207,6 +1454,28 @@ struct TimelineSelectionTests {
         #expect(session.export.ranges.map(\.start) == [3])
         #expect(session.export.ranges.map(\.end) == [4.5])
         #expect(session.detailTab == .export)
+    }
+
+    @Test func waveformZoomIsRestoredPerMovie() {
+        let suite = "TranscriptViewerTests.waveformZoom.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = URL(fileURLWithPath: "/v/waveform-a.mp4")
+        let second = URL(fileURLWithPath: "/v/waveform-b.mp4")
+        let model = ExportModel(waveformDefaults: defaults)
+        model.open(first)
+        model.zoomWaveform(to: 64, anchorFraction: 0.5)
+        model.open(second)
+        #expect(model.waveformZoom == ExportModel.defaultWaveformZoom)
+        model.zoomWaveform(to: 8, anchorFraction: 0.5)
+
+        let reopened = ExportModel(waveformDefaults: defaults)
+        reopened.open(first)
+        #expect(reopened.waveformZoom == 64)
+        reopened.open(second)
+        #expect(reopened.waveformZoom == 8)
+        reopened.open(first)
+        #expect(reopened.waveformZoom == 64)
     }
 
     @Test func clipGroupsManageMultipleMoviesAndPersistRanges() throws {

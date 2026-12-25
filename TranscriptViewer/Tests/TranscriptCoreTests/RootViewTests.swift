@@ -440,4 +440,32 @@ struct RootViewTests {
         try toolbar.find(button: "再読み込み").tap()
         #expect(session.catalogRevision == 0)
     }
+
+    @Test func theLeftPlayerShowsAWidthHandleAndKeepsTheControlColumnRoom() throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "TranscriptViewer.playerWidth")
+        defaults.set(PlayerSide.left.rawValue, forKey: "TranscriptViewer.playerSide")
+        defer {
+            defaults.removeObject(forKey: "TranscriptViewer.playerWidth")
+            defaults.removeObject(forKey: "TranscriptViewer.playerSide")
+        }
+        let session = PlaybackSession()
+        session.videos = [fixture.video]
+        session.selectedVideoID = fixture.video.id
+        session.openSelection()
+        let root = TranscriptRootView(session: session)
+        let view = try root.inspect()
+        #expect(throws: Never.self) {
+            try view.find(viewWithAccessibilityIdentifier: "player-width-handle")
+        }
+        #expect(root.playerWidth(fitting: 2_000) == Chrome.playerWidth)
+        #expect(root.playerWidth(fitting: 600) == 320)
+        let binding = root.playerWidthBinding(fitting: 1_000)
+        binding.wrappedValue = 2_000
+        #expect(root.playerWidth == 640)
+        binding.wrappedValue = 100
+        #expect(root.playerWidth == 240)
+    }
 }

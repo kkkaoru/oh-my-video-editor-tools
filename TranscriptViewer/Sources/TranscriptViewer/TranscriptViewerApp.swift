@@ -13,6 +13,7 @@ struct TranscriptViewerApp: App {
 
     init(arguments: [String]) {
         let bgm = BGMLibraryModel()
+        let audioCorrection = AudioCorrectionModel()
         _bgm = State(initialValue: bgm)
         DebugCapture.listen()
         let session = PlaybackSession(
@@ -22,6 +23,7 @@ struct TranscriptViewerApp: App {
                 api: ClipsModel.configured, originals: ChannelsModel.configuredOriginals),
             captions: CaptionsModel(defaults: .standard),
             export: ExportModel(),
+            audioCorrection: audioCorrection,
             launchArguments: arguments, positionDefaults: .standard)
         _session = State(initialValue: session)
         // Space plays and pauses from anywhere in the window, the 切り抜き tab included; a text
@@ -45,6 +47,10 @@ struct TranscriptViewerApp: App {
                 exit(1)
             }
         }
+        // `--self-check-delivery MOVIE`: group marshmallow asset/export and per-video crop checks.
+        if let movie = SelfCheck.deliveryRequest(arguments) {
+            Task { @MainActor in exit(await SelfCheck.deliveryCheck(movie: movie)) }
+        }
         // `--self-check-responsive`: the main queue keeps answering while the app does its own
         // startup work (user, 2026-11-28).
         if arguments.contains("--self-check-responsive") {
@@ -61,11 +67,22 @@ struct TranscriptViewerApp: App {
         if arguments.contains("--self-check-build") {
             Task { @MainActor in exit(SelfCheck.buildCheck()) }
         }
+        // `--self-check-effect-shadow`: actual effect box shadow logic and measured output.
+        if arguments.contains("--self-check-effect-shadow") {
+            exit(SelfCheck.effectShadowCheck())
+        }
         // `--self-check-playback`: what playback schedules for a section's sounds and the bed
         // each piece plays, including a link and a group that turns its own bed off (user,
         // 2026-11-29).
         if arguments.contains("--self-check-playback") {
             exit(SelfCheck.playbackCheck())
+        }
+        // `--self-check-portrait-crop [MOVIE]`: live crop window, export switches and bar-free crop.
+        if let flag = arguments.firstIndex(of: "--self-check-portrait-crop") {
+            let movie = arguments.indices.contains(flag + 1)
+                && !arguments[flag + 1].hasPrefix("--")
+                ? URL(fileURLWithPath: arguments[flag + 1]) : nil
+            Task { @MainActor in exit(await SelfCheck.portraitCropCheck(movie: movie)) }
         }
         // `--self-check-cut-handles`: the cut handles' retime, the layer that once took the mouse
         // from them, and the gap stops, with no window and no mouse (user, 2026-12-02).
@@ -156,7 +173,8 @@ struct TranscriptViewerApp: App {
                     movie: check.movie, group: check.group, folder: check.folder,
                     sourceResolution: check.sourceResolution, inLibrary: check.inLibrary,
                     noReplace: check.noReplace, upscale: check.upscale,
-                    noHighQuality: check.noHighQuality, skipFaceGate: check.skipFaceGate)
+                    noHighQuality: check.noHighQuality, skipFaceGate: check.skipFaceGate,
+                    skipSafeZoneGate: check.skipSafeZoneGate)
                 exit(status)
             }
         }
@@ -348,6 +366,20 @@ struct TranscriptViewerApp: App {
                 exit(await CropCheck.runLive(movie: movie, session: session))
             }
         }
+        // `--self-check-playback-crop MOVIE`: the face crop zooms only the original footage in the
+        // player's video composition; the player box, controls and subtitle overlay stay whole.
+        if let movie = PlaybackCropCheck.movie(arguments) {
+            Task { @MainActor in
+                exit(await PlaybackCropCheck.run(movie: movie, session: session))
+            }
+        }
+        // `--self-check-applied RECORDING`: the Viewer's own library scan lists the recording as
+        // one edited delivery with its transcript and cues, and no original-only entry remains.
+        if let recording = AppliedRecordingCheck.recording(arguments) {
+            Task { @MainActor in
+                exit(await AppliedRecordingCheck.run(recording: recording, session: session))
+            }
+        }
     }
 
     var body: some Scene {
@@ -363,6 +395,9 @@ struct TranscriptViewerApp: App {
         // The registered subtitle presets, applied to the open video (2026-11-23).
         Window("Subtitles", id: SubtitleLibraryView.windowID, content: makeSubtitleView)
             .defaultSize(width: 900, height: 680)
+        // The Effects Library list and management window.
+        Window("Effects", id: EffectLibraryView.windowID, content: makeEffectLibraryView)
+            .defaultSize(width: 720, height: 480)
         // Every capability's measured check, run inside the app: the five features are verified
         // where they are used, not from a command's exit status (user, 2026-11-29).
         Window("Checks", id: ViewerCheckView.windowID) { ViewerCheckView() }
@@ -383,7 +418,12 @@ struct TranscriptViewerApp: App {
     }
 
     func makeSubtitleView() -> SubtitleLibraryView {
-        SubtitleLibraryView(captions: session.captions)
+        SubtitleLibraryView(
+            captions: session.captions, selectedMovies: { session.selectedMovieURLs })
+    }
+
+    func makeEffectLibraryView() -> EffectLibraryView {
+        EffectLibraryView(model: session.export)
     }
 
     func makeBGMView() -> BGMLibraryView {

@@ -133,6 +133,31 @@ struct VideoIntakeTests {
         #expect(model.job(forMovie: URL(fileURLWithPath: "/media/other.mp4")) == nil)
     }
 
+    @Test func aChunkJobOwnsItsMovieOverTheWholeStreamJob() async {
+        // The whole stream's job (0/31) also matches the chunk's movie by substring, but the
+        // chunk's own job is the longer id and is the one that owns the movie (user, 12-18).
+        let status = """
+            youtube-abcdefghijk: queued, 0/31 steps, last -, next source-bust
+            youtube-abcdefghijk-c0005: running, 29/31 steps, last clips, next speech-edit
+            """
+        let model = Self.model { _ in (0, status) }
+        await model.refresh()
+        let chunk = URL(
+            fileURLWithPath:
+                "/media/2026-12-18_22-50-29_JST_youtube-abcdefghijk-c0005-review.mp4")
+        #expect(model.job(forMovie: chunk)?.id == "youtube-abcdefghijk-c0005")
+        #expect(model.job(forMovie: chunk)?.stepCounts?.done == 29)
+        let stream = URL(
+            fileURLWithPath:
+                "/media/2026-12-18_22-00-29_JST_youtube-abcdefghijk-review.mp4")
+        #expect(model.job(forMovie: stream)?.id == "youtube-abcdefghijk")
+        // A finished chunk's movie must not borrow the whole stream's 0/31 job.
+        let done = URL(
+            fileURLWithPath:
+                "/media/2026-12-18_22-00-29_JST_youtube-abcdefghijk-c0000-review.mp4")
+        #expect(model.job(forMovie: done) == nil)
+    }
+
     @Test func theJobsNoListedRecordingCoversAreThePendingOnes() async {
         let model = Self.model { _ in (0, Self.status) }
         await model.refresh()

@@ -12,6 +12,13 @@ struct CropWindow: Codable, Equatable, Sendable {
 
     /// The window's shape, width over height: the shape of the movie written from it.
     static let aspect = 9.0 / 16.0
+    /// The crop zoom coefficient: 1.0 default, valid 0.1...2.0 (user, 2026-12-24).
+    static let zoomRange: ClosedRange<Double> = 0.1...2.0
+    static let defaultZoom: Double = 1.0
+
+    static func clampedZoom(_ zoom: Double) -> Double {
+        min(max(zoom.isFinite ? zoom : defaultZoom, zoomRange.lowerBound), zoomRange.upperBound)
+    }
 
     var crop: CaptionCropRect {
         CaptionCropRect(x: x, y: y, width: width, height: height)

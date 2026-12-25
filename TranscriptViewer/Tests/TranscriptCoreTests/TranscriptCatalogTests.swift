@@ -570,6 +570,31 @@ struct TranscriptCatalogTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func youtubeSupersededDeliveryIsHiddenWhileTheCurrentOneStays() throws {
+        let root = try Self.makeRoot("lib-youtube-superseded")
+        let recording = root.appending(path: "youtube-abcdefghijk", directoryHint: .isDirectory)
+        let subtitle = Data("1\n00:00:00,000 --> 00:00:01,000\nsynthetic\n".utf8)
+        let name = "2026-09-28_21-58-42_JST_youtube-abcdefghijk-review"
+        for revision in ["old", "new"] {
+            let delivery = recording.appending(path: "revisions/\(revision)/delivery")
+            try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
+            try Data(revision.utf8).write(to: delivery.appending(path: "\(name).mp4"))
+            try subtitle.write(to: delivery.appending(path: "\(name).srt"))
+        }
+        let superseded = recording.appending(path: "evidence/superseded")
+        try FileManager.default.createDirectory(at: superseded, withIntermediateDirectories: true)
+        try Data(
+            #"{"delivery":"revisions/old/delivery/2026-09-28_21-58-42_JST_youtube-abcdefghijk-review.mp4","size":3}"#
+                .utf8
+        ).write(to: superseded.appending(path: "0123456789abcdef.json"))
+
+        let scan = try TranscriptCatalog.scan(in: root)
+        #expect(scan.videos.count == 1)
+        #expect(scan.videos[0].movieURL.path.contains("/revisions/new/"))
+        #expect(scan.issues.isEmpty)
+        try FileManager.default.removeItem(at: root)
+    }
+
     @Test func undatedYoutubeMovieIsReported() throws {
         let root = try Self.makeRoot("lib-youtube-undated")
         let folder = root.appending(path: "youtube-abcdefghijk", directoryHint: .isDirectory)

@@ -357,7 +357,15 @@ public enum TranscriptCatalog {
                 let reviews = canonical.filter {
                     $0.deletingPathExtension().lastPathComponent.hasSuffix("_JST_\(title)-review")
                 }
-                movies = reviews.isEmpty ? canonical : reviews
+                let superseded = supersededDeliveries(in: folder, fileManager: fileManager)
+                if !superseded.invalidRecords.isEmpty {
+                    scan.invalidSupersededRecordLabels.append(
+                        contentsOf: superseded.invalidRecords.map { "\(title)/\($0)" })
+                }
+                let published = (reviews.isEmpty ? canonical : reviews).filter {
+                    !superseded.matches($0, in: base($0), fileManager: fileManager)
+                }
+                movies = published.isEmpty ? (reviews.isEmpty ? canonical : reviews) : published
                 if movies.isEmpty, !discoveredMovies.isEmpty {
                     scan.unknownBroadcastDateLabels.append(title)
                 }

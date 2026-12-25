@@ -92,6 +92,24 @@ struct CaptionStandInTests {
         #expect(tall == CGRect(x: 444, y: 0, width: 192, height: 1920))
     }
 
+    @Test func marshmallowCardPositionUsesSavedModeOffsetsAndSafeMargins() {
+        let top = CaptionStandIn.marshmallowSlot(
+            width: 1080, height: 1920, safeLeft: 54, safeRight: 54, safeTop: 192,
+            safeBottom: 100, imageWidth: 400, imageHeight: 200,
+            positionMode: "plan", offsetX: 0, offsetY: 0)
+        #expect(top == CGRect(x: 54, y: 192, width: 972, height: 486))
+        let bottom = CaptionStandIn.marshmallowSlot(
+            width: 1080, height: 1920, safeLeft: 54, safeRight: 54, safeTop: 192,
+            safeBottom: 100, imageWidth: 400, imageHeight: 200,
+            positionMode: "bottom", offsetX: 10, offsetY: -20)
+        #expect(bottom == CGRect(x: 64, y: 1314, width: 972, height: 486))
+        let center = CaptionStandIn.marshmallowSlot(
+            width: 1080, height: 1920, safeLeft: 54, safeRight: 54, safeTop: 192,
+            safeBottom: 100, imageWidth: 400, imageHeight: 200,
+            positionMode: "center", offsetX: 0, offsetY: 0)
+        #expect(center == CGRect(x: 54, y: 763, width: 972, height: 486))
+    }
+
     @Test func theMarshmallowCardAndItsSidecarSitBesideTheMovieUnderTheirOwnSuffixes() {
         let movie = URL(fileURLWithPath: "/v/a/2026_JST_replay-1-review.mp4")
         #expect(

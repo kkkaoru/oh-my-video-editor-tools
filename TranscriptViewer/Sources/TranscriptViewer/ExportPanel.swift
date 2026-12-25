@@ -18,6 +18,8 @@ enum GroupAudioTab: String, CaseIterable, Identifiable {
 struct ExportPanel: View {
     @Bindable var session: PlaybackSession
     var savePanel: () -> NSSavePanel = { NSSavePanel() }
+    /// In the left-player layout the list takes the window's spare height (user, 2026-12-19).
+    var fillsHeight: Bool = false
     @State var showsClips = false
     @State var showsLinkPicker = false
     /// What a range's play button does at the range's end (user, 2026-11-20).
@@ -28,8 +30,10 @@ struct ExportPanel: View {
     @State var linkKind: LinkKind = .all
     /// Only the open recording's own videos, so a group's siblings are one click away.
     @State var linkSameRecording = false
-    /// The range whose image settings are open in their own window (user, 2026-11-22).
-    @State var imageSheet: ExportRange?
+    /// The open editor: the range's image settings (user, 2026-11-22) or a section's or
+    /// group's animation settings (user, 2026-12-19). One sheet modifier, because SwiftUI
+    /// presents only one per view.
+    @State var sheet: ExportSheet?
 
     /// The registered sound-effect library, read once when the panel opens.
     @State var seSounds: [SETrack] = []
@@ -80,6 +84,8 @@ struct ExportPanel: View {
                         linkRow(link)
                     } else if let movie = item.inserted {
                         movieRow(movie)
+                    } else if let effect = item.effect {
+                        effectRow(effect)
                     }
                 }
                 .onMove { model.move(from: $0, to: $1) }
@@ -87,15 +93,26 @@ struct ExportPanel: View {
             .dropDestination(for: URL.self) { urls, _ in
                 droppedMovies(urls)
             }
-            .frame(minHeight: 120, maxHeight: 280)
+            .frame(minHeight: 120, maxHeight: fillsHeight ? .infinity : 280)
             .accessibilityLabel("書き出す内容（ドラッグで並べ替え）")
             .onChange(of: session.currentSeconds) { _, seconds in
                 model.previewImage(at: seconds, captions: session.captions)
             }
-            .sheet(item: $imageSheet) { range in
-                ClipImageSheet(
-                    model: model, captions: session.captions, range: range,
-                    image: model.image(for: range))
+            .sheet(item: $sheet) { open in
+                switch open {
+                case .image(let range):
+                    ClipImageSheet(
+                        model: model, captions: session.captions, range: range,
+                        image: model.image(for: range))
+                case .animation(let target):
+                    ClipAnimationSheet(model: model, target: target)
+                case .marshmallow(let range):
+                    MarshmallowSheet(
+                        model: model, captions: session.captions, range: range)
+                case .effect(let effect):
+                    ClipEffectSheet(
+                        model: model, captions: session.captions, effect: effect)
+                }
             }
             if !model.enhancementSteps.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -259,6 +276,14 @@ struct ExportPanel: View {
             .help("現在の切り抜きグループを削除します")
             .accessibilityLabel("切り抜きグループを削除")
         }
+        Button {
+            sheet = .animation(.group)
+        } label: {
+            Image(systemName: "wand.and.stars")
+        }
+        .buttonStyle(.borderless)
+        .help("この切り抜きグループの詳細設定（アニメーション・クロップ拡大率）を開きます")
+        .accessibilityLabel("切り抜きグループの詳細設定を調整")
         Divider().frame(height: 16)
         // Where this group's clip images sit; the initial position is the centre
         // (user, 2026-11-22).
@@ -498,6 +523,24 @@ struct ExportPanel: View {
         // (user, 2026-12-01: A11y AA must be mechanically checked).
         .frame(minHeight: 24)
         .help("他の動画の保存グループを選んでこのグループにリンクします（動画ごとの一覧）")
+        Menu {
+            Button("エフェクトを挿入", systemImage: "sparkles") { model.addEffect() }
+            Divider()
+            Button("選択グループのエフェクトをライブラリに登録") {
+                model.registerGroupEffectsInLibrary()
+            }
+            if !model.effectLibrary.presets.isEmpty {
+                ForEach(model.effectLibrary.presets) { preset in
+                    Button("ライブラリから挿入: \(preset.name)") {
+                        model.insertEffectFromLibrary(preset)
+                    }
+                }
+            }
+            Button("新しいエフェクトライブラリを作成") { model.createNewEffectLibrary() }
+        } label: {
+            Label("エフェクト", systemImage: "sparkles")
+        }
+        .help("この切り抜きグループの末尾にエフェクトを追加します")
         Button("他の動画のグループをリンク…", systemImage: "link") {
             linkMovie = nil
             showsLinkPicker = true
@@ -557,23 +600,15 @@ struct ExportPanel: View {
                     .foregroundStyle(.secondary)
                     .help("このリンクの切り替え（右クリックで変更）")
                     .accessibilityLabel("リンクしたグループの切り替え: \(own.label)")
-                if own.fades {
-                    TextField(
-                        "秒",
-                        value: Binding(
-                            get: { link.fadeSeconds ?? 0.5 },
-                            set: { model.setFadeSeconds($0, forLink: link.id) }
-                        ),
-                        format: .number.precision(.fractionLength(0...1))
-                    )
-                    .frame(width: 52)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("リンクしたグループの切り替えの長さ（秒）")
-                    Text("秒")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
+            Button {
+                sheet = .animation(.link(link))
+            } label: {
+                Image(systemName: "wand.and.stars")
+            }
+            .buttonStyle(.borderless)
+            .help("このリンクしたグループのアニメーションの秒数を調整します")
+            .accessibilityLabel("リンクしたグループのアニメーションを調整")
             Button {
                 play(link)
             } label: {
@@ -624,6 +659,69 @@ struct ExportPanel: View {
                 model.setFadeSeconds(nil, forLink: link.id)
             }
             .disabled(link.fadeSeconds == nil)
+        }
+    }
+
+    /// An inserted effect: play it repeatedly from the play button, edit from its pencil, delete
+    /// from its xmark or context menu.
+    func effectRow(_ effect: ClipEffect) -> some View {
+        let playing = session.playingEffectID == effect.id
+        return HStack(spacing: 8) {
+            Image(systemName: "sparkles").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("エフェクト").lineLimit(1)
+                Text(effect.text.replacingOccurrences(of: "\n", with: " / "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Button {
+                if playing {
+                    session.stopEffectPlayback()
+                } else {
+                    Task {
+                        if let piece = model.effectPiece(effect) {
+                            session.playEffect(piece)
+                        } else {
+                            await model.renderEffects()
+                            if let piece = model.effectPiece(effect) {
+                                session.playEffect(piece)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: playing ? "stop.circle" : "play.circle")
+            }
+            .buttonStyle(.borderless)
+            .help(playing ? "エフェクトの再生を停止します" : "エフェクトを繰り返し再生します")
+            .accessibilityLabel(playing ? "エフェクトの再生を停止" : "エフェクトを再生")
+            Button { sheet = .effect(effect) } label: { Image(systemName: "pencil") }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("エフェクトを編集")
+            Button { model.removeEffect(effect.id) } label: { Image(systemName: "xmark.circle") }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("エフェクトを削除")
+        }
+        .contextMenu {
+            Button(playing ? "エフェクトの再生を停止" : "エフェクトを繰り返し再生") {
+                if playing {
+                    session.stopEffectPlayback()
+                } else {
+                    Task {
+                        if let piece = model.effectPiece(effect) {
+                            session.playEffect(piece)
+                        } else {
+                            await model.renderEffects()
+                            if let piece = model.effectPiece(effect) {
+                                session.playEffect(piece)
+                            }
+                        }
+                    }
+                }
+            }
+            Button("エフェクトを編集") { sheet = .effect(effect) }
+            Button("エフェクトライブラリに登録") { model.registerEffectInLibrary(effect) }
+            Button("エフェクトを削除", role: .destructive) { model.removeEffect(effect.id) }
         }
     }
 
@@ -955,57 +1053,8 @@ struct ExportPanel: View {
         text.lowercased().filter { !" _:-".contains($0) }
     }
 
-    /// One edge's BGM fade, in seconds, for a segment: the segment's own value, else the group's
-    /// default, with 0 kept as "no fade" (user, 2026-11-26).
-    func bgmFadeField(
-        _ range: Binding<ExportRange>, number: Int, edge: BGMFadeEdge
-    ) -> some View {
-        let label = edge == .start ? "入" : "抜"
-        func current() -> Double {
-            edge == .start
-                ? (range.wrappedValue.bgmFadeIn ?? model.bgmDefaultFade)
-                : (range.wrappedValue.bgmFadeOut ?? model.bgmDefaultFade)
-        }
-        // The value read live and the step buttons beside it: a click on the field itself only
-        // took focus inside the row, so a fade could not be set by clicking at all
-        // (user, 2026-11-26).
-        let step: (Double) -> Void = { delta in
-            model.setBGMFade(min(max(current() + delta, 0), 3), edge: edge, for: range.wrappedValue)
-        }
-        return HStack(spacing: 1) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Button {
-                step(-0.05)
-            } label: {
-                Image(systemName: "minus")
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("範囲\(number)のBGM\(label)フェードを0.05秒短く")
-            TextField(
-                "秒",
-                value: Binding(
-                    get: current, set: { model.setBGMFade($0, edge: edge, for: range.wrappedValue) }
-                ),
-                format: .number.precision(.fractionLength(0...2))
-            )
-            .frame(width: 40)
-            .font(.caption.monospacedDigit())
-            .accessibilityLabel("範囲\(number)のBGM\(edge == .start ? "入り" : "抜け")フェード（秒）")
-            Button {
-                step(0.05)
-            } label: {
-                Image(systemName: "plus")
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("範囲\(number)のBGM\(label)フェードを0.05秒長く")
-        }
-        .help("この区間のBGMの\(edge == .start ? "入り" : "抜け")秒数（0でフェードなし）")
-    }
-
     func row(_ range: Binding<ExportRange>, number: Int) -> some View {
-        HStack(spacing: 8) {
+        WrapHStack(spacing: 8, lineSpacing: 4) {
             Text("\(number)").font(.callout.monospacedDigit()).frame(width: 24)
             TextField("開始 ms", value: range.startMilliseconds, format: .number)
                 .frame(width: 100)
@@ -1037,103 +1086,25 @@ struct ExportPanel: View {
                     .foregroundStyle(.secondary)
                     .help("この区間の切り替え（右クリックで変更）")
                     .accessibilityLabel("範囲\(number)の切り替え: \(own.label)")
-                if own.fades {
-                    TextField(
-                        "秒",
-                        value: Binding(
-                            get: { range.wrappedValue.fadeSeconds ?? 0.5 },
-                            set: { model.setFadeSeconds($0, for: range.wrappedValue) }
-                        ),
-                        format: .number.precision(.fractionLength(0...1))
-                    )
-                    .frame(width: 52)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("範囲\(number)の切り替えの長さ（秒）")
-                    Text("秒")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
-            if session.captions.marshmallowEnabled || session.captions.marshmallowSidecar != nil {
-                Toggle(
-                    "マシュマロ",
-                    isOn: Binding(
-                        get: { range.wrappedValue.showsMarshmallow },
-                        set: {
-                            range.wrappedValue.showsMarshmallow = $0
-                            model.saveGroups()
-                            syncMarshmallow()
-                        }
-                    )
-                )
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .help("この区間でマシュマロ画像を表示します")
-                if range.wrappedValue.showsMarshmallow {
-                    Toggle(
-                        "字幕表示",
-                        isOn: Binding(
-                            get: { range.wrappedValue.showsCaptionsInMarshmallow },
-                            set: {
-                                range.wrappedValue.showsCaptionsInMarshmallow = $0
-                                model.saveGroups()
-                                syncMarshmallow()
-                            }
-                        )
-                    )
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .help("マシュマロ画像を表示している区間で字幕を表示するかを切り替えます")
-                    let maxSeconds = max(0.5, range.wrappedValue.duration)
-                    HStack(spacing: 4) {
-                        Text("表示")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField(
-                            "秒",
-                            value: Binding(
-                                get: {
-                                    range.wrappedValue.marshmallowDurationSeconds ?? maxSeconds
-                                },
-                                set: { value in
-                                    let clamped = min(max(value, 0.1), maxSeconds)
-                                    range.wrappedValue.marshmallowDurationSeconds =
-                                        clamped >= maxSeconds - 0.05 ? nil : clamped
-                                    model.saveGroups()
-                                    syncMarshmallow()
-                                }
-                            ),
-                            format: .number.precision(.fractionLength(0...1))
-                        )
-                        .frame(width: 52)
-                        .font(.caption.monospacedDigit())
-                        .accessibilityLabel("範囲\(number)のマシュマロ表示時間（秒）")
-                        Stepper(
-                            "",
-                            value: Binding(
-                                get: {
-                                    range.wrappedValue.marshmallowDurationSeconds ?? maxSeconds
-                                },
-                                set: { value in
-                                    let clamped = min(max(value, 0.5), maxSeconds)
-                                    range.wrappedValue.marshmallowDurationSeconds =
-                                        clamped >= maxSeconds - 0.05 ? nil : clamped
-                                    model.saveGroups()
-                                    syncMarshmallow()
-                                }
-                            ),
-                            in: 0.5...maxSeconds,
-                            step: 0.5
-                        )
-                        .labelsHidden()
-                        .accessibilityLabel("範囲\(number)のマシュマロ表示時間を調整")
-                        Text("秒")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .help("区間の先頭フレームからマシュマロを表示する長さ（既定は区間全体）")
-                }
+            Button {
+                sheet = .animation(.range(range.wrappedValue))
+            } label: {
+                Image(systemName: "wand.and.stars")
             }
+            .buttonStyle(.borderless)
+            .help("この区間のアニメーションの秒数を調整します")
+            .accessibilityLabel("範囲\(number)のアニメーションを調整")
+            Button {
+                sheet = .marshmallow(range.wrappedValue)
+            } label: {
+                Image(
+                    systemName: range.wrappedValue.showsMarshmallow
+                        ? "text.bubble.fill" : "text.bubble")
+            }
+            .buttonStyle(.borderless)
+            .help("この区間のマシュマロ画像を設定します")
+            .accessibilityLabel("範囲\(number)のマシュマロ設定")
             // The bed, per segment: off leaves this segment without the BGM and the next one
             // brings it back (user, 2026-11-26).
             Toggle(
@@ -1168,6 +1139,23 @@ struct ExportPanel: View {
                 .foregroundStyle(range.wrappedValue.speakerMuted ? .orange : .secondary)
                 .accessibilityLabel(
                     "範囲\(number)の話者音声: \(range.wrappedValue.speakerMuted ? "消音" : "再生")")
+            // The captions, per section: off hides the titles in the viewer and the export
+            // (user, 2026-12-18).
+            Toggle(
+                "字幕",
+                isOn: Binding(
+                    get: { range.wrappedValue.showsCaptions },
+                    set: { model.setShowsCaptions($0, for: range.wrappedValue) })
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .accessibilityLabel("範囲\(number)で字幕を表示する")
+            .help("この区間で字幕を表示します（オフで非表示）")
+            Text(range.wrappedValue.showsCaptions ? "表示" : "非表示")
+                .font(.caption2)
+                .foregroundStyle(range.wrappedValue.showsCaptions ? Color.secondary : Color.orange)
+                .accessibilityLabel(
+                    "範囲\(number)の字幕: \(range.wrappedValue.showsCaptions ? "表示" : "非表示")")
             // Every segment shows its level and its edges, silent ones included: a paused
             // segment's fades are exactly the pause and the resume (user, 2026-11-26).
             HStack(spacing: 2) {
@@ -1187,9 +1175,6 @@ struct ExportPanel: View {
                 .accessibilityLabel("範囲\(number)のBGM音量（0〜1）")
             }
             .help("この区間のBGM音量（0〜1、既定は1）")
-            bgmFadeField(range, number: number, edge: .start)
-            bgmFadeField(range, number: number, edge: .end)
-            Spacer()
             clipImageControls(range, number: number)
             Button {
                 session.play(
@@ -1241,7 +1226,7 @@ struct ExportPanel: View {
         .accessibilityLabel("範囲\(number)の画像を選ぶ")
         if image != nil {
             Button {
-                imageSheet = range.wrappedValue
+                sheet = .image(range.wrappedValue)
             } label: {
                 Image(systemName: "slider.horizontal.3")
             }
@@ -1327,13 +1312,7 @@ struct ExportPanel: View {
     }
 
     func syncMarshmallow() {
-        let rate =
-            session.captions.captions?.plan.rate
-            ?? session.captions.marshmallowSidecar?.rate ?? 30
-        let chosen = model.marshmallowIntervals(rate: rate)
-        if !chosen.isEmpty {
-            session.captions.updateMarshmallowIntervals(chosen)
-        }
+        model.syncMarshmallow(captions: session.captions)
     }
 
     @ViewBuilder
@@ -1434,17 +1413,6 @@ struct ExportPanel: View {
 struct ExportFooter: View {
     @Bindable var session: PlaybackSession
     var savePanel: () -> NSSavePanel = { NSSavePanel() }
-    @State var showsMarshmallowSheet = false
-
-    /// The crop switch keeps the window: turning it off forgets the saved window, turning it on
-    /// restores the largest centred one.
-    private var cropOn: Binding<Bool> {
-        Binding(
-            get: { session.export.crop != nil },
-            set: { on in
-                if on != (session.export.crop != nil) { session.export.toggleCrop() }
-            })
-    }
 
     var model: ExportModel { session.export }
     /// The panel's own helpers (the marshmallow sheet, the save panel) are shared, not copied.
@@ -1466,47 +1434,64 @@ struct ExportFooter: View {
                     .help("字幕を動画に書き込みます（オフで字幕なし）")
                 Toggle("BGM", isOn: $model.includesBGM)
                     .help("選んだBGMを動画に入れます（オフで映像の音だけ）")
-                Toggle("高画質化", isOn: $model.highQuality)
-                    .help("書き出した動画を1080pに高画質化します（オフで書き出したまま）")
-                if model.highQuality {
-                    Picker("高画質化の計算", selection: $model.qualityTarget) {
-                        ForEach(QualityTarget.allCases) { Text($0.label).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("高画質化の計算")
-                    .help(
-                        "高画質化を計算するマシン。自動は負荷を見てMac・my-win・Colabに区間ごとに割り当てます"
-                    )
-                }
-                // A landscape movie can be played and written as a 9:16 window; the range is
-                // adjusted on the playing player itself (user, 2026-11-21).
-                if model.cropAvailable || model.crop != nil {
-                    Toggle("クロップ", isOn: cropOn)
-                        .help("横長の動画を9:16の縦長範囲で再生・書き出しします（範囲は「クロップ範囲…」で調整）")
-                    Button("クロップ範囲…", systemImage: "crop") {
-                        if model.crop == nil { model.toggleCrop() }
-                        model.showsCropEditor = true
-                    }
-                    .help("再生したまま、プレーヤー上の枠をドラッグして位置を、スライダーで幅を変えます")
-                }
+                AudioCorrectionStrengthPicker(
+                    level: Binding(
+                        get: { session.audioCorrection.exportLevel },
+                        set: { session.audioCorrection.exportLevel = $0 }),
+                    help: "書き出し音声の補正の強さ（無し・弱め・標準・強め）",
+                    accessibilityLabel: "書き出しの音声補正の強さ")
                 Toggle(
-                    "マシュマロ画像",
+                    "縦画面クロップ",
                     isOn: Binding(
-                        get: { session.captions.marshmallowEnabled },
-                        set: {
-                            session.captions.marshmallowEnabled = $0
-                            panel.syncMarshmallow()
-                        }
-                    )
+                        get: { model.verticalCropEnabled },
+                        set: { on in
+                            model.verticalCropEnabled = on
+                            Task { await session.refreshPlaybackCrop() }
+                        })
                 )
-                .help("この動画でマシュマロ画像の生成・区間表示を有効にします")
-                Button("マシュマロ設定…", systemImage: "text.bubble") {
-                    showsMarshmallowSheet = true
+                .toggleStyle(.checkbox)
+                .help("キャラクターを認識して動画内を9:16にクロップします（背景は作りません。再生と書き出しの両方）")
+                .accessibilityLabel("縦画面クロップ")
+                HStack(spacing: 4) {
+                    Text("拡大率")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "倍",
+                        value: Binding(
+                            get: {
+                                model.groups.indices.contains(model.selectedGroupIndex)
+                                    ? model.groups[model.selectedGroupIndex].cropZoom : 1.0
+                            },
+                            set: {
+                                model.setGroupCropZoom($0)
+                                Task { await session.refreshPlaybackCrop() }
+                            }),
+                        format: .number.precision(.fractionLength(0...2))
+                    )
+                    .frame(width: 44)
+                    .font(.caption.monospacedDigit())
+                    .accessibilityLabel("縦画面クロップの拡大率")
+                    Text("倍")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .popover(isPresented: $showsMarshmallowSheet, arrowEdge: .bottom) {
-                    panel.marshmallowPopover
+                .disabled(!model.verticalCropEnabled)
+                .help("標準の9:16クロップにさらに拡大率をかけます（1.0で9:16全体）")
+                Picker(
+                    "高画質化",
+                    selection: Binding(
+                        get: { model.highQuality ? model.qualityTarget : .none },
+                        set: { choice in model.setHighQuality(choice) })
+                ) {
+                    ForEach(QualityTarget.allCases) { Text($0.label).tag($0) }
                 }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel("高画質化")
+                .help(
+                    "高画質化を計算するマシン。無しで高画質化しません。自動は負荷を見てMac・my-win・Colabに区間ごとに割り当てます"
+                )
                 if session.captions.captions?.plan.burned == true, session.captions.isShown {
                     Toggle("二重焼き込みを許可", isOn: $model.allowsBurned)
                         .help("この動画は字幕が焼き込み済みです。オンにすると字幕がもう一度書き込まれます")

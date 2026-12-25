@@ -6,6 +6,7 @@ import Foundation
 /// asks that machine first and keeps this Mac as the fallback, so an unreachable host still
 /// finishes the movie instead of failing it.
 enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
+    case none
     case auto
     case mac
     case myWin
@@ -15,6 +16,7 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
+        case .none: "無し"
         case .auto: "自動"
         case .mac: "Mac"
         case .myWin: "my-win"
@@ -25,6 +27,7 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
     /// The backends the parts may go to, in order; nil keeps the orchestrator's own order.
     var backends: [String]? {
         switch self {
+        case .none: nil
         case .auto: nil
         case .mac: ["mac"]
         case .myWin: ["my-win", "mac"]
@@ -87,6 +90,13 @@ enum ExportHighQuality {
     /// The short edge the export delivers: the 720p switch's 720, else the high-quality pass's 1080, so a
     /// 720p write is not re-made at 1080p by the pass that follows it (user, 2026-11-24).
     nonisolated static func edge(outputs720p: Bool) -> Int { outputs720p ? 720 : shortEdge }
+
+    /// The edge the high-quality pass writes for every delivery. Rendering at 2160 and
+    /// downscaling to 720 keeps the super-resolution detail that made the 720p pass visibly
+    /// sharper; rendering at 1080 removed that improvement (user, 2026-12-25).
+    nonisolated static func passEdge(outputs720p _: Bool) -> Int {
+        renderEdge
+    }
 
     /// The config `build` reads. `ranges` are the clip ranges' frames in the written movie; they
     /// are passed only when they add up to its own frames, so a joined movie whose crossfades
@@ -224,7 +234,12 @@ enum ExportHighQuality {
         let configURL = movie.deletingLastPathComponent().appending(
             path: movie.deletingPathExtension().lastPathComponent + ".upscale-config.json")
         let python = checkout.appending(path: ".venv/bin/python")
-        let environment = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]
+        // The super-resolution helper venv does not install this checkout's `replay` package,
+        // so every child needs the checkout's `src` on PYTHONPATH (user, 2026-12-25).
+        let environment = [
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "PYTHONPATH": checkout.appending(path: "src").path(percentEncoded: false),
+        ]
         let config = config(
             movie: movie, output: staging, ranges: ranges, target: target, shortEdge: shortEdge)
         do {

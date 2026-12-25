@@ -184,10 +184,11 @@ struct GroupEffectTests {
         reopened.selectGroup(at: 0)
         #expect(!reopened.highQuality)
         #expect(!reopened.outputs720p)
-        // A group saved without a choice keeps the app's default, both on.
+        // A group saved without a choice keeps the app's defaults: 720p on, high quality off.
         let plain = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
         plain.open(fixture.other)
-        #expect(plain.highQuality)
+        #expect(!plain.highQuality)
+        #expect(plain.qualityTarget == .none)
         #expect(plain.outputs720p)
     }
 }

@@ -9,6 +9,8 @@ struct SubtitleLibraryView: View {
     static let windowID = "subtitles"
 
     @Bindable var captions: CaptionsModel
+    /// The sidebar's selected movies, so a preset applies to every one of them (user, 2026-12-23).
+    var selectedMovies: () -> [URL] = { [] }
     @State private var selection = SubtitlePresets.defaultID
     @State private var adding = false
 
@@ -131,15 +133,30 @@ struct SubtitleLibraryView: View {
                 }
             }
             .font(.callout)
+            let targets =
+                selectedMovies().isEmpty ? (captions.movie.map { [$0] } ?? []) : selectedMovies()
             HStack(spacing: 12) {
-                Button("この動画に適用") { captions.apply(preset: preset) }
-                    .disabled(captions.movie == nil || captions.preset?.preset == preset.id)
-                    .accessibilityHint("選択中の動画の字幕をこのプリセットにします")
-                Button("既定（スタイル20）に戻す") { captions.clearPreset() }
-                    .disabled(captions.movie == nil || captions.preset == nil)
-                    .accessibilityHint("この動画のプリセットを取り消し、既定のスタイルに戻します")
-                Text(captions.movie?.lastPathComponent ?? "動画が開かれていません")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Button(targets.count > 1 ? "選択した\(targets.count)本に適用" : "この動画に適用") {
+                    captions.apply(preset: preset, to: targets)
+                }
+                .disabled(
+                    targets.isEmpty
+                        || (targets.count == 1 && targets.first == captions.movie
+                            && captions.preset?.preset == preset.id)
+                )
+                .accessibilityHint(
+                    targets.count > 1
+                        ? "選択中の\(targets.count)本の動画の字幕をこのプリセットにします"
+                        : "選択中の動画の字幕をこのプリセットにします")
+                Button("既定（スタイル20）に戻す") { captions.clearPreset(in: targets) }
+                    .disabled(targets.isEmpty)
+                    .accessibilityHint("選択中の動画のプリセットを取り消し、既定のスタイルに戻します")
+                Text(
+                    targets.count > 1
+                        ? "\(targets.count)本を選択中"
+                        : (captions.movie?.lastPathComponent ?? "動画が開かれていません")
+                )
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             if let issue = captions.issue {
                 Text(issue).font(.callout).foregroundStyle(.red)

@@ -37,6 +37,32 @@ struct PlaybackSessionTests {
         #expect(session.selectedVideoID == nil)
     }
 
+    @Test func sidebarMultiSelectionKeepsTheOpenMovieAndListsTheSelectedMoviesInOrder() {
+        let session = PlaybackSession()
+        let first = URL(fileURLWithPath: "/tmp/selection-a.mp4")
+        let second = URL(fileURLWithPath: "/tmp/selection-b.mp4")
+        let third = URL(fileURLWithPath: "/tmp/selection-c.mp4")
+        session.videos = [first, second, third].map {
+            VideoTranscript(
+                title: $0.lastPathComponent, movieURL: $0, transcriptURL: $0, cues: [])
+        }
+        session.listedOrder = [first, second, third]
+        session.selectedVideoID = first
+        #expect(session.selectedVideoIDs == [first])
+        // Shift-click adds a range without moving the open movie while it is still selected.
+        session.selectedVideoIDs = [first, third]
+        #expect(session.selectedVideoID == first)
+        #expect(session.selectedMovieURLs == [first, third])
+        // A range that drops the open movie opens the first selected row in sidebar order.
+        session.selectedVideoIDs = [second, third]
+        #expect(session.selectedVideoID == second)
+        session.selectedVideoID = third
+        #expect(session.selectedVideoIDs == [second, third])
+        // A new single selection outside the set collapses the multi-selection.
+        session.selectedVideoID = first
+        #expect(session.selectedVideoIDs == [first])
+    }
+
     @Test func utteranceWindowIsConfiguredAndReusedWithoutTakingFocus() throws {
         let application = NSApplication.shared
         let previousKey = application.keyWindow

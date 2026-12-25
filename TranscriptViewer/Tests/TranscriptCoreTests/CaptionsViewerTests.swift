@@ -486,6 +486,24 @@ struct CaptionsModelTests {
         #expect(model.overlaySettings.style?.fontSize == 132)
     }
 
+    @Test func aPresetAppliesToEverySelectedMovieAtOnce() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let second = fixture.folder.appending(path: "synthetic-second.mp4")
+        try Data().write(to: second)
+        let model = try await Self.opened(fixture.movie)
+        let mint = try #require(SubtitlePresets.preset("mint"))
+        model.apply(preset: mint, to: [fixture.movie, second])
+        #expect(model.preset?.preset == "mint")
+        #expect(model.preset?.name == "ミント")
+        #expect(try SubtitlePresetStore.load(beside: fixture.movie)?.preset == "mint")
+        #expect(try SubtitlePresetStore.load(beside: second)?.name == "ミント")
+        model.clearPreset(in: [fixture.movie, second])
+        #expect(model.preset == nil)
+        #expect(try SubtitlePresetStore.load(beside: fixture.movie) == nil)
+        #expect(try SubtitlePresetStore.load(beside: second) == nil)
+    }
+
     @Test func positionEditsAreSavedBesideTheMovieAndFailuresReported() async throws {
         let fixture = try CaptionPlanFixture(siblings: ["caption-faces-v1.json": ".faces.json"])
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -646,6 +664,26 @@ struct CaptionOverlayViewTests {
         #expect(overlay.placed.isEmpty)
         overlay.draw(atSeconds: 2)
         #expect(overlay.placed.isEmpty)
+        overlay.stopObserving()
+    }
+
+    @Test func aStandInDrawsEvenWhenCaptionsAreHidden() throws {
+        let fixture = try CaptionPlanFixture(try CaptionPlanFixture.realFont())
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let captions = try Self.loaded(fixture)
+        let image = try #require(captions.nameplate.map(CaptionUnderlayImage.init)?.image)
+        var settings = try Self.settings(captions, shows: false, underlay: false)
+        settings.standIn = image
+        settings.standInSlot = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        settings.standInWindows = [(0, 60)]
+        settings.standInFadeSeconds = 0
+        let overlay = CaptionOverlayView(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        overlay.apply(settings, player: AVPlayer())
+        overlay.draw(atSeconds: 1)
+        #expect(overlay.placed.isEmpty)
+        #expect(overlay.isShowingStandIn)
+        overlay.draw(atSeconds: 3)
+        #expect(!overlay.isShowingStandIn)
         overlay.stopObserving()
     }
 

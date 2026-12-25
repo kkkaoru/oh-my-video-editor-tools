@@ -12,6 +12,11 @@ enum Chrome {
     /// The user drags the player between these heights; a stored height outside is clamped.
     static let playerHeightRange: ClosedRange<Double> = 180...900
     static let playerHeightStep = 40.0
+    /// The player's width when it sits on the left, dragged by the divider between it and the
+    /// control column (user, 2026-12-19).
+    static let playerWidth: CGFloat = 560
+    static let playerWidthRange: ClosedRange<Double> = 240...900
+    static let playerWidthStep = 40.0
     /// With the clips or export tab open the timeline is at most this tall (its heading and the
     /// excitement chart; the rest scrolls), so the list gets the rest.
     static let clipsTimelineHeight: CGFloat = 123
@@ -21,6 +26,12 @@ enum Chrome {
     /// What the detail must keep below the player: the speaker chips, the timeline, the BGM row,
     /// the tab picker and a usable first row of its panel.
     static let detailReservedHeight: CGFloat = 320
+
+    static func clampedPlayerWidth(_ width: Double) -> Double {
+        width.isFinite
+            ? min(max(width, playerWidthRange.lowerBound), playerWidthRange.upperBound)
+            : Double(playerWidth)
+    }
 
     static func clampedPlayerHeight(_ height: Double) -> Double {
         height.isFinite

@@ -22,7 +22,7 @@ struct VideoBGMControls: View {
     /// One row: the chooser, its stop/resume button and the volume controls to its right
     /// (user, 2026-11-11), wrapping as little as possible.
     var body: some View {
-        HStack(spacing: 8) {
+        WrapHStack(spacing: 8, lineSpacing: 6) {
             Text("BGM")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
@@ -61,8 +61,8 @@ struct VideoBGMControls: View {
                 .help("この動画から分離したBGMを再生し、書き出しにも含めます（ライブラリのBGMを選ぶと、そちらが優先されます）")
                 .accessibilityLabel("分離BGMを再生")
             }
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(!model.controlsAvailable)
     }
 

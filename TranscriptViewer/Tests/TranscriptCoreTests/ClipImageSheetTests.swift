@@ -37,10 +37,19 @@ struct ClipImageSheetTests {
         #expect(captions.previewSlot != nil)
 
         // ViewInspector writes the slider's position in 0...1, so the values below are the
-        // fraction of each slider's own range: 0.2...1.6, then -0.4...0.4 twice.
+        // fraction of each slider's own range: 0.1...2.0, then -0.4...0.4 twice.
         try sheet.inspect().find(viewWithAccessibilityLabel: "大きさ").slider()
-            .setValue((1.5 - 0.2) / 1.4)
-        #expect(model.ranges[0].imageScale == 1.5)
+            .setValue((1.5 - 0.1) / 1.9)
+        #expect(abs((model.ranges[0].imageScale ?? 0) - 1.5) < 0.001)
+        let midWidth = try #require(captions.previewSlot).width
+        try sheet.inspect().find(viewWithAccessibilityLabel: "大きさ").slider().setValue(0)
+        #expect(abs((model.ranges[0].imageScale ?? 0) - 0.1) < 0.001)
+        #expect(try #require(captions.previewSlot).width < midWidth)
+        try sheet.inspect().find(viewWithAccessibilityLabel: "大きさ").slider().setValue(1)
+        #expect(abs((model.ranges[0].imageScale ?? 0) - 2.0) < 0.001)
+        #expect(try #require(captions.previewSlot).width > midWidth)
+        try sheet.inspect().find(viewWithAccessibilityLabel: "大きさ").slider()
+            .setValue((1.5 - 0.1) / 1.9)
         try sheet.inspect().find(viewWithAccessibilityLabel: "左右").slider().setValue(0.625)
         #expect(abs((model.ranges[0].imageOffsetX ?? 0) - 0.1) < 0.001)
         try sheet.inspect().find(viewWithAccessibilityLabel: "上下").slider().setValue(0.375)
@@ -229,7 +238,8 @@ struct ExportHighQualityRunTests {
                 "22373     1 /Users/x/.venv/bin/python -B -m replay.export_upscale build /w/a.json"
             ])
         #expect(
-            ExportHighQuality.orphaned("  12359  900 python -m replay.export_upscale build x").isEmpty)
+            ExportHighQuality.orphaned("  12359  900 python -m replay.export_upscale build x")
+                .isEmpty)
     }
 
     /// The bug the Viewer showed on 2026-11-23 ("高画質化を確かめられません: ... line 1013,
@@ -239,7 +249,8 @@ struct ExportHighQualityRunTests {
         let movie = URL(fileURLWithPath: "/w/a.mp4")
         #expect(ExportHighQuality.staging(for: movie).lastPathComponent == "a.upscaled.mp4")
         #expect(
-            ExportHighQuality.receipt(for: movie).lastPathComponent == "a.upscaled.mp4.upscale.json")
+            ExportHighQuality.receipt(for: movie).lastPathComponent == "a.upscaled.mp4.upscale.json"
+        )
         #expect(
             ExportHighQuality.lastLine(of: "Traceback\n  File x\nFileNotFoundError: no")
                 == "FileNotFoundError: no")

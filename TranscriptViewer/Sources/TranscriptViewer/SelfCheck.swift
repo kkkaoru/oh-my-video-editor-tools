@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import CaptionRender
 import Foundation
+import ImageIO
 import TranscriptCore
 
 /// Where the pinned export bar was last laid out, in screen coordinates: the app's own
@@ -21,6 +22,197 @@ enum LayoutProbe {
 /// guessed. The exit status is 0 only when the whole order played.
 @MainActor
 enum SelfCheck {
+    /// `--self-check-delivery MOVIE`: checks a delivery's group 1 marshmallow asset and export
+    /// windows, and the per-video vertical crop setting/zoom, so a missing sidecar/image or an
+    /// unpresisted crop is detected by a program instead of by eye (user, 2026-12-25).
+    static func deliveryRequest(_ arguments: [String]) -> URL? {
+        guard let flag = arguments.firstIndex(of: "--self-check-delivery"),
+            arguments.indices.contains(flag + 1), !arguments[flag + 1].hasPrefix("--")
+        else { return nil }
+        return URL(fileURLWithPath: arguments[flag + 1])
+    }
+
+    @MainActor
+    static func deliveryCheck(movie: URL) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        var failures = 0
+        func fail(_ message: String) {
+            failures += 1
+            print("self-check-delivery FAIL \(message)")
+        }
+        let groups = LoopClipFiles.savedGroups(of: movie)
+        guard let group = groups.first(where: { $0.name == "1" }) ?? groups.first else {
+            fail("no saved clip group beside \(movie.lastPathComponent)")
+            print("self-check-delivery FAIL failures=\(failures)")
+            return 1
+        }
+        let ranges = group.ranges
+        let wantsMarshmallow = ranges.contains(where: \.showsMarshmallow)
+        let captions = CaptionsModel()
+        captions.open(movie)
+        await captions.loading?.value
+        let rate = captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
+        let intervals = ExportModel.marshmallowIntervals(in: ranges, rate: rate)
+        print(
+            "self-check-delivery group=\(group.name) ranges=\(ranges.count) marshmallow=\(wantsMarshmallow) intervals=\(intervals.count) rate=\(rate)")
+        if wantsMarshmallow && intervals.isEmpty {
+            fail("group \(group.name) asks for marshmallow but has no display interval")
+        }
+        if let firstRange = ranges.first(where: \.showsMarshmallow),
+            (firstRange.marshmallowStartSeconds ?? 0) == 0
+        {
+            let expectedStart = Int((firstRange.start * Double(rate)).rounded())
+            if intervals.first?.startFrame != expectedStart {
+                fail(
+                    "marshmallow start 0 begins at \(intervals.first?.startFrame ?? -1), not the segment's first frame \(expectedStart)")
+            }
+            print(
+                "self-check-delivery first-frame expected=\(expectedStart) actual=\(intervals.first?.startFrame ?? -1)")
+        }
+        if wantsMarshmallow {
+            let sidecarURL = CaptionStandIn.marshmallowSidecarURL(beside: movie)
+            let imageURL = CaptionStandIn.marshmallowURL(beside: movie)
+            let hasSidecar = FileManager.default.fileExists(atPath: sidecarURL.path(percentEncoded: false))
+            let hasImage = FileManager.default.fileExists(atPath: imageURL.path(percentEncoded: false))
+            print(
+                "self-check-delivery marshmallow sidecar=\(hasSidecar) image=\(hasImage)")
+            if !hasSidecar { fail("marshmallow sidecar is missing: \(sidecarURL.lastPathComponent)") }
+            if !hasImage { fail("marshmallow image is missing: \(imageURL.lastPathComponent)") }
+            if let data = try? Data(contentsOf: sidecarURL),
+                let sidecar = try? JSONDecoder().decode(
+                    CaptionStandIn.MarshmallowSidecar.self, from: data)
+            {
+                if sidecar.width <= 0 || sidecar.height <= 0 {
+                    fail("marshmallow sidecar has an invalid canvas")
+                }
+            } else if hasSidecar {
+                fail("marshmallow sidecar is unreadable")
+            }
+            if let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+                CGImageSourceCreateImageAtIndex(source, 0, nil) == nil
+            {
+                fail("marshmallow image is unreadable")
+            }
+            let model = ExportModel()
+            model.captionsModel = captions
+            model.open(movie)
+            model.syncMarshmallow(captions: captions)
+            if captions.marshmallowImage == nil {
+                fail("the Viewer loaded no marshmallow image")
+            }
+            let standIn = model.exportMarshmallowStandIn(
+                captions: captions, ranges: model.ranges, plan: captions.captions?.plan)
+            if standIn == nil {
+                fail("the export built no marshmallow stand-in")
+            } else if let standIn {
+                let expected = intervals.map { ($0.startFrame, $0.endFrame) }
+                let actual = standIn.windows.map { ($0.start, $0.end) }
+                let matches =
+                    actual.count == expected.count
+                    && zip(actual, expected).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
+                if !matches {
+                    fail("export windows \(actual) differ from the group's \(expected)")
+                }
+                print(
+                    "self-check-delivery export windows=\(actual.map { "\($0.0)-\($0.1)" }.joined(separator: ","))")
+            }
+        }
+        if let issue = captions.issue {
+            fail("caption plan issue: \(issue)")
+        }
+        if captions.captions == nil {
+            fail("caption plan did not load for this movie")
+        }
+        if let marshmallowRange = ranges.first(where: \.showsMarshmallow),
+            !marshmallowRange.showsCaptionsInMarshmallow
+        {
+            fail("captions are hidden while the marshmallow card is shown")
+        }
+        if let plan = captions.captions?.plan {
+            if !captions.isShown { fail("captions are toggled off for this movie") }
+            let settings = captions.overlaySettings
+            if !settings.showsCaptions { fail("overlay settings do not show captions") }
+            let title =
+                plan.titles.first(where: { title in
+                    guard let first = intervals.first else { return true }
+                    return title.startFrame < first.endFrame && first.startFrame < title.endFrame
+                }) ?? plan.titles.first
+            if let title {
+                let frame = title.startFrame + max(0, (title.endFrame - title.startFrame) / 2)
+                let overlay = CaptionOverlayView(
+                    frame: NSRect(x: 0, y: 0, width: plan.width, height: plan.height))
+                overlay.apply(settings, player: AVPlayer())
+                overlay.draw(atSeconds: Double(frame) / Double(plan.rate) + 0.001)
+                let drawn = overlay.placed.count
+                overlay.stopObserving()
+                print(
+                    "self-check-delivery captions titles=\(plan.titles.count) drawn=\(drawn) frame=\(frame) shown=\(settings.showsCaptions)")
+                if drawn == 0 {
+                    fail("caption overlay drew no title at frame \(frame)")
+                }
+            } else {
+                fail("caption plan has no titles")
+            }
+        }
+        let savedCrop = LoopClipFiles.savedVerticalCrop(of: movie)
+        let model = ExportModel()
+        model.open(movie)
+        let zoom = model.liveCropZoom()
+        let savedGroups = LoopClipFiles.savedGroups(of: movie)
+        if let savedGroup = savedGroups.first {
+            print(
+                "self-check-delivery groupCrop enabled=\(savedGroup.verticalCropEnabled) zoom=\(savedGroup.cropZoom)")
+            if !savedGroup.verticalCropEnabled {
+                fail("vertical screen crop is disabled for group \(savedGroup.name)")
+            }
+        }
+        if model.verticalCropEnabled {
+            for piece in model.joinPieces {
+                if !piece.verticalCropEnabled {
+                    fail(
+                        "vertical screen crop is disabled for piece \(piece.movie.lastPathComponent)")
+                }
+                guard let frame = await CropSettings.frameSize(of: piece.movie) else {
+                    fail("no frame size for crop piece \(piece.movie.lastPathComponent)")
+                    continue
+                }
+                let facesURL = DeliveryCaptions.sibling(of: piece.movie, CaptionFaces.suffix)
+                let pieceFaces =
+                    (try? Data(contentsOf: facesURL)).flatMap { try? CaptionFaces.decode($0) }
+                let content = await CropContent.bounds(of: piece.movie)?.rect(in: frame)
+                let pieceRate = pieceFaces?.rate ?? captions.captions?.plan.rate ?? 30
+                let cropGroup = ExportGroup(
+                    name: "crop", ranges: piece.ranges, cropEnabled: true,
+                    cropZoom: piece.cropZoom)
+                let track = FaceCrop.verticalTrack(
+                    ranges: piece.ranges, group: cropGroup, frame: frame, faces: pieceFaces,
+                    rate: pieceRate, content: content)
+                let expected = piece.ranges.reduce(0) { sum, range in
+                    let start = Int((range.start * Double(pieceRate)).rounded())
+                    let end = Int((range.end * Double(pieceRate)).rounded())
+                    return sum + max(0, end - start)
+                }
+                let actual = track?.count ?? 0
+                print(
+                    "self-check-delivery crop piece=\(piece.movie.lastPathComponent) linked=\(piece.linked) enabled=\(piece.verticalCropEnabled) frames=\(actual)/\(expected) zoom=\(piece.cropZoom)")
+                if actual != expected {
+                    fail(
+                        "vertical crop track for \(piece.movie.lastPathComponent) has \(actual) frames, expected \(expected)")
+                }
+            }
+        }
+        print(
+            "self-check-delivery verticalCrop saved=\(savedCrop) loaded=\(model.verticalCropEnabled) zoom=\(zoom)")
+        if !savedCrop || !model.verticalCropEnabled {
+            fail("vertical screen crop is not persisted/checked for this video")
+        }
+        if !zoom.isFinite || zoom < 0.1 || zoom > 2.0 {
+            fail("vertical crop magnification is outside 0.1...2.0: \(zoom)")
+        }
+        print("self-check-delivery \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
+        return failures == 0 ? 0 : 1
+    }
+
     /// `--self-check-launch`: the app's own launch path must list the library's movies without
     /// anyone pressing 再読み込み, and must name the folder it scanned when it cannot, so a blank
     /// sidebar is never mistaken for a list that loaded nothing (user, 2026-11-23).
@@ -880,7 +1072,9 @@ enum SelfCheck {
         let job = ExportJob(
             movie: movie, plan: captions.plan,
             ranges: own.map {
-                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+                CaptionExportRange(
+                    start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
+                    showsCaptions: $0.showsCaptions)
             },
             fill: look?.fill(plan: captions.plan), shadow: look?.shadow,
             speakerFills: look?.speakerFills(plan: captions.plan) ?? [:], nameplate: nil,
@@ -910,7 +1104,8 @@ enum SelfCheck {
     /// The movie, group and folder `arguments` ask to group-export-check, if they ask for it.
     static func groupExportMovie(_ arguments: [String])
         -> (movie: URL, group: String, folder: URL, sourceResolution: Bool, inLibrary: Bool,
-            noReplace: Bool, upscale: Bool, noHighQuality: Bool, skipFaceGate: Bool)?
+            noReplace: Bool, upscale: Bool, noHighQuality: Bool, skipFaceGate: Bool,
+            skipSafeZoneGate: Bool)?
     {
         guard let flag = arguments.firstIndex(of: "--self-check-group-export") else { return nil }
         let path = arguments.indices.contains(flag + 1) ? arguments[flag + 1] : ""
@@ -937,7 +1132,9 @@ enum SelfCheck {
             arguments.contains("--no-high-quality"),
             // The plan's own placement can be known wrong already: the run then measures the
             // written file instead of stopping on that report (agent, 2026-12-03).
-            arguments.contains("--skip-face-gate")
+            arguments.contains("--skip-face-gate"),
+            // A caption outside the safe zone must not stop a high-quality re-export check.
+            arguments.contains("--skip-safe-zone-gate")
         )
     }
 
@@ -948,7 +1145,7 @@ enum SelfCheck {
     static func groupExportCheck(
         movie: URL, group: String, folder: URL, sourceResolution: Bool = false,
         inLibrary: Bool = false, noReplace: Bool = false, upscale: Bool = false,
-        noHighQuality: Bool = false, skipFaceGate: Bool = false
+        noHighQuality: Bool = false, skipFaceGate: Bool = false, skipSafeZoneGate: Bool = false
     ) async -> Int32 {
         setvbuf(stdout, nil, _IOLBF, 0)
         let saved = LoopClipFiles.savedGroups(of: movie).filter { $0.name == group }
@@ -1088,9 +1285,12 @@ enum SelfCheck {
                         + " size=\(String(format: "%.1f", miss.size))"
                         + " text=\(miss.text)")
             }
-            guard misses.isEmpty else {
+            guard misses.isEmpty || skipSafeZoneGate else {
                 print("self-check-group-export FAIL a caption leaves the safe zone")
                 return 13
+            }
+            if skipSafeZoneGate, !misses.isEmpty {
+                print("self-check-group-export safe-zone-gate=skipped \(misses.count) frames")
             }
         }
         // `-` writes where the 書き出し button puts a loop clip, so the file measured here is the
@@ -1180,6 +1380,11 @@ enum SelfCheck {
         // The picture the 720p file was made from is the high-quality pass's, not the source's: a write that
         // never reached that edge is the bug this check names (user, 2026-11-30).
         if model.highQuality, BGMLibraryModel.checkout != nil {
+            guard model.highQualityApplied else {
+                print(
+                    "self-check-group-export FAIL high-quality pass was not applied: \(model.status ?? "no status")")
+                return 8
+            }
             guard let edge = model.qualityEdge, edge >= ExportHighQuality.shortEdge else {
                 print(
                     "self-check-group-export FAIL the \(asked)p file was made from \(model.qualityEdge.map(String.init) ?? "none")p, not the high-quality pass's \(ExportHighQuality.shortEdge)p"
@@ -2022,6 +2227,20 @@ enum SelfCheck {
         } catch {
             print("self-check-caption-all FAIL the captions cannot be drawn: \(error)")
             return 4
+        }
+        // A title the placement shrank carries the plan's style at its smaller face; drawn in a
+        // preset every title must keep the preset's colours (user, 2026-12-20, 1:10:00.247).
+        if let preset, settings.fill == nil {
+            let want = preset.colours
+            let off = overlay.titles.filter {
+                let drawn = $0.style ?? settings.style
+                return drawn?.gradientTop != want.top || drawn?.gradientBottom != want.bottom
+            }
+            report(
+                "titleStyle", off.isEmpty,
+                "own=\(overlay.titles.filter { $0.style != nil }.count) off=\(off.count)"
+                    + (off.first.map { " first=\"\($0.text)\" \($0.style?.gradientTop ?? "nil")" }
+                        ?? ""))
         }
         let rate = Double(max(drawnPlan.rate, 1))
         var blank: [String] = []

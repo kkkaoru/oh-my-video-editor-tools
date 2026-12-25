@@ -21,6 +21,14 @@ enum ExportJoin {
         var bgmFade: Double = ExportGroup.defaultBGMFade
         /// The group's waveform placements whose source second falls in this piece's ranges.
         var sounds: [GroupSound] = []
+        /// The group's vertical-crop magnification (ranges may override it).
+        var cropZoom: Double = 1.0
+        /// Whether this piece's group enables the vertical screen crop.
+        var verticalCropEnabled: Bool = true
+        /// Whether this piece came from a linked group rather than the open group.
+        var linked: Bool = false
+        /// The effect this piece draws (rendered during join from the previous rendered frame).
+        var effect: ClipEffect? = nil
 
         var seconds: Double { ranges.reduce(0) { $0 + $1.duration } }
     }
@@ -42,13 +50,21 @@ enum ExportJoin {
         linkedFade: (URL, String) -> Double = { ExportJoin.savedBGMFade(movie: $0, group: $1) },
         linkedSounds: (URL, String) -> [GroupSound] = {
             ExportJoin.savedSounds(movie: $0, group: $1)
-        }
+        },
+        linkedCropZoom: (URL, String) -> Double = {
+            ExportJoin.savedCropZoom(movie: $0, group: $1)
+        },
+        linkedVerticalCrop: (URL, String) -> Bool = {
+            ExportJoin.savedVerticalCrop(movie: $0, group: $1)
+        },
+        effectClip: (ClipEffect) -> (url: URL, seconds: Double)? = { _ in nil }
     ) -> [Piece] {
         var result: [Piece] = []
         func add(
             _ pieceMovie: URL, _ ranges: [ExportRange], _ transition: GroupTransition?,
             _ fade: Double, _ anchor: ImageAnchor, _ bgm: GroupBGM, _ bgmFade: Double,
-            _ sounds: [GroupSound]
+            _ sounds: [GroupSound], cropZoom: Double = 1.0, verticalCropEnabled: Bool = true,
+            linked: Bool = false
         ) {
             guard !ranges.isEmpty else { return }
             let covered = sounds.filter { sound in
@@ -58,7 +74,9 @@ enum ExportJoin {
                 Piece(
                     movie: pieceMovie, ranges: ranges,
                     transition: result.isEmpty ? nil : transition, fadeSeconds: fade,
-                    imageAnchor: anchor, bgm: bgm, bgmFade: bgmFade, sounds: covered))
+                    imageAnchor: anchor, bgm: bgm, bgmFade: bgmFade, sounds: covered,
+                    cropZoom: cropZoom, verticalCropEnabled: verticalCropEnabled,
+                    linked: linked))
         }
         for group in groups {
             for item in group.items {
@@ -67,7 +85,8 @@ enum ExportJoin {
                     add(
                         movie, [range], range.transition(group: group.transition),
                         range.fadeSeconds(group: group.fadeSeconds), group.imageAnchor,
-                        group.bgm, group.bgmFadeSeconds, group.sounds)
+                        group.bgm, group.bgmFadeSeconds, group.sounds, cropZoom: group.cropZoom,
+                        verticalCropEnabled: group.verticalCropEnabled)
                 case .link(let link):
                     guard let linked = linkedRanges(link.movie, link.group), !linked.isEmpty else {
                         continue
@@ -78,13 +97,23 @@ enum ExportJoin {
                         link.movie, linked, link.transition(group: group.transition),
                         link.fadeSeconds(group: group.fadeSeconds), group.imageAnchor,
                         linkedBGM(link.movie, link.group), linkedFade(link.movie, link.group),
-                        linkedSounds(link.movie, link.group))
+                        linkedSounds(link.movie, link.group),
+                        cropZoom: linkedCropZoom(link.movie, link.group),
+                        verticalCropEnabled: linkedVerticalCrop(link.movie, link.group),
+                        linked: true)
                 case .movie(let inserted):
                     guard inserted.duration > 0 else { continue }
                     add(
                         inserted.url, [ExportRange(start: 0, end: inserted.duration)],
                         group.transition, group.fadeSeconds, group.imageAnchor, group.bgm,
                         group.bgmFadeSeconds, [])
+                case .effect(let effect):
+                    guard let clip = effectClip(effect), clip.seconds > 0 else { continue }
+                    add(
+                        clip.url, [ExportRange(start: 0, end: clip.seconds)],
+                        group.transition, group.fadeSeconds, group.imageAnchor, group.bgm,
+                        group.bgmFadeSeconds, [], verticalCropEnabled: false)
+                    if !result.isEmpty { result[result.count - 1].effect = effect }
                 }
             }
         }
@@ -109,6 +138,14 @@ enum ExportJoin {
     /// Another movie's saved group's waveform placements.
     static func savedSounds(movie: URL, group: String) -> [GroupSound] {
         LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.sounds ?? []
+    }
+
+    static func savedCropZoom(movie: URL, group: String) -> Double {
+        LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.cropZoom ?? 1.0
+    }
+
+    static func savedVerticalCrop(movie: URL, group: String) -> Bool {
+        LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.verticalCropEnabled ?? true
     }
 
     /// Whether the pieces need the joining pass: another movie, or any effect but a cut.

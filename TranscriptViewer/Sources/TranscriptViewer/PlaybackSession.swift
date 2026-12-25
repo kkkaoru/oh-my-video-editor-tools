@@ -55,9 +55,31 @@ final class PlaybackSession {
     var selectedVideoID: URL? {
         didSet {
             guard selectedVideoID != oldValue, let selectedVideoID else { return }
+            if !selectedVideoIDs.contains(selectedVideoID) {
+                selectedVideoIDs = [selectedVideoID]
+            }
             positionDefaults?.set(
                 PlaybackResume.key(for: selectedVideoID), forKey: Self.lastVideoKey)
         }
+    }
+    /// Every row the sidebar has selected: Shift-click selects a range and Command-click adds or
+    /// removes one row, so a preset can be applied to several videos at once (user, 2026-12-23).
+    var selectedVideoIDs: Set<URL> = [] {
+        didSet {
+            guard selectedVideoIDs != oldValue else { return }
+            // Keep the open movie while it is still selected; a range starting elsewhere opens
+            // its first selected row.
+            if let current = selectedVideoID, selectedVideoIDs.contains(current) { return }
+            selectedVideoID =
+                listedOrder.first { selectedVideoIDs.contains($0) } ?? selectedVideoIDs.first
+        }
+    }
+
+    /// The selected videos in sidebar order; the open movie alone when only it is selected.
+    var selectedMovieURLs: [URL] {
+        let ordered = listedOrder.filter { selectedVideoIDs.contains($0) }
+        let rest = selectedVideoIDs.subtracting(ordered)
+        return ordered + rest.sorted { $0.path < $1.path }
     }
     private(set) var utterances: [TranscriptCue] = []
     /// The open movie's cues as the Viewer lists them and the export merges from: its own
@@ -99,6 +121,8 @@ final class PlaybackSession {
     /// The joined order the export panel's 順に再生 plays: this movie's ranges and the movies
     /// its saved groups link to, in the order the join export writes (user, 2026-11-19).
     private(set) var joinPlaying: (movie: URL, ranges: [ClipRange], piece: Int)?
+    /// The effect currently previewing in the player, for its row's play/stop button.
+    private(set) var playingEffectID: UUID?
     private var joinCursor: ClipCursor?
     /// Which range of the joined piece is playing; the app's own self-check reads it.
     var joinRangeIndex: Int? { joinCursor?.index }
@@ -106,6 +130,8 @@ final class PlaybackSession {
     /// The placed sounds and a group's own bed, played with the picture (user, 2026-11-29).
     private let sePlayback = SEPlayback()
     private var joinIndex = 0
+    /// Whether the current single-effect preview loops until stopped.
+    private var joinRepeatsEffect = false
     /// Whether the joined order starts each piece's BGM over, as only 順に再生 asks for.
     private var joinRestartsBGM = false
     private var joinBGMStarted = false
@@ -136,6 +162,7 @@ final class PlaybackSession {
     let channels: ChannelsModel
     let captions: CaptionsModel
     let export: ExportModel
+    let audioCorrection: AudioCorrectionModel
     var playbackSpeed = PlaybackSpeed.normal {
         didSet {
             player.defaultRate = playbackSpeed.rawValue
@@ -151,6 +178,22 @@ final class PlaybackSession {
     private var openedVideoID: URL?
     /// The stack being built for the opened movie; a newer open cancels it.
     private var layerSwap: Task<Void, Never>?
+    /// The face-anchored playback crop: the player item's video composition reads this track,
+    /// so only the footage zooms and the player stays whole (user, 2026-12-23).
+    @ObservationIgnored private let cropPlaybackState = CropPlaybackState()
+    @ObservationIgnored private var liveCropTask: Task<Void, Never>?
+    @ObservationIgnored private var liveCropCenter: (x: Double, y: Double)?
+    @ObservationIgnored private var liveTrackingSamples = 0
+    @ObservationIgnored private var liveTrackingSlow = 0
+    @ObservationIgnored private var liveTrackingFailures = 0
+    /// A visible warning when live tracking is too slow or cannot find the character.
+    var liveTrackingNotice: String?
+    @ObservationIgnored private var cropComposition: AVVideoComposition?
+    @ObservationIgnored private weak var cropCompositionItem: AVPlayerItem?
+    @ObservationIgnored private var cropCompositionSize: CGSize?
+    @ObservationIgnored private var cropCompositionInstalled = false
+    /// Counts paused redraw seeks made after a crop change, for the self-check.
+    @ObservationIgnored private(set) var pausedCropRedraws = 0
     /// The movie whose BGM is open, so a join piece of another movie does not reopen it.
     private var bgmMovie: URL?
     /// The movie the player has loaded; a join piece of another movie opens it here while the
@@ -252,6 +295,7 @@ final class PlaybackSession {
         channels: ChannelsModel = ChannelsModel(api: nil, originals: nil),
         captions: CaptionsModel = CaptionsModel(),
         export: ExportModel = ExportModel(),
+        audioCorrection: AudioCorrectionModel? = nil,
         launchArguments: [String] = [],
         positionDefaults: UserDefaults? = nil,
         workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
@@ -278,12 +322,16 @@ final class PlaybackSession {
         self.channels = channels
         self.captions = captions
         self.export = export
+        self.export.captionsModel = self.captions
+        self.audioCorrection = audioCorrection ?? AudioCorrectionModel(defaults: nil)
         self.launchArguments = launchArguments
         self.positionDefaults = positionDefaults
         positions = positionDefaults.map(Self.savedPositions) ?? [:]
         originalShown = Set(positionDefaults?.stringArray(forKey: Self.originalsKey) ?? [])
         self.isMountPoint = isMountPoint
         self.videoBGM.follow(player)
+        self.export.audioCorrectionModel = self.audioCorrection
+        self.audioCorrection.onChange = { [weak self] in self?.refreshAudioCorrection() }
         observe(workspace: workspace, application: application)
     }
 
@@ -483,6 +531,7 @@ final class PlaybackSession {
             !launchArguments.contains(where: {
                 $0.hasPrefix("--self-check")
                     && $0 != "--self-check-launch" && $0 != "--self-check-responsive"
+                    && $0 != "--self-check-applied"
             })
         else { return }
         do {
@@ -893,7 +942,10 @@ final class PlaybackSession {
             video.isOriginalOnly && DeliveryCaptions.stamp(movie: video.movieURL) == nil
                 ? nil : video.movieURL)
         // The export panel keeps the selected movie's groups while a join plays other footage.
-        if playing == nil { export.open(video.movieURL) }
+        if playing == nil {
+            export.open(video.movieURL)
+            export.syncMarshmallow(captions: captions)
+        }
         // An explicit start (search hit, join piece) wins over the saved position. Both are
         // applied once the item is ready: a seek issued before that is dropped.
         loadedDuration = nil
@@ -929,6 +981,10 @@ final class PlaybackSession {
                 self?.showsError = true
                 return
             }
+            let configuration =
+                self?.audioCorrection.playbackConfiguration
+                ?? AudioCorrectionConfiguration(isEnabled: false)
+            await AudioCorrectionTap.apply(to: item, configuration: configuration)
             await self?.resume(asset, movie: video.id, mapped: mapped)
             // An item applies its default (forced) subtitle option when it becomes ready, so the
             // deselect has to follow that; done before it, the track comes back on (2026-11-19).
@@ -949,6 +1005,7 @@ final class PlaybackSession {
         }
         player.automaticallyWaitsToMinimizeStalling = true
         player.replaceCurrentItem(with: item)
+        Task { @MainActor [weak self] in await self?.refreshPlaybackCrop() }
         applyAdvance()
         // A separated delivery plays its layers stacked once they are composed; until then the
         // flat copy plays, and it is the same picture.
@@ -977,6 +1034,18 @@ final class PlaybackSession {
         }
     }
 
+    /// Installs (or clears) the real-time voice correction on an item before it starts playing.
+    private func applyAudioCorrection(to item: AVPlayerItem) {
+        let configuration = audioCorrection.playbackConfiguration
+        Task { await AudioCorrectionTap.apply(to: item, configuration: configuration) }
+    }
+
+    /// Re-applies the correction after the user flips the toggle, without reopening the movie.
+    func refreshAudioCorrection() {
+        guard let item = player.currentItem else { return }
+        applyAudioCorrection(to: item)
+    }
+
     /// Replace the playing copy with its separated layers, at the same position, once composed.
     private func stackLayers(of movie: URL, identity: URL) {
         layerSwap?.cancel()
@@ -986,10 +1055,212 @@ final class PlaybackSession {
             guard !Task.isCancelled, let self, self.openedVideoID == identity else { return }
             let now = self.player.currentTime()
             let playing = self.player.timeControlStatus == .playing
+            self.applyAudioCorrection(to: stacked)
             await stacked.seek(to: now, toleranceBefore: .zero, toleranceAfter: .zero)
             self.player.replaceCurrentItem(with: stacked)
+            await self.refreshPlaybackCrop()
             if playing { self.player.play() }
         }
+    }
+
+    /// Turns the Viewer's live portrait crop on or off and rebuilds playback immediately.
+    func setLiveCropEnabled(_ enabled: Bool) {
+        export.liveCropEnabled = enabled
+        Task { await refreshPlaybackCrop() }
+    }
+
+    /// Rebuilds the video composition that crops the original footage to the selected group's
+    /// face track or the live Vision character detection. The player view itself is not scaled.
+    func refreshPlaybackCrop() async {
+        guard let item = player.currentItem, let asset = item.asset as? AVURLAsset else { return }
+        let track = export.playbackCropTrack()
+        let hasFaceTrack =
+            export.faces?.samples.contains { sample in
+                let boxes = sample.boxes ?? [sample.box].compactMap { $0 }
+                return !boxes.isEmpty
+            } ?? false
+        // The delivery's YOLO avatar-face track recognizes anime and side-by-side characters;
+        // Vision live tracking is only the fallback when no face track exists yet.
+        let live = export.liveCropEnabled && !hasFaceTrack
+        if track != nil || live {
+            cropPlaybackState.update(track: track, rate: export.faces?.rate ?? 30)
+            if !live { cropPlaybackState.setLive(nil) }
+            let expectedSize = export.frameSize.map { frame -> CGSize in
+                if export.verticalCropEnabled {
+                    let units = max(1, min(frame.width / 18, frame.height / 32))
+                    return CGSize(width: units * 18, height: units * 32)
+                }
+                return CGSize(width: frame.width, height: frame.height)
+            }
+            if cropComposition == nil || cropCompositionItem !== item
+                || cropCompositionSize != expectedSize
+            {
+                guard let video = try? await asset.loadTracks(withMediaType: .video).first,
+                    let size = try? await video.load(.naturalSize),
+                    let transform = try? await video.load(.preferredTransform),
+                    let duration = try? await asset.load(.duration),
+                    let rate = try? await video.load(.nominalFrameRate)
+                else { return }
+                guard !Task.isCancelled, player.currentItem === item else { return }
+                let upright = size.applying(transform)
+                let sourceW = abs(upright.width).rounded()
+                let sourceH = abs(upright.height).rounded()
+                let renderSize: CGSize
+                if export.verticalCropEnabled {
+                    let units = max(1, min(Int(sourceW) / 18, Int(sourceH) / 32))
+                    renderSize = CGSize(width: units * 18, height: units * 32)
+                } else {
+                    renderSize = CGSize(width: sourceW, height: sourceH)
+                }
+                let fps = max(1.0, Double(rate))
+                let composition = CropPlayback.composition(
+                    duration: duration, renderSize: renderSize,
+                    frameDuration: CMTime(
+                        value: 1, timescale: CMTimeScale(fps.rounded())),
+                    trackID: video.trackID, state: cropPlaybackState)
+                cropComposition = composition
+                cropCompositionItem = item
+                cropCompositionSize = renderSize
+                // Never replace a layered delivery's own composition with the crop one.
+                if item.videoComposition == nil || cropCompositionInstalled {
+                    item.videoComposition = composition
+                    cropCompositionInstalled = true
+                } else {
+                    cropCompositionInstalled = false
+                }
+            }
+            if live { startLiveCropTracking() } else { stopLiveCropTracking() }
+            // A paused AVPlayer does not re-render its video composition by itself: seek to the
+            // same time so a changed crop scale shows immediately while paused.
+            if player.timeControlStatus != .playing, player.currentItem != nil {
+                let time = player.currentTime()
+                if time.isNumeric, time.seconds.isFinite, time.seconds >= 0 {
+                    await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+                    pausedCropRedraws += 1
+                }
+            }
+        } else {
+            stopLiveCropTracking()
+            cropPlaybackState.setLive(nil)
+            cropPlaybackState.update(track: nil, rate: 30)
+            if cropCompositionInstalled, let item = cropCompositionItem {
+                item.videoComposition = nil
+            }
+            cropComposition = nil
+            cropCompositionItem = nil
+            cropCompositionSize = nil
+            cropCompositionInstalled = false
+        }
+    }
+
+    private func stopLiveCropTracking() {
+        liveCropTask?.cancel()
+        liveCropTask = nil
+        liveCropCenter = nil
+        liveTrackingSamples = 0
+        liveTrackingSlow = 0
+        liveTrackingFailures = 0
+        liveTrackingNotice = nil
+    }
+
+    /// Tracking health for the self-check: samples, samples slower than the frame cadence,
+    /// and consecutive failures. A slow tracker is what made the whole picture stutter.
+    func liveTrackingHealth() -> (samples: Int, slow: Int, failures: Int) {
+        (liveTrackingSamples, liveTrackingSlow, liveTrackingFailures)
+    }
+
+    /// Samples the playing frame with Vision and feeds the smoothed crop window to the compositor.
+    /// The window moves over 0.45 s between samples instead of jumping, and detection pauses
+    /// while playback is paused so it cannot compete with the player for CPU.
+    private func startLiveCropTracking() {
+        stopLiveCropTracking()
+        guard export.liveCropEnabled, let movie = openedVideoID,
+            let frameSize = export.frameSize
+        else { return }
+        let zoom = export.liveCropZoom()
+        let frame = (frameSize.width, frameSize.height)
+        let content = export.contentRect
+        let defaultCenter =
+            content.map { (Double($0.midX), Double($0.midY)) }
+            ?? (Double(frameSize.width) / 2, Double(frameSize.height) / 2)
+        if let initial = FaceCrop.verticalWindow(
+            zoom: zoom, center: defaultCenter, frame: frame, content: content)
+        {
+            cropPlaybackState.setLive(initial, at: player.currentTime().seconds, duration: 0)
+        }
+        liveCropTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.export.liveCropEnabled,
+                    let item = self.player.currentItem
+                else { return }
+                if self.player.timeControlStatus != .playing {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    continue
+                }
+                let seconds = self.player.currentTime().seconds
+                guard seconds.isFinite, seconds >= 0 else {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    continue
+                }
+                let started = CFAbsoluteTimeGetCurrent()
+                let near = self.liveCropCenter.map {
+                    (x: $0.x / Double(frameSize.width), y: $0.y / Double(frameSize.height))
+                }
+                let normalized = await LiveCharacterCrop.faceCenter(
+                    url: movie, seconds: seconds, near: near)
+                let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
+                guard !Task.isCancelled, self.player.currentItem === item else { return }
+                self.liveTrackingSamples += 1
+                if elapsed > 350 {
+                    self.liveTrackingSlow += 1
+                } else {
+                    self.liveTrackingSlow = max(0, self.liveTrackingSlow - 1)
+                }
+                if let normalized {
+                    self.liveTrackingFailures = 0
+                    let target = (
+                        x: normalized.x * Double(frameSize.width),
+                        y: normalized.y * Double(frameSize.height)
+                    )
+                    if let previous = self.liveCropCenter {
+                        self.liveCropCenter = (
+                            previous.x + (target.x - previous.x) * 0.25,
+                            previous.y + (target.y - previous.y) * 0.25
+                        )
+                    } else {
+                        self.liveCropCenter = target
+                    }
+                    if let center = self.liveCropCenter,
+                        let window = FaceCrop.verticalWindow(
+                            zoom: zoom, center: center, frame: frame,
+                            content: self.export.contentRect)
+                    {
+                        self.cropPlaybackState.setLive(window, at: seconds, duration: 0.45)
+                    }
+                    self.liveTrackingNotice =
+                        self.liveTrackingSlow >= 3 ? "キャラクター追跡が遅延しています" : nil
+                } else {
+                    self.liveTrackingFailures += 1
+                    if self.liveTrackingFailures >= 3 {
+                        self.liveTrackingNotice = "キャラクターを認識できません"
+                    }
+                    if self.liveCropCenter == nil,
+                        let window = FaceCrop.verticalWindow(
+                            zoom: zoom, center: defaultCenter, frame: frame,
+                            content: self.export.contentRect)
+                    {
+                        self.cropPlaybackState.setLive(window, at: seconds, duration: 0.45)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+        }
+    }
+
+    /// The pixel formats the crop compositor last received and produced; the self-check reads
+    /// this to prove a planar source is never fed to the packed BGRA scaler (user, 2026-12-24).
+    func playbackCropFormats() -> (source: OSType?, output: OSType?) {
+        cropPlaybackState.formats()
     }
 
     /// Opens the movie paused at its mapped or saved position once its duration is known, unless
@@ -1165,8 +1436,16 @@ final class PlaybackSession {
     /// Plays `pieces` in order, switching the opened movie at each boundary: the export's own
     /// order. `restartBGM` starts the BGM from its beginning once, at the order's start; the
     /// whole order then plays over that one track, which only the panel's 順に再生 asks for.
-    func playJoin(_ pieces: [ExportJoin.Piece], restartBGM: Bool = false) {
+    func playJoin(
+        _ pieces: [ExportJoin.Piece], restartBGM: Bool = false, repeatEffect: Bool = false
+    ) {
+        if joinPlaying != nil || joinCursor != nil {
+            player.pause()
+            endJoin(restoreSelected: false)
+        }
         joinRestartsBGM = restartBGM
+        joinRepeatsEffect = repeatEffect
+        playingEffectID = nil
         joinBGMStarted = false
         joinPieces = pieces.filter { !$0.ranges.isEmpty }
         joinIndex = 0
@@ -1177,6 +1456,19 @@ final class PlaybackSession {
             return
         }
         startJoinPiece()
+    }
+
+    /// Plays one rendered effect piece repeatedly until stopped; the opened movie stays paused.
+    func playEffect(_ piece: ExportJoin.Piece) {
+        guard piece.effect != nil else { return }
+        playJoin([piece], restartBGM: false, repeatEffect: true)
+    }
+
+    /// Stops an effect preview and restores the opened movie paused, without carrying playback over.
+    func stopEffectPlayback() {
+        guard joinPlaying != nil || joinCursor != nil else { return }
+        player.pause()
+        endJoin()
     }
 
     /// The sounds the order carries, scheduled on the audio clock so a section's placement is
@@ -1212,17 +1504,35 @@ final class PlaybackSession {
         joinPieces = []
         joinIndex = 0
         joinPlaying = nil
+        playingEffectID = nil
+        joinRepeatsEffect = false
         joinRestartsBGM = false
         joinBGMStarted = false
         pendingJoinPlay = false
+        player.actionAtItemEnd = .pause
         clearFade()
         videoBGM.endSequence()
+        videoBGM.pausePlayback()
         // The panels stay on the selected movie, and so must the player: left on the last piece's
         // movie, the next playback clips that other movie to this delivery's ranges, so it never
         // plays in full (user, 2026-11-24).
         if restoreSelected, let selected = selectedVideo, openedVideoID != selected.id {
             openSelection(startingAt: nil)
+        } else if restoreSelected {
+            export.syncMarshmallow(captions: captions)
         }
+        videoBGM.pausePlayback()
+    }
+
+    /// A join piece uses its own group's/segment's marshmallow windows and the piece movie's
+    /// own image/layout; leaving the join restores the selected group's windows.
+    private func syncJoinMarshmallow() {
+        guard joinPlaying != nil, joinPieces.indices.contains(joinIndex) else { return }
+        let piece = joinPieces[joinIndex]
+        let rate = captions.captions?.plan.rate ?? captions.marshmallowSidecar?.rate ?? 30
+        captions.syncMarshmallow(
+            enabled: piece.ranges.contains(where: \.showsMarshmallow),
+            intervals: ExportModel.marshmallowIntervals(in: piece.ranges, rate: rate))
     }
 
     private func startJoinPiece() {
@@ -1232,6 +1542,7 @@ final class PlaybackSession {
             return
         }
         let piece = joinPieces[joinIndex]
+        playingEffectID = nil
         let ranges = piece.ranges.map { ClipRange(start: $0.start, end: $0.end) }
         guard let first = ranges.first else {
             joinIndex += 1
@@ -1259,7 +1570,27 @@ final class PlaybackSession {
             }
             joinSwitching = false
             joinCursor = ClipCursor(clip: clip)
+            syncJoinMarshmallow()
             pendingJoinPlay = true
+            player.play()
+            startBGMFor()
+            return
+        }
+        // An effect is its own rendered clip, not one of the opened movies: play its file
+        // directly so its picture and SE are seen and heard in 順に再生 too.
+        if piece.effect != nil {
+            clearFade()
+            joinPlaying = (piece.movie, ranges, joinIndex)
+            playingEffectID = piece.effect?.id
+            openedVideoID = nil
+            player.replaceCurrentItem(with: AVPlayerItem(url: piece.movie))
+            player.actionAtItemEnd = joinRepeatsEffect ? .none : .pause
+            player.isMuted = false
+            clips.stop()
+            seekCore(to: first.start)
+            joinCursor = ClipCursor(
+                clip: clip, repeatMode: joinRepeatsEffect ? .range : .next)
+            syncJoinMarshmallow()
             player.play()
             startBGMFor()
             return
@@ -1273,6 +1604,7 @@ final class PlaybackSession {
         clips.stop()
         seekCore(to: first.start)
         joinCursor = ClipCursor(clip: clip)
+        syncJoinMarshmallow()
         player.play()
         startBGMFor()
     }
@@ -1307,6 +1639,7 @@ final class PlaybackSession {
         case .jump(let start):
             joinCursor = cursor
             jump(to: start)
+            if joinRepeatsEffect, joinPlaying != nil { player.play() }
         case .finish:
             joinCursor = nil
             joinIndex += 1
@@ -1400,6 +1733,17 @@ final class PlaybackSession {
         return export.groups[export.selectedGroupIndex].speakerMuted(at: seconds)
     }
 
+    /// Whether the cut section under the playhead draws captions (user, 2026-12-18).
+    private func sectionShowsCaptions(at seconds: Double) -> Bool {
+        if joinPlaying != nil {
+            return ExportGroup.showsCaptions(
+                ranges: joinPieces.indices.contains(joinIndex) ? joinPieces[joinIndex].ranges : [],
+                at: seconds)
+        }
+        guard export.groups.indices.contains(export.selectedGroupIndex) else { return true }
+        return export.groups[export.selectedGroupIndex].showsCaptions(at: seconds)
+    }
+
     func updateCue(at seconds: Double) {
         if staleAfterJump > 0 {
             if let from = jumpFrom, abs(seconds - from) <= 1 {
@@ -1415,6 +1759,10 @@ final class PlaybackSession {
         videoBGM.update(at: seconds)
         let speakerOff = speakerMuted(at: seconds)
         if player.isMuted != speakerOff { player.isMuted = speakerOff }
+        let captionsOn = sectionShowsCaptions(at: seconds)
+        if captions.sectionShowsCaptions != captionsOn {
+            captions.sectionShowsCaptions = captionsOn
+        }
         if joinCursor != nil {
             advanceJoin(at: seconds)
         } else {

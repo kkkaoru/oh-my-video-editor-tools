@@ -99,6 +99,7 @@ struct PlayerSurface: NSViewRepresentable {
         native.setAccessibilityLabel("動画プレーヤー")
         if let content = native.contentOverlayView {
             context.coordinator.captionOverlay.frame = content.bounds
+            context.coordinator.captionOverlay.autoresizingMask = [.width, .height]
             content.addSubview(context.coordinator.captionOverlay)
         }
         // The crop window is dragged on the player itself: the overlay sits above the picture and
@@ -287,6 +288,12 @@ struct PendingIntakeRow: View {
     }
 }
 
+/// Where the detail area puts the player (user, 2026-12-18).
+enum PlayerSide: String {
+    case top
+    case left
+}
+
 struct TranscriptRootView: View {
     @Bindable var session: PlaybackSession
     /// The 動画 window's queue status, so a listed video shows the progress the runner reports.
@@ -300,6 +307,10 @@ struct TranscriptRootView: View {
     }
     /// The player's height, dragged by the user and kept across launches.
     @AppStorage("TranscriptViewer.playerHeight") var playerHeight = Double(Chrome.playerHeight)
+    /// The player's width when it sits on the left, dragged by the user and kept across launches.
+    @AppStorage("TranscriptViewer.playerWidth") var playerWidth = Double(Chrome.playerWidth)
+    /// Whether the player sits above the rows or to their left (user, 2026-12-18).
+    @AppStorage("TranscriptViewer.playerSide") var playerSide = PlayerSide.top
     /// The video list's order, kept across launches.
     @AppStorage("TranscriptViewer.videoOrder") var videoOrder = VideoOrder.Key.broadcast
     /// The live captures sheet: registering a stream and watching its chunks arrive.
@@ -336,7 +347,7 @@ struct TranscriptRootView: View {
                         + (count > 1 ? "　\(index + 1)/\(count)" : "")
                 )
                 .font(.system(size: 22))
-                .lineLimit(1)
+                .lineLimit(2)
                 .minimumScaleFactor(0.7)
                 // The date keeps its room; only the toggle yields (user, 2026-12-05).
                 .layoutPriority(1)
@@ -359,6 +370,7 @@ struct TranscriptRootView: View {
                             Text(expandedChunks.contains(key) ? "閉じる" : "\(count)本")
                         }
                         .font(.system(size: 12))
+                        .fixedSize(horizontal: true, vertical: false)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -442,7 +454,7 @@ struct TranscriptRootView: View {
             VStack(spacing: 0) {
                 // The second row under フォルダを開く / 再読み込み / 検索: what to browse and fetch
                 // (user, 2026-11-18).
-                HStack(spacing: 8) {
+                WrapHStack(spacing: 4, lineSpacing: 4) {
                     Button("動画") { openWindow(id: VideoIntakeView.windowID) }
                         .accessibilityLabel("動画の取り込みを開く")
                         .accessibilityHint("TikTok と YouTube から動画を取り込み、処理の進行を操作します")
@@ -450,9 +462,8 @@ struct TranscriptRootView: View {
                         .accessibilityLabel("BGMライブラリを開く")
                         .accessibilityHint("保存したBGMを検索して再生します")
                     // The per-video sound effects, beside BGM and ジングル: the details panel has no
-                    // room for that surface (user, 2026-12-01). The title stays one short word
-                    // because this row truncates anything longer to an ellipsis.
-                    Button("効果音") { session.showAudioWindow() }
+                    // room for that surface (user, 2026-12-01). Labels wrap instead of truncating.
+                    Button("SE") { session.showAudioWindow() }
                         .accessibilityLabel("効果音ウィンドウを開く")
                         .accessibilityHint("開いている動画のBGMと効果音を編集します")
                         .disabled(session.selectedVideo == nil)
@@ -462,18 +473,22 @@ struct TranscriptRootView: View {
                     Button("字幕") { openWindow(id: SubtitleLibraryView.windowID) }
                         .accessibilityLabel("字幕プリセットを開く")
                         .accessibilityHint("登録済みの字幕スタイルと配色を選び、開いている動画に適用します")
+                    Button("エフェクト") { openWindow(id: EffectLibraryView.windowID) }
+                        .accessibilityLabel("エフェクトライブラリを開く")
+                        .accessibilityHint("登録済みのエフェクトを一覧・管理し、切り抜きグループへ挿入します")
                     // The running build, in one window a person can read and copy; an agent reads
                     // the same line with `TranscriptViewer --build-id` (user, 2026-11-30).
                     Button("ビルド") { openWindow(id: BuildInfoView.windowID) }
                         .accessibilityLabel("ビルド情報を開く")
                         .accessibilityHint("実行中のビルドID・ビルド時刻・コミットを表示します")
-                    Spacer(minLength: 0)
                 }
-                .frame(minHeight: Chrome.hit)
+                .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
                 VideoOrderControls(key: $videoOrder, newestFirst: $videoNewestFirst)
-                List(selection: $session.selectedVideoID) {
+                // A set selection lets Shift-click pick a range and Command-click add rows
+                // (user, 2026-12-23); the detail still shows `session.selectedVideo`.
+                List(selection: $session.selectedVideoIDs) {
                     ForEach(listedSources, id: \.video.id) { source in
                         Section {
                             // One row per URL, with its chunks nested and closed by default: the
@@ -635,167 +650,45 @@ struct TranscriptRootView: View {
                     // window too short for the whole panel pushed the 書き出し button out of sight
                     // before (user, 2026-11-21).
                     VStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            // Pinned above everything that scrolls, so the video stays in sight while a
-                            // clip, the summary or the transcript is browsed.
-                            PlayerSurface(
-                                player: session.player, selectedMovie: video.movieURL,
-                                captions: session.captions.overlaySettings,
-                                reportCaptionIssue: session.captions.report,
-                                crop: session.export.showsCropEditor ? nil : session.export.crop,
-                                cropFrame: session.export.frameSize,
-                                editingCrop: session.export.showsCropEditor,
-                                moveCrop: { session.export.setCrop($0) },
-                                fade: session.joinFade,
-                                fadePlayer: session.fadePlayer
-                            )
-                            .accessibilityLabel("動画プレーヤー \(video.title)")
-                            .frame(maxWidth: .infinity)
-                            // The dragged height, so the divider resizes it; a short window clips it
-                            // rather than taking the divider's drag away (user, 2026-11-17).
-                            .frame(
-                                height: playerHeight(
-                                    fitting: proxy.size.height - pinnedFooterHeight)
-                            )
-                            .layoutPriority(1)
-                            .clipped()
-                            .overlay(alignment: .topTrailing) {
-                                if showsSubtitlePresets {
-                                    SubtitlePresetPanel(captions: session.captions) {
-                                        showsSubtitlePresets = false
-                                    }
+                        if playerSide == .left {
+                            HStack(alignment: .top, spacing: 0) {
+                                playerBlock(video, proxy: proxy, fillsHeight: true)
+                                    .frame(width: playerWidth(fitting: proxy.size.width))
                                     .padding(12)
+                                PlayerWidthHandle(
+                                    width: playerWidthBinding(fitting: proxy.size.width)
+                                )
+                                // A VStack, not the bare block: in the HStack the block's rows would
+                                // be laid out side by side and the controls lost (user, 2026-12-19).
+                                VStack(alignment: .leading, spacing: 12) {
+                                    contentBlock(video, proxy: proxy)
                                 }
+                                .frame(
+                                    maxWidth: .infinity, maxHeight: .infinity,
+                                    alignment: .topLeading
+                                )
+                                .padding(.vertical, 12)
+                                .padding(.trailing, 12)
                             }
-                            PlayerHeightHandle(height: $playerHeight)
-                            if session.export.showsCropEditor {
-                                CropEditorBar(model: session.export)
+                            .frame(
+                                width: proxy.size.width,
+                                height: max(0, proxy.size.height - pinnedFooterHeight),
+                                alignment: .topLeading
+                            )
+                            .clipped()
+                        } else {
+                            VStack(alignment: .leading, spacing: 12) {
+                                playerBlock(video, proxy: proxy)
+                                contentBlock(video, proxy: proxy)
                             }
-                            if session.isUnavailable(video) {
-                                Text("SSD 未接続のため再生できません。接続し直すと続きから開きます。")
-                                    .font(.callout)
-                                    .foregroundStyle(.orange)
-                            }
-                            // One row when the detail is wide enough, else the buttons go below the
-                            // speed, so nothing is pushed past the window's edge (user, 2026-11-12).
-                            ViewThatFits(in: .horizontal) {
-                                HStack {
-                                    playbackSpeed(video)
-                                    playbackButtons(video)
-                                    Spacer(minLength: 0)
-                                }
-                                VStack(alignment: .leading) {
-                                    HStack {
-                                        playbackSpeed(video)
-                                        Spacer(minLength: 0)
-                                    }
-                                    HStack {
-                                        playbackButtons(video)
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                            }
-                            // The copied confirmation hangs below the readout; keep it above the
-                            // timeline drawn after this row.
-                            .zIndex(1)
-                            SpeakerChips(model: session.captions)
-                            if video.isOriginalOnly {
-                                // Playback only: no transcript, summary, excitement, clips or BGM, so
-                                // selecting an unedited original never starts a model.
-                                Text("未編集の原本です。字幕・要約・切り抜き・BGMはありません。")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityIdentifier("original-only-note")
-                                Spacer()
-                            } else if !video.hasTranscript {
-                                // A delivery whose captions were removed has nothing to list, but it
-                                // still plays, so it stays selectable (user, 2026-12-06).
-                                Text("字幕のない納品物です。再生のみできます。")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityIdentifier("no-transcript-note")
-                                Spacer()
-                            } else {
-                                // The lists below take the room the timeline does not need (10-30, 11-09).
-                                TimelineArea(
-                                    clipsOpen: [.clips, .export].contains(session.detailTab)
-                                ) {
-                                    timeline
-                                }
-                                // Outside the scroll area, so the BGM stays visible however short it gets.
-                                VideoBGMControls(model: session.videoBGM)
-                                Picker("表示内容", selection: $session.detailTab) {
-                                    // 切り抜き first, and the tab a video opens on: it is what the
-                                    // window is used for (user, 2026-12-02).
-                                    Text("切り抜き").tag(DetailTab.export)
-                                    Text("要約").tag(DetailTab.summary)
-                                    Text("認識結果").tag(DetailTab.utterances)
-                                    Text("おすすめ").tag(DetailTab.clips)
-                                }
-                                .pickerStyle(.segmented)
-                                .controlSize(.large)
-                                switch session.detailTab {
-                                case .summary:
-                                    windowHeader("要約", opening: "要約を別ウィンドウで開く") {
-                                        session.showSummaryWindow()
-                                    }
-                                    if session.summaryWindowIsOpen {
-                                        ContentUnavailableView {
-                                            Label("要約は別ウィンドウで表示しています", systemImage: "macwindow")
-                                        } description: {
-                                            Text("ウィンドウを閉じると、ここに戻ります")
-                                        } actions: {
-                                            Button("要約のウィンドウを前面に表示") {
-                                                session.showSummaryWindow()
-                                            }
-                                        }
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    } else {
-                                        NarrativeSummaryView(
-                                            video: video, model: session.narrativeSummary
-                                        ) { seconds in
-                                            session.seek(to: seconds)
-                                        }
-                                        .id(video.id)
-                                    }
-                                case .clips:
-                                    ScrollView {
-                                        ClipsPanel(
-                                            model: session.clips,
-                                            play: { clip, index, repeatMode in
-                                                session.play(
-                                                    clip, range: index, repeatMode: repeatMode)
-                                            },
-                                            seek: { seconds in
-                                                session.seek(to: seconds)
-                                            })
-                                    }
-                                    .frame(minHeight: Chrome.clipsMinHeight, maxHeight: .infinity)
-                                    .layoutPriority(1)
-                                case .export:
-                                    exportWaveform
-                                    ExportPanel(session: session)
-                                        .frame(
-                                            minHeight: Chrome.clipsMinHeight, maxHeight: .infinity
-                                        )
-                                        .layoutPriority(1)
-                                case .utterances:
-                                    windowHeader("認識結果", opening: "認識結果を別ウィンドウで開く") {
-                                        session.showUtteranceWindow()
-                                    }
-                                    UtteranceListView(session: session)
-                                }
-                            }
+                            .padding(12)
+                            .frame(
+                                width: proxy.size.width,
+                                height: max(0, proxy.size.height - pinnedFooterHeight),
+                                alignment: .top
+                            )
+                            .clipped()
                         }
-                        .padding(12)
-                        // A window shorter than every row keeps the player at the top and cuts the
-                        // rows at the bottom; centring the overflow hid the movie's top under the
-                        // toolbar.
-                        .frame(
-                            width: proxy.size.width,
-                            height: max(0, proxy.size.height - pinnedFooterHeight), alignment: .top
-                        )
-                        .clipped()
                         if session.detailTab == .export {
                             ExportFooter(session: session)
                                 .padding(.horizontal, 12)
@@ -869,13 +762,237 @@ struct TranscriptRootView: View {
         }
     }
 
-    /// The player's height, never so tall that the tab picker and its panel are pushed out of a
-    /// short window: the export menu used to vanish that way (user, 2026-11-19).
+    /// The player above the rows, or beside them when the user puts it on the left
+    /// (user, 2026-12-18).
+    @ViewBuilder
+    func playerBlock(
+        _ video: VideoTranscript, proxy: GeometryProxy, fillsHeight: Bool = false
+    ) -> some View {
+        // Pinned above everything that scrolls, so the video stays in sight while a clip, the
+        // summary or the transcript is browsed.
+        PlayerSurface(
+            player: session.player, selectedMovie: video.movieURL,
+            captions: session.captions.overlaySettings,
+            reportCaptionIssue: session.captions.report,
+            // The crop zooms the original footage in its video composition; the player view
+            // itself stays whole so its controls and subtitles keep their places.
+            crop: nil,
+            cropFrame: session.export.frameSize,
+            editingCrop: false,
+            moveCrop: { _ in },
+            fade: session.joinFade,
+            fadePlayer: session.fadePlayer
+        )
+        .task(id: session.export.playbackCropSignature) {
+            await session.refreshPlaybackCrop()
+        }
+        .accessibilityLabel("動画プレーヤー \(video.title)")
+        .frame(maxWidth: .infinity)
+        // The dragged height, so the divider resizes it; a short window clips it
+        // rather than taking the divider's drag away (user, 2026-11-17).
+        .frame(
+            height: fillsHeight
+                ? max(0, proxy.size.height - pinnedFooterHeight - 24)
+                : playerHeight(fitting: proxy.size.height - pinnedFooterHeight)
+        )
+        .layoutPriority(1)
+        .clipped()
+        .overlay(alignment: .topTrailing) {
+            if showsSubtitlePresets {
+                SubtitlePresetPanel(
+                    captions: session.captions, selectedMovies: session.selectedMovieURLs
+                ) {
+                    showsSubtitlePresets = false
+                }
+                .padding(.top, 44)
+                .padding(12)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            // Moves the player above or to the left of the rows (user, 2026-12-18), top-right
+            // so the video's own picture is not covered (user, 2026-12-19).
+            Button {
+                playerSide = playerSide == .top ? .left : .top
+            } label: {
+                iconLabel(
+                    playerSide == .left ? "動画を上に表示" : "動画を左に表示",
+                    systemImage: playerSide == .left
+                        ? "rectangle.topthird.inset.filled" : "rectangle.leadinghalf.inset.filled")
+            }
+            .buttonStyle(.borderless)
+            .help(playerSide == .left ? "動画を上に表示する" : "動画を左に表示する")
+            .accessibilityLabel(
+                playerSide == .left ? "動画を上に表示（現在: 左）" : "動画を左に表示（現在: 上）"
+            )
+            .accessibilityIdentifier("player-side-toggle")
+            .padding(8)
+        }
+        if !fillsHeight {
+            PlayerHeightHandle(height: $playerHeight)
+        }
+    }
+
+    /// Everything under the player: crop bar, transport, timeline and the detail tab.
+    @ViewBuilder
+    func contentBlock(_ video: VideoTranscript, proxy: GeometryProxy) -> some View {
+        if session.export.showsCropEditor {
+            CropEditorBar(model: session.export)
+        }
+        if session.isUnavailable(video) {
+            Text("SSD 未接続のため再生できません。接続し直すと続きから開きます。")
+                .font(.callout)
+                .foregroundStyle(.orange)
+        }
+        // One row when the detail is wide enough, else the buttons go below the
+        // speed, so nothing is pushed past the window's edge (user, 2026-11-12).
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                playbackSpeed(video)
+                playbackButtons(video)
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading) {
+                HStack {
+                    playbackSpeed(video)
+                    Spacer(minLength: 0)
+                }
+                HStack {
+                    playbackButtons(video)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        // The copied confirmation hangs below the readout; keep it above the
+        // timeline drawn after this row.
+        .zIndex(1)
+        SpeakerChips(model: session.captions)
+        if video.isOriginalOnly {
+            // Playback only: no transcript, summary, excitement, clips or BGM, so
+            // selecting an unedited original never starts a model.
+            Text("未編集の原本です。字幕・要約・切り抜き・BGMはありません。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("original-only-note")
+            Spacer()
+        } else if !video.hasTranscript {
+            // A delivery whose captions were removed has nothing to list, but it
+            // still plays, so it stays selectable (user, 2026-12-06).
+            Text("字幕のない納品物です。再生のみできます。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("no-transcript-note")
+            Spacer()
+        } else {
+            // The lists below take the room the timeline does not need (10-30, 11-09).
+            TimelineArea(
+                clipsOpen: [.clips, .export].contains(session.detailTab)
+            ) {
+                timeline
+            }
+            // Outside the scroll area, so the BGM stays visible however short it gets.
+            VideoBGMControls(model: session.videoBGM)
+            AudioCorrectionStrengthPicker(
+                level: Binding(
+                    get: { session.audioCorrection.playbackLevel },
+                    set: { session.audioCorrection.playbackLevel = $0 }),
+                help: "トランスクリプト再生中の音声補正の強さ（無し・弱め・標準・強め）",
+                accessibilityLabel: "再生の音声補正の強さ")
+            if let notice = session.liveTrackingNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("live-tracking-notice")
+            }
+            Picker("表示内容", selection: $session.detailTab) {
+                // 切り抜き first, and the tab a video opens on: it is what the
+                // window is used for (user, 2026-12-02).
+                Text("切り抜き").tag(DetailTab.export)
+                Text("要約").tag(DetailTab.summary)
+                Text("認識結果").tag(DetailTab.utterances)
+                Text("おすすめ").tag(DetailTab.clips)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            switch session.detailTab {
+            case .summary:
+                windowHeader("要約", opening: "要約を別ウィンドウで開く") {
+                    session.showSummaryWindow()
+                }
+                if session.summaryWindowIsOpen {
+                    ContentUnavailableView {
+                        Label("要約は別ウィンドウで表示しています", systemImage: "macwindow")
+                    } description: {
+                        Text("ウィンドウを閉じると、ここに戻ります")
+                    } actions: {
+                        Button("要約のウィンドウを前面に表示") {
+                            session.showSummaryWindow()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    NarrativeSummaryView(
+                        video: video, model: session.narrativeSummary
+                    ) { seconds in
+                        session.seek(to: seconds)
+                    }
+                    .id(video.id)
+                }
+            case .clips:
+                ScrollView {
+                    ClipsPanel(
+                        model: session.clips,
+                        play: { clip, index, repeatMode in
+                            session.play(
+                                clip, range: index, repeatMode: repeatMode)
+                        },
+                        seek: { seconds in
+                            session.seek(to: seconds)
+                        })
+                }
+                .frame(minHeight: Chrome.clipsMinHeight, maxHeight: .infinity)
+                .layoutPriority(1)
+            case .export:
+                exportWaveform
+                ExportPanel(session: session, fillsHeight: playerSide == .left)
+                    .frame(
+                        minHeight: Chrome.clipsMinHeight, maxHeight: .infinity
+                    )
+                    .layoutPriority(1)
+            case .utterances:
+                windowHeader("認識結果", opening: "認識結果を別ウィンドウで開く") {
+                    session.showUtteranceWindow()
+                }
+                UtteranceListView(session: session)
+            }
+        }
+    }
+
     /// The height the pinned export bar takes from the player's room, while that bar is shown.
     private var pinnedFooterHeight: CGFloat {
         session.detailTab == .export ? Chrome.exportFooterHeight : 0
     }
 
+    /// The player column's width when it sits on the left: the dragged width, never so wide that
+    /// the control column loses its own room.
+    func playerWidth(fitting available: CGFloat) -> CGFloat {
+        let wanted = CGFloat(Chrome.clampedPlayerWidth(playerWidth))
+        guard available.isFinite, available > 0 else { return wanted }
+        return min(wanted, max(320, available - 360))
+    }
+
+    /// The divider writes the dragged width, capped so the control column keeps its room.
+    func playerWidthBinding(fitting available: CGFloat) -> Binding<Double> {
+        Binding(
+            get: { Double(playerWidth(fitting: available)) },
+            set: {
+                playerWidth = Double(
+                    min(CGFloat(Chrome.clampedPlayerWidth($0)), max(320, available - 360)))
+            }
+        )
+    }
+
+    /// The player's height, never so tall that the tab picker and its panel are pushed out of a
+    /// short window: the export menu used to vanish that way (user, 2026-11-19).
     func playerHeight(fitting available: CGFloat) -> CGFloat {
         let wanted = Chrome.clampedPlayerHeight(playerHeight)
         guard available.isFinite, available > 0 else { return wanted }
@@ -985,7 +1102,8 @@ struct TranscriptRootView: View {
         Button {
             session.togglePlayback()
         } label: {
-            iconLabel(session.transportTitle, systemImage: session.isPlaying ? "pause.fill" : "play.fill")
+            iconLabel(
+                session.transportTitle, systemImage: session.isPlaying ? "pause.fill" : "play.fill")
         }
         .buttonStyle(.borderless)
         .help(session.isPlaying ? "Space: 一時停止" : "Space: 再生")

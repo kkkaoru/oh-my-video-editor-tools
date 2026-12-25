@@ -33,6 +33,8 @@ struct CaptionOverlaySettings {
     var standInHiddenCaptionWindows: [(start: Int, end: Int)] = []
     /// Cross-fade duration for the stand-in (0 shows immediately on the interval's first frame).
     var standInFadeSeconds: Double = CaptionStandIn.fadeSeconds
+    /// Frame rate used for stand-in/countdown timing when no caption plan is drawn.
+    var standInRate: Int = 30
     /// The 3-2-1 countdown drawn over its frames; never burned into the movie.
     var countdown: [CGImage] = []
     var countdownFrames: (start: Int, end: Int)?
@@ -107,9 +109,13 @@ final class CaptionOverlayView: NSView {
                 report("字幕を描けません: \(error)")
             }
         }
-        guard let rate = settings.plan?.rate, settings.showsCaptions, overlay != nil else {
+        let rate = settings.plan?.rate ?? settings.captions?.plan.rate ?? settings.standInRate
+        let hasStandIn = settings.standIn != nil
+        let hasCountdown = !settings.countdown.isEmpty
+        guard settings.plan != nil || hasStandIn || hasCountdown else {
             stopObserving()
             show([])
+            updateStandIn(showing: false, image: nil, slot: nil)
             return
         }
         self.player = player
@@ -133,32 +139,36 @@ final class CaptionOverlayView: NSView {
     }
 
     func draw(atSeconds seconds: Double) {
-        guard settings.showsCaptions, var overlay, let plan = settings.plan else { return }
-        let frame = CaptionGeometry.frame(atSeconds: seconds, rate: plan.rate)
-        let hidesTitles =
-            settings.standIn != nil
-            && settings.standInHiddenCaptionWindows.contains {
-                frame >= $0.start && frame < $0.end
+        let rate = settings.plan?.rate ?? settings.captions?.plan.rate ?? settings.standInRate
+        let frame = CaptionGeometry.frame(atSeconds: seconds, rate: rate)
+        if settings.showsCaptions, var overlay, let plan = settings.plan {
+            let hidesTitles =
+                settings.standIn != nil
+                && settings.standInHiddenCaptionWindows.contains {
+                    frame >= $0.start && frame < $0.end
+                }
+            let layers: [CaptionLayer]
+            do {
+                layers = hidesTitles ? [] : try overlay.layers(at: frame)
+            } catch {
+                self.overlay = nil
+                show([])
+                reportedFailure = true
+                report("字幕を描けません: \(error)")
+                return
             }
-        let layers: [CaptionLayer]
-        do {
-            layers = hidesTitles ? [] : try overlay.layers(at: frame)
-        } catch {
-            self.overlay = nil
+            self.overlay = overlay
+            let canvas = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
+            let layer = plan.showsIcons(at: frame) ? settings.underlay : settings.iconless
+            let under = layer.map { [($0.image, canvas)] } ?? []
+            let over = settings.safeZone.map { [($0.image, canvas)] } ?? []
+            show(under + layers.map { ($0.image, $0.rect) } + over)
+        } else {
             show([])
-            reportedFailure = true
-            report("字幕を描けません: \(error)")
-            return
         }
-        self.overlay = overlay
-        let canvas = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
-        let layer = plan.showsIcons(at: frame) ? settings.underlay : settings.iconless
-        let under = layer.map { [($0.image, canvas)] } ?? []
-        let over = settings.safeZone.map { [($0.image, canvas)] } ?? []
-        show(under + layers.map { ($0.image, $0.rect) } + over)
-        // The stand-in is the caption column's backdrop: shown for its whole window and drawn
-        // under the captions. Hiding it whenever a caption appeared made it blink through a
-        // talking stretch, in the viewer and in the burned export (user, 2026-11-18).
+        // The stand-in/marshmallow card is independent of whether captions are drawn: it stays
+        // for its whole window, under captions when they are shown, and still appears when
+        // captions are hidden or already burned into the movie (user, 2026-12-25).
         let inWindow =
             settings.standInWindows.isEmpty
             || settings.standInWindows.contains { (frame >= $0.start && frame < $0.end) }
@@ -215,6 +225,11 @@ final class CaptionOverlayView: NSView {
     }
 
     private let standInLayer = CALayer()
+
+    /// Whether the stand-in/marshmallow layer is currently visible (for checks and tests).
+    var isShowingStandIn: Bool {
+        standInLayer.superlayer != nil && standInLayer.opacity > 0.001
+    }
 
     /// Fades the stand-in image in while no caption is showing, and out when one appears.
     private func updateStandIn(showing: Bool, image: CGImage?, slot: CGRect?) {

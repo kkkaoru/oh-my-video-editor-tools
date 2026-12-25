@@ -12,5 +12,8 @@ struct ChromeLayoutTests {
         #expect(Chrome.clampedPlayerHeight(10) == Chrome.playerHeightRange.lowerBound)
         #expect(Chrome.clampedPlayerHeight(10_000) == Chrome.playerHeightRange.upperBound)
         #expect(Chrome.clampedPlayerHeight(.nan) == Double(Chrome.playerHeight))
+        #expect(Chrome.clampedPlayerWidth(10) == Chrome.playerWidthRange.lowerBound)
+        #expect(Chrome.clampedPlayerWidth(10_000) == Chrome.playerWidthRange.upperBound)
+        #expect(Chrome.clampedPlayerWidth(.nan) == Double(Chrome.playerWidth))
     }
 }
