@@ -410,20 +410,21 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
             readable, cleaned / readable.name, boxes, sttn=record(cleanup["sttn"]), **tools,
             lease=edit_root.name,
         )  # fmt: skip
-    aspect = vertical.intent(edit_root)
+    # Portrait character framing (source_vertical) is no longer baked into the whole source here
+    # (user, 2026-12-24): the Viewer recognizes the character live and crops playback/export on
+    # demand. Explicit stack/bust settings remain available; the pipeline keeps the decodable
+    # source's own frame instead of rewriting every frame to 9:16.
     panels = stacked.intent(edit_root)
-    bust = None if (aspect is not None or panels is not None) else busted.intent(edit_root)
-    if aspect is None and panels is None and bust is None:
-        aspect = portrait_crop(edit_root, readable, tools["ffprobe"])
+    bust = None if panels is not None else busted.intent(edit_root)
     directory = config.storage_root.parent / vertical.DIRECTORY / edit_root.name
     if panels is not None:
         framed = stacked.prepared(readable, directory, panels, **tools)
     elif bust is not None:
         fitted = busted.fits(edit_root)
-        framed = busted.prepared(
+        framed = busted.relaid(
+            bust,
             readable,
             config.storage_root.parent / busted.DIRECTORY / edit_root.name,
-            bust,
             **tools,
             native=str(defaults["native"]),
             fitted=fitted,
@@ -431,16 +432,6 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
             layers=False,
             local_model=busted.chosen_local_model(),
             sr_runtime=busted.chosen_sr_runtime() if fitted else None,
-        )
-    elif aspect is not None:
-        framed = vertical.prepared(
-            readable,
-            directory,
-            **tools,
-            python=str(defaults["python"]),
-            yolo=record(defaults["yolo"]),
-            native=str(defaults["native"]),
-            aspect=aspect,
         )
     else:
         framed = readable

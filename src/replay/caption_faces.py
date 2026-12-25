@@ -134,10 +134,8 @@ def build(work: Path, movie: Path) -> dict[str, object]:
     if total != frames or integer(cuts["fps"], "fps") != rate:
         raise ReplayError(f"{movie} is not the cut plan's length and rate")
     tracked = integer(track["width"], "width"), integer(track["height"], "height")
-    # An even crop width (608 for 9:16 of 1080, ``source_vertical``) may miss the canvas's shape
-    # by up to one source pixel; anything more is another shape.
-    if abs(tracked[0] * height - width * tracked[1]) > height:
-        raise ReplayError("The YOLO track's frame is not the delivery canvas's shape")
+    # Portrait framing now happens live in the Viewer, so a landscape source is fitted into the
+    # portrait delivery canvas (resizeMode fit) instead of being rejected as another shape.
     scale = min(width / tracked[0], height / tracked[1])
     origin = (width - tracked[0] * scale) / 2, (height - tracked[1] * scale) / 2
     slots = frame_slots.first_slots(clock.pts, clock.time_base, rate)

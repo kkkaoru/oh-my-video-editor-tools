@@ -41,7 +41,7 @@ INTENT = "reframe.json"
 RECORD = "vertical.json"
 EVIDENCE = "track.json"
 BODIES = "bodies.json"
-CODE_VERSION = "vertical-reframe-v5"
+CODE_VERSION = "vertical-reframe-v10"
 IDENTITY = ("source", "sourceSize", "sourceSHA256", "evidenceSHA256", "bodiesSHA256", "crop",
             "output")  # fmt: skip
 INTENT_KEYS = frozenset({"version", "aspect", "follow"})
@@ -61,11 +61,27 @@ KINDS = ("reliable", "fallback", "extrapolated")
 # rectangles) every BODY_SECONDS; the face side of the figure is kept FACE_MARGIN crop widths
 # inside the crop once the figure's centre is FACING_MIN crop widths off the last face.
 BODY_SECONDS = 0.5
+# video_head_detect accepts at most 8 samples per request (FrameProbe.maximumSamples);
+# a larger batch fails with "Invalid array size" (youtube-Yah7uwSSB8g-c0006, 2026-12-22).
 BODY_BATCH = 8
+# Detector batch: 32 measured 348 -> 380 fps on MPS (batch 64 no faster) in edits/work/75Qi-speed.
+BATCH = 32
 FACING_MIN = 0.05
 FACE_MARGIN = 0.05
 FACING_STRENGTH = 0.5
 FIGURE_DEAD_ZONE = 0.10
+# Portrait sources (no wider than the aspect) are zoomed around the face: the crop keeps a face
+# box FACE_FRACTION of its height, and short enough that the highest tracked crown (TOP_QUANTILE)
+# still sits below the caption safe zone (TOP_SAFE of the height). The crown (hair/ornament top)
+# lies CROWN_RATIO face heights above the face box top: measured 0.83-1.52 over the 12/22 stream
+# (edits/work/tiktok-1222-check/crown_edges.py), 1.5 keeps the estimate above the real crown.
+FACE_FRACTION = 0.28
+CROWN_RATIO = 1.5
+TOP_SAFE = 0.1
+TOP_MARGIN = 0.02
+TOP_QUANTILE = 0.9
+# The vertical axis holds the face top near the safe line, so it moves within a tighter dead zone.
+VERTICAL_DEAD_ZONE = 0.03
 
 
 def intent(edit_root: Path) -> tuple[int, int] | None:
@@ -104,12 +120,46 @@ def crop_width(width: int, height: int, aspect: tuple[int, int]) -> int:
     return crop
 
 
-def face_centres(evidence: dict[str, object]) -> list[tuple[int, float | None, float]]:
-    """(frame, face centre x, confidence) per sampled frame of ``yolo_track`` evidence."""
+def even(value: float) -> int:
+    return 2 * round(value / 2)
+
+
+def portrait_size(
+    width: int,
+    height: int,
+    aspect: tuple[int, int],
+    boxes: Sequence[tuple[float, float, float, float]],
+) -> tuple[int, int]:
+    """(width, height) of the 9:16 zoom crop of a portrait source, from its face boxes.
+
+    The crop height keeps a median face box FACE_FRACTION of the crop, but is short enough that
+    the TOP_QUANTILE crown (CROWN_RATIO face heights above the face box top) still sits below the
+    caption safe zone plus TOP_MARGIN; without a face it is the whole source. The pair lies on
+    the aspect's exact even grid (18x32 for 9:16).
+    """
+    tall = float(height)
+    if boxes:
+        heights = sorted(box[3] - box[1] for box in boxes)
+        tops = sorted(box[1] - CROWN_RATIO * (box[3] - box[1]) for box in boxes)
+        low = tops[min(len(tops) - 1, round(TOP_QUANTILE * (len(tops) - 1)))]
+        tall = min(
+            tall,
+            heights[len(heights) // 2] / FACE_FRACTION,
+            (height - low) / (1 - TOP_SAFE - TOP_MARGIN),
+        )
+    unit_w, unit_h = aspect[0] * 2, aspect[1] * 2
+    units = max(1, min(int(tall) // unit_h, width // unit_w, height // unit_h))
+    return unit_w * units, unit_h * units
+
+
+def face_boxes(
+    evidence: dict[str, object],
+) -> list[tuple[int, tuple[float, float, float, float] | None, float]]:
+    """(frame, (x0, y0, x1, y1) or None, confidence) per sampled frame of tracking evidence."""
     frames = evidence.get("frames")
     if not isinstance(frames, list) or not frames:
         raise ReplayError("The tracking evidence has no frames")
-    centres: list[tuple[int, float | None, float]] = []
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]] = []
     for row in frames:
         item = record(row)
         face = item.get("face")
@@ -118,9 +168,21 @@ def face_centres(evidence: dict[str, object]) -> list[tuple[int, float | None, f
         frame = item.get("frame")
         if type(frame) is not int:
             raise ReplayError("Malformed frame in the tracking evidence")
-        centre = None if face is None else (float(face[0]) + float(face[2])) / 2
-        centres.append((frame, centre, 0.0 if face is None else float(face[4])))
-    return centres
+        box = (
+            None
+            if face is None
+            else (float(face[0]), float(face[1]), float(face[2]), float(face[3]))
+        )
+        boxes.append((frame, box, 0.0 if face is None else float(face[4])))
+    return boxes
+
+
+def face_centres(evidence: dict[str, object]) -> list[tuple[int, float | None, float]]:
+    """(frame, face centre x, confidence) per sampled frame of ``yolo_track`` evidence."""
+    return [
+        (frame, None if box is None else (box[0] + box[2]) / 2, score)
+        for frame, box, score in face_boxes(evidence)
+    ]
 
 
 def facing(body: tuple[float, float], face: float | None, *, reach: float, least: float) -> float:
@@ -190,19 +252,19 @@ def sample_shares(kinds: list[str], *, seconds_per_sample: float) -> dict[str, f
     return {**shares, "longestGapSeconds": round(longest * seconds_per_sample, 3)}
 
 
-def targets(
-    centres: list[tuple[int, float | None]], frames: int, *, width: int, window: int
+def held_smooth(
+    points: list[tuple[int, float | None]], frames: int, *, default: float, window: int
 ) -> list[float]:
-    """Per-frame target centre: held between samples, median-filtered over `window` samples.
+    """Per-frame value: held between samples, median-filtered over `window` samples.
 
     A gap holds the last position (no velocity is carried into it); a leading gap takes the first
-    found one; only a video without any face stays centred.
+    found one; a video without any value stays at `default`.
     """
-    found = [centre for _, centre in centres if centre is not None]
+    found = [value for _, value in points if value is not None]
     held: list[float] = []
-    last = found[0] if found else width / 2
-    for _, centre in centres:
-        last = last if centre is None else centre
+    last = found[0] if found else default
+    for _, value in points:
+        last = last if value is None else value
         held.append(last)
     half = window // 2
     smooth = [
@@ -212,10 +274,164 @@ def targets(
     result: list[float] = []
     sample = 0
     for frame in range(frames):
-        while sample + 1 < len(centres) and centres[sample + 1][0] <= frame:
+        while sample + 1 < len(points) and points[sample + 1][0] <= frame:
             sample += 1
         result.append(smooth[sample])
     return result
+
+
+def targets(
+    centres: list[tuple[int, float | None]], frames: int, *, width: int, window: int
+) -> list[float]:
+    """Per-frame target centre x; a video without any face stays centred."""
+    return held_smooth(centres, frames, default=width / 2, window=window)
+
+
+def portrait_moves(
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]],
+    *,
+    frames: int,
+    width: int,
+    height: int,
+    crop: tuple[int, int],
+    rate: float,
+    window: int,
+    jump: float,
+    confirm: int,
+    bodies: Mapping[int, tuple[float, float]],
+) -> list[tuple[int, int]]:
+    """Even (x, y) top-left of each frame's 9:16 crop, from the face box position and size.
+
+    The horizontal camera centres the face, the vertical one puts the crown (CROWN_RATIO face
+    heights above the face box top) TOP_MARGIN below the top safe zone; both hold gaps and move
+    with the same smoothing and speed limits.
+    """
+    crop_w, crop_h = crop
+    centres, kinds = gated(
+        [(frame, None if box is None else (box[0] + box[2]) / 2, score) for frame, box, score in boxes],
+        jump=jump,
+        confirm=confirm,
+        bodies=bodies,
+        crop=crop_w,
+    )
+    loose = figure_frames(centres, kinds, frames)
+    xs = camera(
+        targets(centres, frames, width=width, window=window),
+        width=width,
+        crop=crop_w,
+        rate=rate,
+        loose=loose,
+    )
+    tops = held_smooth(
+        [
+            (
+                frame,
+                None
+                if box is None
+                else box[1]
+                - CROWN_RATIO * (box[3] - box[1])
+                + crop_h * (0.5 - TOP_SAFE - TOP_MARGIN),
+            )
+            for frame, box, _score in boxes
+        ],
+        frames,
+        default=height / 2,
+        window=window,
+    )
+    # camera takes the crop centre along its axis: crop top + half the crop height.
+    ys = camera(
+        tops, width=height, crop=crop_h, rate=rate, loose=loose, dead_zone=VERTICAL_DEAD_ZONE
+    )
+    # A rising crown may outrun the camera's held target: never let the crop top sit below any
+    # reliable sample's safe bound (crown >= TOP_SAFE * crop), reaching it up to a window early.
+    bound: list[float | None] = [None] * frames
+    for frame, box, score in boxes:
+        if not trusted(box, score, crop=(crop_w, crop_h)):
+            continue
+        assert box is not None
+        limit = box[1] - CROWN_RATIO * (box[3] - box[1]) - crop_h * TOP_SAFE
+        for index in range(max(0, frame - window), min(frames, frame + window + 1)):
+            if bound[index] is None or limit < bound[index]:
+                bound[index] = limit
+    ys = [
+        y if limit is None else min(y, max(0, 2 * math.floor(limit / 2)))
+        for y, limit in zip(ys, bound, strict=True)
+    ]
+    moves = list(zip(xs, ys, strict=True))
+    held = held_box(boxes, frames, crop=(crop_w, crop_h))
+    return [
+        contain(move, box, width=width, height=height, crop=(crop_w, crop_h))
+        if box is not None
+        else move
+        for move, box in zip(moves, held, strict=True)
+    ]
+
+
+def trusted(
+    box: tuple[float, float, float, float] | None,
+    score: float,
+    *,
+    crop: tuple[int, int],
+) -> bool:
+    """Whether a face box may bound the crop: confident, small enough to fit under the safe line,
+    and with its estimated crown inside the source (a box above the frame top cannot be held)."""
+    if box is None or score < RELIABLE:
+        return False
+    x0, y0, x1, y1 = box
+    return (
+        x1 - x0 <= crop[0]
+        and y1 - y0 <= crop[1] * (1 - TOP_SAFE)
+        and y0 - CROWN_RATIO * (y1 - y0) >= 0
+    )
+
+
+def held_box(
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]],
+    frames: int,
+    *,
+    crop: tuple[int, int],
+) -> list[tuple[float, float, float, float] | None]:
+    """Each frame's last trusted face box, held over gaps and lead-in samples."""
+    result: list[tuple[float, float, float, float] | None] = []
+    sample, last = 0, None
+    for frame in range(frames):
+        while sample < len(boxes) and boxes[sample][0] <= frame:
+            _, box, score = boxes[sample]
+            if trusted(box, score, crop=crop):
+                last = box
+            sample += 1
+        result.append(last)
+    return result
+
+
+def contain(
+    move: tuple[int, int],
+    box: tuple[float, float, float, float],
+    *,
+    width: int,
+    height: int,
+    crop: tuple[int, int],
+) -> tuple[int, int]:
+    """The even crop offset nearest `move` that keeps a trusted face inside the crop.
+
+    The crop holds the whole face when it fits under the safe line; a face too tall for both
+    keeps its bottom in the crop and gives up the crown bound, which no crop of that height can
+    meet at the estimated CROWN_RATIO.
+    """
+    crop_w, crop_h = crop
+    x0, y0, x1, y1 = box
+    x, y = move
+    low_x, high_x = max(0.0, x1 - crop_w), min(float(width - crop_w), x0)
+    if low_x <= high_x:
+        x = min(max(x, low_x), high_x)
+    crown = y0 - CROWN_RATIO * (y1 - y0)
+    high_y = min(float(height - crop_h), max(0.0, crown - crop_h * TOP_SAFE))
+    low_y = max(0.0, y1 - crop_h)
+    y = min(max(y, low_y), high_y) if low_y <= high_y else low_y
+    return (
+        min(2 * round(x / 2), 2 * ((width - crop_w) // 2)),
+        min(max(0, 2 * round(y / 2)), 2 * ((height - crop_h) // 2)),
+    )
 
 
 def figure_frames(
@@ -248,6 +464,7 @@ def camera(
     crop: int,
     rate: float,
     loose: Sequence[bool] | None = None,
+    dead_zone: float = DEAD_ZONE,
 ) -> list[int]:
     """Even left crop offsets per frame following `target` without jitter or jumps.
 
@@ -262,7 +479,7 @@ def camera(
     velocity, moving = 0.0, False
     offsets: list[int] = []
     for index, goal in enumerate(target):
-        dead = (FIGURE_DEAD_ZONE if loose is not None and loose[index] else DEAD_ZONE) * crop
+        dead = (FIGURE_DEAD_ZONE if loose is not None and loose[index] else dead_zone) * crop
         error = min(max(goal, low), high) - position
         moving = abs(error) > (settle if moving else dead)
         # The fastest speed from which braking by `accel` per frame stops at the target.
@@ -290,6 +507,22 @@ def commands(offsets: list[int], pts: list[int], time_base: Fraction) -> str:
     return "\n".join(lines) + "\n"
 
 
+def move_commands(moves: list[tuple[int, int]], pts: list[int], time_base: Fraction) -> str:
+    """``sendcmd`` lines setting the crop x and y half a frame before each frame that moves them.
+
+    ``sendcmd`` reads one command per timestamp, so x and y are separate lines at the same time.
+    """
+    lines = [f"0.000000 crop x {moves[0][0]};", f"0.000000 crop y {moves[0][1]};"]
+    for index in range(1, len(moves)):
+        when = f"{float((pts[index - 1] + pts[index]) / 2 * time_base):.6f}"
+        lines += [
+            f"{when} crop {axis} {moves[index][slot]};"
+            for slot, axis in enumerate(("x", "y"))
+            if moves[index][slot] != moves[index - 1][slot]
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def render_command(
     source: Path,
     output: Path,
@@ -299,6 +532,7 @@ def render_command(
     *,
     crop: tuple[int, int, int],
     ffmpeg: str,
+    top: int = 0,
 ) -> list[str]:
     if "'" in str(script):
         raise ReplayError("The crop command path must not contain a quote")
@@ -316,7 +550,7 @@ def render_command(
     width, height, first = crop
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source), "-map", "0:v", "-map", "0:a",
-        "-vf", f"sendcmd=f='{script}',crop=w={width}:h={height}:x={first}:y=0",
+        "-vf", f"sendcmd=f='{script}',crop=w={width}:h={height}:x={first}:y={top}",
         "-fps_mode", "passthrough", "-enc_time_base", str(Fraction(str(stream["time_base"]))),
         "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour, *audio_codec,
         "-movflags", "+faststart", str(output),
@@ -340,7 +574,8 @@ def track(
          "--weights", str(yolo["weights"]), "--weights-sha256", str(yolo["sha256"]),
          "--config-directory", str(yolo["configDirectory"]),
          "--work", str(Path.cwd().resolve() / "edits"), "--end", str(frames),
-         "--step", str(yolo["step"]), "--ffmpeg", tools["ffmpeg"], "--ffprobe", tools["ffprobe"]],
+         "--step", str(yolo["step"]), "--batch", str(BATCH),
+         "--ffmpeg", tools["ffmpeg"], "--ffprobe", tools["ffprobe"]],
         check=True,
     )  # fmt: skip
     partial.rename(output)
@@ -471,7 +706,6 @@ def prepared(
     stream = video_stream(source, ffprobe)
     _, audio = decodable.streams(source, ffprobe)
     width, height, rate = probe_video(source, ffprobe)
-    crop = crop_width(width, height, aspect)
     output, receipt = directory / source.name, directory / RECORD
     digest = sha256(source)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -482,7 +716,14 @@ def prepared(
     )
     loaded = record(json.loads(evidence.read_text(encoding="utf-8")))
     step = int(str(loaded.get("step")))
+    boxes = face_boxes(loaded)
     faces = face_centres(loaded)
+    portrait = width * aspect[1] <= height * aspect[0]
+    crop = (
+        portrait_size(width, height, aspect, [box for _, box, _ in boxes if box is not None])
+        if portrait
+        else (crop_width(width, height, aspect), height)
+    )
     time_base = Fraction(str(stream["time_base"]))
     figures = bodies_for(
         source,
@@ -498,7 +739,7 @@ def prepared(
         "sourceSHA256": digest,
         "evidenceSHA256": sha256(evidence),
         "bodiesSHA256": sha256(figures),
-        "crop": {"width": crop, "height": height, "aspect": list(aspect)},
+        "crop": {"width": crop[0], "height": crop[1], "aspect": list(aspect)},
         "camera": {
             "medianSeconds": MEDIAN_SECONDS,
             "deadZone": DEAD_ZONE,
@@ -513,6 +754,8 @@ def prepared(
             "faceMargin": FACE_MARGIN,
             "facingStrength": FACING_STRENGTH,
             "figureDeadZone": FIGURE_DEAD_ZONE,
+            **({"crownRatio": CROWN_RATIO, "faceFraction": FACE_FRACTION, "topMargin": TOP_MARGIN, "topSafe": TOP_SAFE, "topQuantile": TOP_QUANTILE, "verticalDeadZone": VERTICAL_DEAD_ZONE}
+               if portrait else {}),
         },  # fmt: skip
         "codeVersion": CODE_VERSION,
         "output": str(output),
@@ -543,27 +786,35 @@ def prepared(
             )
         return output
     window = median_window(float(rate), step)
+    spans = body_spans(record(json.loads(figures.read_text(encoding="utf-8"))))
+    jump = JUMP * crop[0]
+    confirm = max(1, round(CONFIRM_SECONDS * rate / step))
     points, kinds = gated(
-        faces,
-        jump=JUMP * crop,
-        confirm=max(1, round(CONFIRM_SECONDS * rate / step)),
-        bodies=body_spans(record(json.loads(figures.read_text(encoding="utf-8")))),
-        crop=crop,
+        faces, jump=jump, confirm=confirm, bodies=spans, crop=crop[0]
     )
-    offsets = camera(
-        targets(points, len(pts), width=width, window=window),
-        width=width,
-        crop=crop,
-        rate=float(rate),
-        loose=figure_frames(points, kinds, len(pts)),
-    )
+    if portrait:
+        moves = portrait_moves(
+            boxes, frames=len(pts), width=width, height=height, crop=crop,
+            rate=float(rate), window=window, jump=jump, confirm=confirm, bodies=spans,
+        )
+        lines = move_commands(moves, pts, time_base)
+    else:
+        offsets = camera(
+            targets(points, len(pts), width=width, window=window),
+            width=width,
+            crop=crop[0],
+            rate=float(rate),
+            loose=figure_frames(points, kinds, len(pts)),
+        )
+        moves = [(offset, 0) for offset in offsets]
+        lines = commands(offsets, pts, time_base)
     script, partial = directory / "crop-commands.txt", directory / f"partial-{output.name}"
     partial.unlink(missing_ok=True)
-    lines = commands(offsets, pts, time_base)
     script.write_text(lines, encoding="utf-8")
     subprocess.run(
         render_command(
-            source, partial, script, stream, audio, crop=(crop, height, offsets[0]), ffmpeg=ffmpeg
+            source, partial, script, stream, audio,
+            crop=(crop[0], crop[1], moves[0][0]), ffmpeg=ffmpeg, top=moves[0][1],
         ),
         check=True,
     )
@@ -572,7 +823,7 @@ def prepared(
     partial.rename(output)
     receipt.write_text(
         json.dumps(
-            {**expected, "frames": len(offsets), "moves": lines.count(";") - 1,
+            {**expected, "frames": len(moves), "moves": lines.count(";") - 1,
              "samples": sample_shares(kinds, seconds_per_sample=float(step / rate)),
              "outputSHA256": sha256(output)}, indent=2,
         ) + "\n",

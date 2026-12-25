@@ -154,11 +154,16 @@ def test_build_refuses_another_length(tmp_path: Path, monkeypatch: pytest.Monkey
         caption_faces.build(work, movie)
 
 
-def test_build_refuses_another_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_fits_a_source_of_another_shape_into_the_canvas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     work, movie = recording(tmp_path)
     ffprobe(monkeypatch, {**VIDEO, "height": 1080})
-    with pytest.raises(ReplayError, match="not the delivery canvas's shape"):
-        caption_faces.build(work, movie)
+    faces = caption_faces.build(work, movie)
+    assert (faces["width"], faces["height"]) == (1080, 1080)
+    first = record(rows(faces["samples"], "samples")[0]["box"])
+    assert first["x"] == pytest.approx(247.5)
+    assert first["w"] == pytest.approx(112.5)
 
 
 def test_an_even_crop_width_fits_the_canvas_as_composition_does(
@@ -175,7 +180,7 @@ def test_an_even_crop_width_fits_the_canvas_as_composition_does(
     }  # fmt: skip
 
 
-def test_a_shape_two_source_pixels_off_is_refused(
+def test_a_shape_off_the_aspect_is_fitted_not_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work, movie = recording(tmp_path)
@@ -183,8 +188,10 @@ def test_a_shape_two_source_pixels_off_is_refused(
     pin(work.parent, "yolo-track", "track",
         put(work / "yolo-track-v2.json", {**track, "width": 610, "height": 1080}))  # fmt: skip
     ffprobe(monkeypatch, VIDEO)
-    with pytest.raises(ReplayError, match="not the delivery canvas's shape"):
-        caption_faces.build(work, movie)
+    faces = caption_faces.build(work, movie)
+    assert (faces["width"], faces["height"]) == (1080, 1920)
+    first = record(rows(faces["samples"], "samples")[0]["box"])
+    assert first["x"] == pytest.approx(17.70, abs=0.05)
 
 
 def test_build_refuses_a_frame_off_the_clock(

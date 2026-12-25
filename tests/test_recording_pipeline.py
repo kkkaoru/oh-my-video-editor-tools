@@ -660,12 +660,9 @@ def test_a_wide_source_without_an_orientation_follows_the_character(
         "yolo": {"step": "2"},
     }  # fmt: skip
     assert pipeline.zero_origin_source(data, root) == (
-        tmp_path / "deliveries/source-vertical/replay-42/source.mp4"
+        tmp_path / "deliveries/source-decodable/replay-42/source.mp4"
     )
-    assert calls == [
-        (tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
-         tmp_path / "deliveries/source-vertical/replay-42", (9, 16))
-    ]  # fmt: skip
+    assert calls == []  # portrait framing moved to the Viewer's live crop
 
 
 def test_a_wide_source_kept_as_it_is_on_the_portrait_canvas_is_refused(
@@ -738,12 +735,9 @@ def test_a_reframe_intent_crops_the_decodable_copy_before_the_lead_in(
         "yolo": {"step": "2"},
     }  # fmt: skip
     assert pipeline.zero_origin_source(data, root) == (
-        tmp_path / "deliveries/source-vertical/replay-42/source.mp4"
+        tmp_path / "deliveries/source-decodable/replay-42/source.mp4"
     )
-    assert calls == [
-        (tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
-         tmp_path / "deliveries/source-vertical/replay-42", "/py/n", {"step": "2"}, (9, 16))
-    ]  # fmt: skip
+    assert calls == []  # the Viewer crops live instead of baking a whole-video portrait copy
 
 
 def test_a_stacked_orientation_is_recomposed_between_the_decodable_and_lead_in_copies(

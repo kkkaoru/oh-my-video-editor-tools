@@ -186,7 +186,7 @@ def test_the_tracker_runs_the_pinned_detector_into_a_new_file(
         ["/py", "-B", "-m", "replay.yolo_track", str(tmp_path / "s.mp4"),
          str(tmp_path / "partial-track.json"), "--weights", "/w.pt", "--weights-sha256", "w" * 64,
          "--config-directory", "/c", "--work", str(tmp_path.resolve() / "edits"), "--end", "60",
-         "--step", "2", "--ffmpeg", "/ffmpeg", "--ffprobe", "/ffprobe"]
+         "--step", "2", "--batch", "32", "--ffmpeg", "/ffmpeg", "--ffprobe", "/ffprobe"]
     ]  # fmt: skip
 
 
@@ -230,7 +230,7 @@ def test_the_crop_follows_the_character_exactly_keeping_pts_and_is_reused(
     assert len(commands) == len(set(measured))
     receipt = json.loads((store / "vertical.json").read_text(encoding="utf-8"))
     assert receipt["crop"] == {"width": 102, "height": 180, "aspect": [9, 16]}
-    assert receipt["codeVersion"] == "vertical-reframe-v5"
+    assert receipt["codeVersion"] == "vertical-reframe-v10"
     assert receipt["samples"] == {
         "reliable": 0.7, "fallback": 0.0, "extrapolated": 0.3, "longestGapSeconds": 0.6
     }  # fmt: skip
@@ -423,7 +423,7 @@ def test_figures_are_looked_for_on_faceless_samples_half_a_second_apart() -> Non
     assert vertical.body_frames(faces, every=15) == [0, 16, 32]
 
 
-def test_the_figure_detector_runs_in_batches_of_eight(
+def test_the_figure_detector_runs_in_batches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     requests: list[str] = []
@@ -601,3 +601,169 @@ def test_a_profile_still_draws_the_crop_midway_toward_its_face() -> None:
         width=1920, crop=608, rate=30, loose=vertical.figure_frames(points, kinds, 600),
     )  # fmt: skip
     assert (offsets[0], offsets[-1]) == (820, 756)
+
+
+def portrait_gradient(tmp_path: Path) -> Path:
+    """A 2 s 90x160 portrait picture whose luma is its row, with a tone."""
+    output = tmp_path / "portrait.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "nullsrc=size=90x160:rate=30:d=2",
+         "-f", "lavfi", "-i", "sine=duration=2:sample_rate=48000",
+         "-vf", "geq=lum='Y':cb=128:cr=128", "-c:v", "libx264", "-qp", "0",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", str(output)],
+        check=True,
+    )  # fmt: skip
+    return output
+
+
+def top_rows(movie: Path) -> list[int]:
+    """Each frame's vertical crop offset, read back from its mean luma (its row, 96 tall)."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(movie), "-vf", "extractplanes=y", "-f", "rawvideo",
+         "-"],
+        capture_output=True, check=True,
+    ).stdout  # fmt: skip
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 96, 54).astype(np.float64)
+    return [int(value) for value in np.rint(frames.mean(axis=(1, 2)) - 47.5)]
+
+
+def test_a_portrait_crop_lies_on_the_aspect_grid_and_keeps_a_face_a_share_of_it() -> None:
+    boxes = [(380.0, 855.0, 640.0, 1182.0)] * 10
+    width, height = vertical.portrait_size(1080, 1920, (9, 16), boxes)
+    assert (width, height) == (648, 1152)
+    assert width * 16 == height * 9
+    assert vertical.portrait_size(1080, 1920, (9, 16), []) == (1080, 1920)
+
+
+def test_face_boxes_keep_the_top_left_and_size_of_each_detection() -> None:
+    found = vertical.face_boxes({"frames": [{"frame": 0, "face": [10, 20, 30, 50, 0.9]},
+                                             {"frame": 2, "face": None}]})  # fmt: skip
+    assert found == [(0, (10.0, 20.0, 30.0, 50.0), 0.9), (2, None, 0.0)]
+
+
+def test_portrait_moves_put_the_face_below_the_safe_zone_and_follow_its_x() -> None:
+    crop = (648, 1152)
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]] = [
+        (2 * index, (380.0, 855.0, 640.0, 1182.0), 0.9) for index in range(30)
+    ]
+    moves = vertical.portrait_moves(
+        boxes, frames=60, width=1080, height=1920, crop=crop, rate=30,
+        window=vertical.median_window(30.0, 2), jump=315, confirm=8, bodies={},
+    )  # fmt: skip
+    assert moves[0] == (186, 226)
+    assert all(0 <= x <= 1080 - 648 and 0 <= y <= 1920 - 1152 for x, y in moves)
+    moved: list[tuple[int, tuple[float, float, float, float] | None, float]] = [
+        (2 * index, (100.0, 855.0, 360.0, 1182.0), 0.9) for index in range(30)
+    ]
+    shifted = vertical.portrait_moves(
+        moved, frames=60, width=1080, height=1920, crop=crop, rate=30,
+        window=vertical.median_window(30.0, 2), jump=315, confirm=8, bodies={},
+    )  # fmt: skip
+    assert shifted[0] == (0, 226)
+    assert all(0 <= y <= 1920 - 1152 for _, y in shifted)
+    assert moves[-1][0] == 186
+
+
+def test_move_commands_set_x_and_y_only_when_changed() -> None:
+    found = vertical.move_commands(
+        [(4, 10), (4, 10), (6, 10), (6, 12)], [0, 1000, 2000, 3000], Fraction(1, 30000)
+    )
+    assert found == (
+        "0.000000 crop x 4;\n"
+        "0.000000 crop y 10;\n"
+        "0.050000 crop x 6;\n"
+        "0.083333 crop y 12;\n"
+    )
+
+
+def test_a_portrait_source_is_zoomed_around_its_face_keeping_pts_and_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = portrait_gradient(tmp_path)
+    digest = sha256(source)
+
+    def track(_source: Path, output: Path, *, frames: int, **_k: object) -> None:
+        faces = [[20, 60, 70, 90, 0.9]] * 30
+        output.write_text(json.dumps(evidence(source, digest, faces)), encoding="utf-8")
+
+    monkeypatch.setattr(vertical, "track", track)
+    monkeypatch.setattr(
+        vertical,
+        "detect_bodies",
+        lambda _s, frames, _t, **_k: [{"frame": frame, "bodies": []} for frame in frames],
+    )
+    store = tmp_path / "store"
+    output = vertical.prepared(
+        source, store, ffmpeg="ffmpeg", ffprobe="ffprobe", python="/py", yolo=YOLO, native="/n"
+    )
+    receipt = json.loads((store / "vertical.json").read_text(encoding="utf-8"))
+    assert receipt["crop"] == {"width": 54, "height": 96, "aspect": [9, 16]}
+    assert receipt["camera"]["topSafe"] == 0.1
+    assert receipt["camera"]["crownRatio"] == 1.5
+    assert video_pts(output, "ffprobe") == video_pts(source, "ffprobe")
+    boxes = [(2 * index, (20.0, 60.0, 70.0, 90.0), 0.9) for index in range(30)]
+    planned = vertical.portrait_moves(
+        boxes, frames=60, width=90, height=160, crop=(54, 96), rate=30,
+        window=vertical.median_window(30.0, 2), jump=27, confirm=8, bodies={},
+    )  # fmt: skip
+    assert top_rows(output) == [y for _, y in planned]
+    assert planned[0] == (18, 4)
+    # the crown (1.5 face heights above the face box top) stays at or below the safe line
+    # (10% of the crop) in every frame
+    for frame, box, _score in boxes:
+        crown = box[1] - vertical.CROWN_RATIO * (box[3] - box[1])
+        assert (crown - planned[frame][1]) >= 0.1 * 96 - 1
+    assert (store / "crop-commands.txt").read_text(encoding="utf-8").startswith(
+        "0.000000 crop x 18;\n0.000000 crop y 4;\n"
+    )
+
+
+def test_only_a_confident_face_that_fits_bounds_the_crop() -> None:
+    crop = (648, 1152)
+    assert vertical.trusted((380.0, 855.0, 640.0, 1182.0), 0.9, crop=crop)
+    assert not vertical.trusted((380.0, 855.0, 640.0, 1182.0), 0.4, crop=crop)
+    assert not vertical.trusted((0.0, 20.0, 800.0, 1000.0), 0.9, crop=crop)  # wider than the crop
+    assert not vertical.trusted((0.0, 0.0, 200.0, 900.0), 0.9, crop=crop)  # crown above the frame
+    assert not vertical.trusted((0.0, 200.0, 200.0, 1900.0), 0.9, crop=crop)  # too tall
+
+
+def test_a_held_box_is_the_last_trusted_face_over_gaps() -> None:
+    crop = (648, 1152)
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]] = [
+        (0, (380.0, 855.0, 640.0, 1182.0), 0.9),
+        (2, (0.0, 0.0, 200.0, 900.0), 0.9),  # rejected: crown above the frame
+        (4, (100.0, 855.0, 360.0, 1182.0), 0.9),
+        (6, None, 0.0),
+    ]
+    held = vertical.held_box(boxes, 8, crop=crop)
+    assert held[:4] == [(380.0, 855.0, 640.0, 1182.0)] * 4
+    assert held[4:] == [(100.0, 855.0, 360.0, 1182.0)] * 4
+
+
+def test_contain_keeps_a_trusted_face_inside_the_crop() -> None:
+    crop = (648, 1152)
+    box = (100.0, 855.0, 360.0, 1182.0)
+    assert vertical.contain((432, 0), box, width=1080, height=1920, crop=crop) == (100, 30)
+    assert vertical.contain((0, 900), box, width=1080, height=1920, crop=crop) == (0, 250)
+    assert vertical.contain((100, 30), box, width=1080, height=1920, crop=crop) == (100, 30)
+    # a face taller than the space below the safe line keeps its bottom in the crop
+    tall = (100.0, 300.0, 360.0, 1700.0)
+    x, y = vertical.contain((0, 0), tall, width=1080, height=1920, crop=crop)
+    assert y + crop[1] >= tall[3]
+    assert 0 <= y <= 1920 - 1152
+
+
+def test_portrait_moves_hold_the_face_in_every_frame_of_a_fast_swing() -> None:
+    crop = (648, 1152)
+    boxes: list[tuple[int, tuple[float, float, float, float] | None, float]] = [
+        (2 * index, (20.0, 855.0, 280.0, 1182.0), 0.9) for index in range(30)
+    ] + [(2 * index, (800.0, 855.0, 1060.0, 1182.0), 0.9) for index in range(30, 60)]
+    moves = vertical.portrait_moves(
+        boxes, frames=120, width=1080, height=1920, crop=crop, rate=30,
+        window=vertical.median_window(30.0, 2), jump=315, confirm=8, bodies={},
+    )  # fmt: skip
+    for frame, box, _score in boxes:
+        x, y = moves[frame]
+        assert 0 <= box[0] - x and box[2] <= x + crop[0]
+        crown = box[1] - vertical.CROWN_RATIO * (box[3] - box[1])
+        assert crown - y >= 0.1 * crop[1] - 1
