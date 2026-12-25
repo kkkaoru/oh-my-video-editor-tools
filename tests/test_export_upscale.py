@@ -11,6 +11,7 @@ from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from replay import export_upscale as up
@@ -644,8 +645,9 @@ def test_a_write_keeps_the_720_short_edge_when_720_is_asked_for(
     def fake_run_parts(parts: list[up.Part], movie: up.Movie, **kwargs: object) -> dict[int, str]:
         for part in parts:
             REAL_RUN(
-                ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
-                 "testsrc2=size=720x1280:rate=30:d=0.5", "-c:v", "libx264",
+                ["ffmpeg", "-nostdin", "-v", "error", "-n", "-ss",
+                 str(part.first / float(movie.rate)), "-i", str(movie.path),
+                 "-frames:v", str(part.frames), "-an", "-c:v", "libx264",
                  "-preset", "veryfast", "-pix_fmt", "yuv420p", str(part.movie)],
                 check=True)  # fmt: skip
         return {part.index: "mac" for part in parts}
@@ -711,6 +713,120 @@ def test_status_of_a_folder_with_nothing_left_is_quiet(tmp_path: Path) -> None:
     report = _capture(lambda: up.status(tmp_path))
     assert report == {"leftovers": [], "idleSeconds": 0.0, "stalled": False}
     assert up.status(tmp_path) == 0
+
+
+def test_sharpening_a_soft_noisy_part_does_not_amplify_its_flicker(tmp_path: Path) -> None:
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    parts = up.parts_of(folder, 90, 30)
+    for part in parts:
+        source = "testsrc2=size=128x224:rate=30:d=1"
+        if part.index == 1:
+            source += ",noise=alls=12:allf=t,gblur=sigma=2"
+        REAL_RUN(
+            ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", source,
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(part.movie)], check=True)  # fmt: skip
+    source = tmp_path / "source.mp4"
+    source.write_bytes(parts[1].movie.read_bytes())
+    before = up.flicker(parts[1].movie)
+    up.equalize(parts)
+    after = up.flicker(parts[1].movie)
+    # Spatial-only sharpening of the same part blows the flicker up ~7x (4.1 -> 30.0).
+    assert after <= before * 1.5
+    assert up.sharpness(parts[1].movie) >= up.sharpness(parts[0].movie) * up.SHARP_TOLERANCE
+    # A temporal average (tmix) smears motion: its frame sat closer to the previous source frame
+    # than to its own (ratio 1.36, vs 0.21 for the source). Each frame must stay its own.
+    out = up.grey_frames(parts[1].movie).astype(np.float32)
+    src = up.grey_frames(source).astype(np.float32)
+    moving = np.abs(src[1:] - src[:-1]) > 12
+    own = float(np.abs(out[1:] - src[1:])[moving].mean())
+    previous = float(np.abs(out[1:] - src[:-1])[moving].mean())
+    assert own < previous
+
+
+def test_a_part_that_starts_soft_is_not_sharpened_past_its_own_later_seconds(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    parts = up.parts_of(folder, 120, 60)
+    for part in parts:
+        source = "testsrc2=size=128x224:rate=30:d=2"
+        if part.index == 0:
+            source += ",gblur=sigma=2:enable='lt(t,0.8)'"
+        REAL_RUN(
+            ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", source,
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(part.movie)], check=True)  # fmt: skip
+    # The first second looks soft, the whole part is as sharp as its sibling: no sharpening.
+    before = up.sharpness(parts[0].movie)
+    up.equalize(parts)
+    assert up.sharpness(parts[0].movie) == before
+
+
+def test_scan_flags_a_window_that_shimmers_above_the_median(tmp_path: Path) -> None:
+    movie = tmp_path / "shimmer.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "smptebars=size=128x224:rate=30:d=4", "-vf",
+         "noise=alls=40:allf=t:enable='lt(t,0.8)'",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(movie)], check=True)  # fmt: skip
+    report = up.scan(movie)
+    flagged = report["flagged"]
+    assert isinstance(flagged, list) and flagged
+    assert all(float(str(row["start"])) < 1 for row in flagged)
+
+
+def test_scan_with_input_leaves_flicker_the_input_already_has(tmp_path: Path) -> None:
+    noisy = tmp_path / "noisy.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "smptebars=size=128x224:rate=30:d=4", "-vf",
+         "noise=alls=40:allf=t:enable='lt(t,0.8)'",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(noisy)], check=True)  # fmt: skip
+    plain = tmp_path / "plain.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "smptebars=size=128x224:rate=30:d=4",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(plain)], check=True)  # fmt: skip
+    assert up.scan(noisy)["flagged"]
+    assert up.scan(noisy, input=noisy)["flagged"] == []
+    assert up.scan(noisy, input=plain)["flagged"]
+
+
+def test_verify_refuses_a_receipt_whose_scan_flagged_shimmer(tmp_path: Path) -> None:
+    receipt = tmp_path / "out.mp4.upscale.json"
+    receipt.write_text(
+        json.dumps({"version": 1, "upscaled": True, "shortEdge": 1080,
+                    "outputSize": [1080, 1890], "outputFrames": 30, "inputFrames": 30,
+                    "parts": [{"index": 0, "frames": 30, "backend": "mac"}],
+                    "scan": {"flagged": [{"start": 6.0, "end": 7.0, "flicker": 3.9}]}}) + "\n",
+        encoding="utf-8")  # fmt: skip
+    assert up.verify(receipt) == 1
+
+
+def test_scan_flags_motion_ghosting_but_not_spatial_sharpening(tmp_path: Path) -> None:
+    """A temporal filter smears a moving picture across frames; the scan must name the window."""
+    source = tmp_path / "moving.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "testsrc2=size=256x448:rate=30:d=3", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", str(source)], check=True)  # fmt: skip
+    ghosted = tmp_path / "ghosted.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", str(source),
+         "-vf", "tmix=frames=5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(ghosted)], check=True)  # fmt: skip
+    clean = tmp_path / "clean.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", str(source),
+         "-vf", "hqdn3d=1.5:1.5:0:0,unsharp=5:5:2.0:5:5:0.0", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", str(clean)], check=True)  # fmt: skip
+    flagged = up.scan(ghosted, input=source)["flagged"]
+    assert isinstance(flagged, list) and flagged
+    assert any("ghosting" in str(row.get("reason")) for row in flagged)
+    clean_flagged = up.scan(clean, input=source)["flagged"]
+    assert isinstance(clean_flagged, list)
+    assert not [row for row in clean_flagged if "ghosting" in str(row.get("reason"))]
 
 
 def _capture(call: Callable[[], int]) -> dict[str, object]:

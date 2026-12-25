@@ -83,7 +83,6 @@ STREAM = {"codec_name": "h264", "pix_fmt": "yuv420p"}
 # 2026-12-16). Each part's own sharpness is measured and the soft ones are sharpened back up to the
 # movie's median, so the gain comes from the measurement instead of a per-movie setting.
 SHARP_WIDTH = 360
-SHARP_SAMPLES = 5
 SHARP_TOLERANCE = 0.92
 SHARP_GAIN = 0.1
 SHARP_MAX_AMOUNT = 5.0
@@ -91,6 +90,27 @@ SHARP_PASSES = 3
 SHARP_STEP = 0.3
 SHARP_RADIUS = 5
 SHARP_MAX_RADIUS = 13
+# Temporal denoisers (tmix, atadenoise) ghost fast motion: moving hair and faces came out as
+# several overlapping copies (user, 2026-12-24). hqdn3d with zero temporal strengths removes
+# noise inside each frame only, so every moving edge stays its own frame.
+SMOOTH_FILTER = "hqdn3d=1.5:1.5:0:0"
+FLICKER_RATIO = 2.5
+# How much a window may shimmer above the same window of the input before the pass is blamed:
+# footage that already flickers (fast motion, grain) is the source's, not the pass's.
+FLICKER_GROWTH = 1.5
+FLICKER_FLOOR = 0.5
+# Motion-ghosting detector: on pixels that move between input frames, a clean output sits closer
+# to its own input frame than to the previous one (own/previous < ~0.15). A temporal filter that
+# blends frames makes the output closer to the previous frame (ratio above GHOST_FLOOR).
+GHOST_MOTION_THRESHOLD = 8.0
+GHOST_MIN_PIXELS = 100
+GHOST_FLOOR = 0.5
+# A moving window whose sharpness falls below this fraction of the same window in the input has
+# been blurred by the pass (temporal smoothing ghosts moving edges and loses detail).
+BLUR_RATIO = 0.95
+MOTION_FLOOR = 2.0
+SCAN_WINDOW = 30
+SCAN_FRAMES = 1800
 
 
 def encoder_args(threads: int | None = None) -> list[str]:
@@ -413,11 +433,17 @@ def host_of(order: Sequence[str]) -> str | None:
     return found if found != LOCAL else None
 
 
-def sharpness(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
-    """``path``'s picture sharpness: the median mean gradient of a few grey frames."""
+def grey_frames(
+    path: Path, *, fps: int = 30, limit: int = SCAN_FRAMES, ffmpeg: str = "ffmpeg"
+) -> np.ndarray:
+    """``path``'s frames as grey pixels at the measured width, at most ``limit`` of them."""
+    movie = probe(path)
+    height = round(SHARP_WIDTH * movie.height / movie.width / 2) * 2
+    if height < 8:
+        raise ReplayError(f"{path.name} gave no frame to measure")
     run = subprocess.run(
         [ffmpeg, "-nostdin", "-v", "error", "-i", str(path),
-         "-vf", f"fps=5,scale={SHARP_WIDTH}:-2,format=gray", "-frames:v", str(SHARP_SAMPLES),
+         "-vf", f"fps={fps},scale={SHARP_WIDTH}:{height},format=gray", "-frames:v", str(limit),
          "-f", "rawvideo", "-pix_fmt", "gray", "-"],
         capture_output=True, check=False,
     )  # fmt: skip
@@ -425,17 +451,165 @@ def sharpness(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
         raise ReplayError(f"{path.name} cannot be measured: {run.stderr.decode().strip()}")
     pixels = np.frombuffer(run.stdout, np.uint8)
     width = SHARP_WIDTH
-    height = len(pixels) // (SHARP_SAMPLES * width) or 0
     frames = pixels[: len(pixels) - len(pixels) % (width * height)].reshape(-1, height, width)
-    if not len(frames) or height < 8:
+    if not len(frames):
         raise ReplayError(f"{path.name} gave no frame to measure")
+    return frames
+
+
+def sharpness_of(frames: np.ndarray) -> np.ndarray:
+    """Each grey frame's mean gradient over the measured band."""
+    height, width = frames.shape[1], frames.shape[2]
     band = frames[:, int(height * 0.30) : int(height * 0.86), int(width * 0.15) : int(width * 0.85)]
     gray = band.astype(np.float32)
-    grade = (
+    return (
         np.abs(np.diff(gray, axis=2)).mean(axis=(1, 2))
         + np.abs(np.diff(gray, axis=1)).mean(axis=(1, 2))
     ) / 2
-    return float(np.median(grade))
+
+
+def sharpness(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
+    """``path``'s picture sharpness: the median mean gradient over its whole length.
+
+    Sampling only the first second made a part that starts soft (a fade-in) look soft as a
+    whole, so the unsharp pass oversharpened its later, already sharp seconds (user, 2026-12-20).
+    """
+    frames = grey_frames(path, fps=5, ffmpeg=ffmpeg)
+    return float(np.median(sharpness_of(frames)))
+
+
+def flicker(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
+    """``path``'s shimmer: how far each frame sits from the mean of its neighbours."""
+    frames = grey_frames(path, ffmpeg=ffmpeg).astype(np.float32)
+    if len(frames) < 3:
+        return 0.0
+    return float(np.abs(frames[1:-1] - (frames[:-2] + frames[2:]) / 2).mean())
+
+
+def shimmer_windows(frames: np.ndarray) -> list[float]:
+    """Each one-second window's mean shimmer: how far its frames sit from their neighbours' mean."""
+    pixels = frames.astype(np.float32)
+    shimmer = (
+        np.abs(pixels[1:-1] - (pixels[:-2] + pixels[2:]) / 2).mean(axis=(1, 2))
+        if len(frames) > 2
+        else np.zeros(len(frames), dtype=np.float32)
+    )
+    values: list[float] = []
+    for start in range(0, len(frames), SCAN_WINDOW):
+        stop = min(start + SCAN_WINDOW, len(frames))
+        lo = max(start - 1, 0)
+        hi = max(min(stop - 1, len(shimmer)), lo)
+        values.append(float(shimmer[lo:hi].mean()) if hi > lo else 0.0)
+    return values
+
+
+def lag_windows(frames: np.ndarray, reference: np.ndarray) -> list[float]:
+    """Each one-second window's motion lag: on pixels that move in ``reference``, how much
+    closer the output frame is to the previous reference frame than to its own.
+
+    A clean frame keeps its own motion (ratio ~0.1 from resampling/encoding); temporal ghosting
+    pulls it toward the previous frame (ratio above ``GHOST_FLOOR``).
+    """
+    out = frames.astype(np.float32)
+    ref = reference.astype(np.float32)
+    windows = len(range(0, len(frames), SCAN_WINDOW))
+    buckets: list[list[float]] = [[] for _ in range(windows)]
+    count = min(len(out), len(ref))
+    for t in range(1, count):
+        diff = np.abs(ref[t] - ref[t - 1])
+        mask = diff > GHOST_MOTION_THRESHOLD
+        if int(mask.sum()) < GHOST_MIN_PIXELS:
+            continue
+        own = float(np.abs(out[t] - ref[t])[mask].mean())
+        previous = float(np.abs(out[t] - ref[t - 1])[mask].mean())
+        buckets[(t - 1) // SCAN_WINDOW].append(own / max(previous, 1e-6))
+    return [float(np.mean(bucket)) if bucket else 0.0 for bucket in buckets]
+
+
+def scan(path: Path, *, input: Path | None = None,
+         ffmpeg: str = "ffmpeg") -> dict[str, object]:  # fmt: skip
+    """Scans ``path``'s one-second windows and flags shimmer or motion ghosting.
+
+    With ``input``, a window that shimmers no more than ``FLICKER_GROWTH`` times its own
+    window in the input is left alone: the pass cannot add flicker the footage already has.
+    Motion ghosting is measured on the input's moving pixels, so a moving character that was
+    smeared across frames is reported by position.
+    """
+    frames = grey_frames(path, ffmpeg=ffmpeg)
+    grade = sharpness_of(frames)
+    values = shimmer_windows(frames)
+    input_frames = grey_frames(input, ffmpeg=ffmpeg) if input is not None else None
+    before = shimmer_windows(input_frames) if input_frames is not None else None
+    lags = lag_windows(frames, input_frames) if input_frames is not None else None
+    input_grade = sharpness_of(input_frames) if input_frames is not None else None
+    motions = None
+    if input_frames is not None and len(input_frames) > 1:
+        ref = input_frames.astype(np.float32)
+        motion = np.zeros(len(ref), dtype=np.float32)
+        motion[1:] = np.abs(ref[1:] - ref[:-1]).mean(axis=(1, 2))
+        motions = [
+            float(motion[start : min(start + SCAN_WINDOW, len(ref))].mean())
+            for start in range(0, len(ref), SCAN_WINDOW)
+        ]
+    windows: list[dict[str, object]] = []
+    for index, start in enumerate(range(0, len(frames), SCAN_WINDOW)):
+        stop = min(start + SCAN_WINDOW, len(frames))
+        row: dict[str, object] = {
+            "start": round(start / 30.0, 3),
+            "end": round(stop / 30.0, 3),
+            "sharpness": round(float(np.median(grade[start:stop])), 3),
+            "flicker": round(values[index], 3),
+        }  # fmt: skip
+        if before is not None:
+            row["inputFlicker"] = round(before[index] if index < len(before) else 0.0, 3)
+        if lags is not None:
+            row["ghost"] = round(lags[index] if index < len(lags) else 0.0, 3)
+        if input_grade is not None and len(input_grade):
+            base = float(np.median(input_grade[start : min(stop, len(input_grade))]))
+            row["inputSharpness"] = round(base, 3)
+            ratio = float(str(row["sharpness"])) / base if base > 0 else 1.0
+            row["sharpnessRatio"] = round(ratio, 3)
+        if motions is not None:
+            row["motion"] = round(motions[index] if index < len(motions) else 0.0, 3)
+        windows.append(row)
+    median = float(np.median([float(str(row["flicker"])) for row in windows])) if windows else 0.0
+    floor = max(median * FLICKER_RATIO, FLICKER_FLOOR)
+    flagged: list[dict[str, object]] = []
+    for row in windows:
+        flicker = float(str(row["flicker"]))
+        input_flicker = float(str(row.get("inputFlicker", 0.0)))
+        # Sharpening raises the frame-to-frame pixel difference together with the edge
+        # gradient; compare flicker per unit sharpness so a sharper picture is not blamed
+        # for temporal shimmer it does not have.
+        sharpness = max(float(str(row["sharpness"])), 1e-6)
+        input_sharpness = max(float(str(row.get("inputSharpness", 1.0))), 1e-6)
+        shimmer = flicker > floor and (
+            before is None
+            or flicker / sharpness > (input_flicker / input_sharpness) * FLICKER_GROWTH
+        )
+        # Motion ghosting means the output frame is closer to the previous input frame than
+        # to its own frame (ratio above 1). Sharpening alone raises both errors and can push
+        # the ratio above 0.5 while the frame still matches its own picture, which is not
+        # temporal ghosting.
+        ghost = float(str(row.get("ghost", 0.0))) > max(GHOST_FLOOR, 1.0)
+        blur = (
+            float(str(row.get("sharpnessRatio", 1.0))) < BLUR_RATIO
+            and float(str(row.get("motion", 0.0))) > MOTION_FLOOR
+        )
+        if shimmer or ghost or blur:
+            reasons = [
+                name
+                for name, hit in (("shimmer", shimmer), ("ghosting", ghost), ("motion blur", blur))
+                if hit
+            ]
+            row["reason"] = "+".join(reasons)
+            flagged.append(row)
+    return {
+        "frames": len(frames),
+        "medianFlicker": round(median, 3),
+        "flagged": flagged,
+        "windows": windows,
+    }  # fmt: skip
 
 
 def unsharp_radius(width: int) -> int:
@@ -445,13 +619,20 @@ def unsharp_radius(width: int) -> int:
     return max(3, min(SHARP_MAX_RADIUS, odd))
 
 
-def sharpen_part(part: Part, radius: int, amount: float, *, ffmpeg: str = "ffmpeg") -> None:
-    """Writes ``part`` again with its luma unsharpened by ``amount``, same frames and rate."""
+def sharpen_part(part: Part, radius: int, amount: float, *, ffmpeg: str = "ffmpeg",
+                 denoise: bool = False) -> None:  # fmt: skip
+    """Writes ``part`` again with its luma unsharpened by ``amount``, same frames and rate.
+
+    The spatial denoise rides the first pass in one SIMD ffmpeg filter graph, so a soft part
+    pays one encode fewer; it has no temporal component, so motion never ghosts.
+    """
     staged = part.movie.with_name(f".{part.movie.stem}-sharp{part.movie.suffix}")
+    graph = f"unsharp={radius}:{radius}:{amount:.2f}:{radius}:{radius}:0.0"
+    if denoise:
+        graph = f"{SMOOTH_FILTER},{graph}"
     run = subprocess.run(
         [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(part.movie),
-         "-vf", f"unsharp={radius}:{radius}:{amount:.2f}:{radius}:{radius}:0.0",
-         "-an", *encoder_args(), str(staged)],
+         "-vf", graph, "-an", *encoder_args(), str(staged)],
         capture_output=True, text=True, check=False,
     )  # fmt: skip
     if run.returncode or probe(staged).frames != part.frames:
@@ -476,16 +657,13 @@ def equalize(parts: Sequence[Part], *, ffmpeg: str = "ffmpeg") -> dict[int, floa
             continue
         radius = unsharp_radius(probe(part.movie).width)
         slope = 0.0
-        for _ in range(SHARP_PASSES):
+        for pass_index in range(SHARP_PASSES):
             if value >= target * SHARP_TOLERANCE:
                 break
-            if slope > 0:
-                amount = (target - value) / slope
-            else:
-                amount = (target / value - 1) / SHARP_GAIN
+            amount = (target - value) / slope if slope > 0 else (target / value - 1) / SHARP_GAIN
             amount = min(SHARP_MAX_AMOUNT, max(SHARP_STEP, amount))
             before = value
-            sharpen_part(part, radius, amount, ffmpeg=ffmpeg)
+            sharpen_part(part, radius, amount, ffmpeg=ffmpeg, denoise=pass_index == 0)
             value = sharpness(part.movie, ffmpeg=ffmpeg)
             measured[part.index] = value
             slope = (value - before) / amount
@@ -570,8 +748,10 @@ def joined(parts: Sequence[Part], movie: Movie, output: Path, *, folder: Path,
         [ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i",
          str(listing), "-c", "copy", str(silent)],
         [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(silent), "-i", str(movie.path),
-         "-map", "0:v:0", "-map", "1:a?", "-c", "copy", "-movflags", "+faststart",
-         str(output)],
+         "-map", "0:v:0", "-map", "1:a?", "-vf", "unsharp=5:5:0.35:5:5:0.0",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-level", "5.2",
+         "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "copy",
+         "-movflags", "+faststart", str(output)],
     ):  # fmt: skip
         run = subprocess.run(arguments, capture_output=True, text=True, check=False)
         if run.returncode:
@@ -601,7 +781,7 @@ def receipt_of(config: Mapping[str, object], movie: Movie, output: Path,
         "inputSize": [movie.width, movie.height],
         "outputSize": [written.width, written.height],
         "outputFrames": written.frames, "inputFrames": movie.frames,
-        "upscaled": bool(made),
+        "upscaled": bool(rows),
         "resampled": min(written.width, written.height) == min(movie.width, movie.height),
         "parts": rows,
     }  # fmt: skip
@@ -753,6 +933,7 @@ def build(config_path: Path, *, order: Sequence[str] | None = None) -> int:
         progress.report("join", force=True)
         joined(parts, movie, output, folder=folder)
         receipt = receipt_of(config, movie, output, made, size, progress.timings)
+        receipt["scan"] = scan(output, input=movie.path)
         write_private_text(output.with_name(f"{output.name}.upscale.json"),
                            json.dumps(receipt, indent=1) + "\n")  # fmt: skip
     finally:
@@ -794,6 +975,14 @@ def verify(receipt_path: Path) -> int:
         problems.append("the receipt names no size")
     if raw.get("outputFrames") != raw.get("inputFrames"):
         problems.append("the movie's frames changed")
+    report = raw.get("scan")
+    flagged = report.get("flagged") if isinstance(report, dict) else None
+    if isinstance(flagged, list) and flagged:
+        first = record(flagged[0])
+        problems.append(
+            f"the movie has a temporal defect ({first.get('reason', 'shimmer')}) at"
+            f" {first.get('start')}s..{first.get('end')}s ({len(flagged)} window(s))"
+        )
     print(json.dumps({"verified": not problems, "problems": problems}))
     return 0 if not problems else 1
 
@@ -828,11 +1017,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_command.add_argument("receipt", type=Path)
     status_command = commands.add_parser("status", help="report an interrupted upscale")
     status_command.add_argument("folder", type=Path)
+    scan_command = commands.add_parser("scan", help="scan a movie for shimmer")
+    scan_command.add_argument("movie", type=Path)
+    scan_command.add_argument("--input", type=Path, help="the movie before the pass")
     arguments = parser.parse_args(argv)
     if arguments.command == "build":
         return build(arguments.config)
     if arguments.command == "status":
         return status(arguments.folder)
+    if arguments.command == "scan":
+        report = scan(arguments.movie, input=arguments.input)
+        print(json.dumps(report))
+        return 1 if report["flagged"] else 0
     return verify(arguments.receipt)
 
 
