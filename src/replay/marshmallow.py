@@ -310,6 +310,15 @@ def build(
     shutil.copyfile(image, stand_in)
     rate = caption_plan.integer(plan["rate"], "rate")
     spans = intervals(caption_plan.integer(plan["frames"], "frames"), [(start, end)], rate)
+    sidecar = directory / f"{movie.stem}{SUFFIX}"
+    previous = {}
+    if sidecar.is_file():
+        try:
+            loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = {}
+        if isinstance(loaded, dict):
+            previous = loaded
     document = {
         "version": VERSION,
         "movie": movie.name,
@@ -332,7 +341,18 @@ def build(
         ),
         "intervals": spans,
     }
-    sidecar = directory / f"{movie.stem}{SUFFIX}"
+    # Keep the card's own saved position and safe margins when regenerating its image/text.
+    for key in (
+        "positionMode",
+        "offsetX",
+        "offsetY",
+        "safeLeft",
+        "safeRight",
+        "safeTop",
+        "safeBottom",
+    ):
+        if key in previous:
+            document[key] = previous[key]
     sidecar.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return image, sidecar
 
