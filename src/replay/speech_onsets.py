@@ -40,7 +40,7 @@ FRAME_SECONDS = 320 / SAMPLE_RATE  # the model's convolution stride: 5 * 2**6 sa
 BLANK = 0
 WEAK_LOG_PROBABILITY = -4.0
 # No acoustic event: never aligned (mirrors asr_ctc_label_refine).
-UNVOICED = frozenset("。、，．！？!?…・「」『』（）()〜~ー")
+UNVOICED = frozenset("。、，．！？!?…・「」『』（）()[]［］【】〜~ー")
 # A window ends at a pause this long or at this span, and reaches this far around its speech.
 PAUSE_SECONDS, WINDOW_SECONDS, PAD_SECONDS = 1.5, 20.0, 0.5
 # A late voice can sit this far past its recognized end; the window reaches that far when free.

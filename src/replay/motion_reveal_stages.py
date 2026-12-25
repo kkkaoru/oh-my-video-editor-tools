@@ -35,7 +35,7 @@ from pathlib import Path
 
 import regex
 
-from replay.caption_display_hold import CHAIN_GAP, held_frames, reveal_tail
+from replay.caption_display_hold import CHAIN_GAP, held_frames, reemits, reveal_tail
 from replay.caption_style_defaults import MOTION_ENTRANCE
 from replay.core import ReplayError
 from replay.motion_caption import (
@@ -131,7 +131,8 @@ def extends(previous: Stage, following: Stage, *, rate: int) -> bool:
 
 def chains(stages: Sequence[Stage], *, rate: int) -> list[list[Stage]]:
     grouped: list[list[Stage]] = []
-    for stage in stages:
+    spans = [(stage.text, stage.start, stage.end) for stage in stages]
+    for index, stage in enumerate(stages):
         if grouped:
             last = grouped[-1][-1]
             before, after = last.text.replace("\n", ""), stage.text.replace("\n", "")
@@ -139,7 +140,7 @@ def chains(stages: Sequence[Stage], *, rate: int) -> list[list[Stage]]:
                 # Paging can re-emit a page from shorter text than it already showed (measured:
                 # ``ミニ同士ちびみ`` then ``ミニ`` 3 frames later). That adds no words and drawing
                 # it as a title re-animates text already on screen.
-                if before.startswith(after):
+                if before.startswith(after) and reemits(spans, index, before, rate=rate):
                     continue
                 if extends(last, stage, rate=rate):
                     grouped[-1].append(stage)

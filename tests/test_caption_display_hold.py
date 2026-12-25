@@ -59,6 +59,11 @@ def test_held_frames_never_end_earlier() -> None:
     assert hold.held_frames([("あい", 0, 30), ("う", 30, 45)], rate=30, limit=45) == [30, 45]
 
 
+def test_zero_length_speech_does_not_divide_by_zero() -> None:
+    assert hold.required("え", F(1), F(1)) == hold.MIN_DISPLAY
+    assert hold.held_end("え", F(1), F(1), following=FAR, rate=30) == F(1) + hold.MIN_DISPLAY
+
+
 def test_spaces_and_line_breaks_are_not_read() -> None:
     assert hold.characters("あい\nう え") == 4
 

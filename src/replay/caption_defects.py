@@ -16,9 +16,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from replay import caption_plan
 from replay.caption_edits import keyed
 from replay.caption_style_defaults import MAX_CAPTION_LINES, REFERENCE_FONT_SIZE
 from replay.clip import read_srt
+from replay.core import ReplayError
 
 # A line may not open or close on a mark that only joins what follows or precedes it.
 CLOSING = "、。，．）)」』】〉》”’"
@@ -357,6 +359,73 @@ def flattened(cues: Sequence[dict[str, Any]], titles: Sequence[dict[str, Any]]) 
     return found
 
 
+def reveal(plan: dict[str, Any]) -> list[Finding]:
+    """Pages whose words flash, stall, or start/end on a mark (reveal animation defects).
+
+    Only a plan carrying grapheme onsets can be measured; a partial plan (a test fixture or an
+    edit stub) is left alone rather than refused.
+    """
+    titles = plan.get("titles")
+    if not isinstance(titles, list) or not titles:
+        return []
+    if not isinstance(titles[0], dict) or "graphemeFrames" not in titles[0]:
+        return []
+    try:
+        validated = caption_plan.validate(plan)
+    except ReplayError:
+        return []
+    rows = caption_plan.rows(validated["titles"], "titles")
+    found: list[Finding] = []
+    for item in caption_plan.crammed_pages(validated):
+        if not item["fixable"]:
+            continue
+        title = rows[int(item["index"])]
+        start, end = int(title["startFrame"]), int(title["endFrame"])
+        found.append(
+            Finding(
+                "flash-reveal",
+                start,
+                end,
+                str(item["text"]),
+                f"{item['graphemesPerSecond']} graphemes/s, burst {item['burstRun']}",
+            )
+        )
+    for item in caption_plan.stalled_pages(validated):
+        title = rows[int(item["index"])]
+        found.append(
+            Finding(
+                "stalled-reveal",
+                int(title["startFrame"]),
+                int(title["endFrame"]),
+                str(item["text"]),
+                f"{item['grapheme']} held {item['heldSeconds']} s, {item['unshown']} behind",
+            )
+        )
+    for item in caption_plan.leading_marks(validated):
+        title = rows[int(item["index"])]
+        found.append(
+            Finding(
+                "leading-mark",
+                int(title["startFrame"]),
+                int(title["endFrame"]),
+                str(item["text"]),
+                f"starts on {item['mark']}",
+            )
+        )
+    for item in caption_plan.ending_marks(validated):
+        title = rows[int(item["index"])]
+        found.append(
+            Finding(
+                "ending-mark",
+                int(title["startFrame"]),
+                int(title["endFrame"]),
+                str(item["text"]),
+                f"ends on {item['mark']}",
+            )
+        )
+    return found
+
+
 def audited(
     plan: dict[str, Any], edits: dict[str, Any], cues: Sequence[dict[str, Any]]
 ) -> list[Finding]:
@@ -371,6 +440,7 @@ def audited(
         *broken(shown),
         *rewrapped(plan),
         *late(shown, int(plan["rate"])),
+        *reveal(plan),
     ]
 
 

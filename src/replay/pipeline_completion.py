@@ -36,7 +36,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from replay import caption_absence, caption_edits, caption_plan, caption_revision, movie_decode
-from replay.caption_display_hold import CHAIN_GAP
+from replay.caption_display_hold import CHAIN_GAP, reemits
 from replay.caption_timing import strip_full_stops
 from replay.core import ReplayError
 from replay.delivery_output_names import delivery_stem
@@ -85,6 +85,7 @@ def chains(candidate: Path) -> list[tuple[str, int, int, str]]:
     if not isinstance(rows, list) or not rows:
         raise ReplayError("The placement candidate has no cues")
     shown: list[tuple[str, int, int, float, float, str]] = []
+    spans: list[tuple[str, int, int]] = []
     for raw in rows:
         item = record(raw)
         cue = record(item["cue"])
@@ -95,13 +96,14 @@ def chains(candidate: Path) -> list[tuple[str, int, int, str]]:
         # and drop a real short utterance that repeats the previous page's start.
         start = math.ceil(float(str(cue["start"])) * RATE)
         end = math.ceil(float(str(cue["end"])) * RATE)
+        spans.append((text, start, end))
         x, y = float(str(item["x"])), float(str(item["y"]))
         if shown:
             last = shown[-1]
             before = last[0].replace("\n", "")
             if last[2] <= start <= last[2] + round(CHAIN_GAP * RATE):
                 # A page re-emitted from shorter text adds no words (see motion_reveal_stages).
-                if before.startswith(flat):
+                if before.startswith(flat) and reemits(spans, len(spans) - 1, before, rate=RATE):
                     continue
                 if flat.startswith(before):
                     shown[-1] = (text, last[1], end, x, y, last[5])

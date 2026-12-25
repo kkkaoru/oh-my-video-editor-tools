@@ -66,13 +66,14 @@ def test_a_pause_the_page_does_not_reach_is_left_alone() -> None:
     assert cr.split_at_silences([SPANNING], [(5.0, 5.8)], RATE) == [SPANNING]
 
 
-def test_a_page_without_a_phrase_end_across_the_pause_ends_where_the_voice_stops(
+def test_a_page_without_a_phrase_end_splits_at_the_silence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(cr, "phrase_end", lambda _text, _index: False)
-    parts = cr.split_at_silences([SPANNING], QUIET, RATE)
-    assert len(parts) == 1
-    assert int(str(parts[0]["endFrame"])) == QUIET_FRAME
+    page = title("そうですね、首輪です", 0, 60, [0, 2, 4, 6, 8, 10, 36, 39, 42, 45])
+    assert [kind for _, kind, _ in findings([page])] == ["silence inside"]
+    parts = cr.split_at_silences([page], QUIET, RATE)
+    assert [part["text"] for part in parts] == ["そうですね、", "首輪です"]
     assert findings(parts) == []
 
 
@@ -84,12 +85,32 @@ def test_a_pause_that_already_ends_the_page_splits_nothing(
     assert cr.split_at_silences([ended], QUIET, RATE) == [ended]
 
 
-def test_a_boundary_inside_a_silence_is_pinned_to_it() -> None:
+def test_a_boundary_inside_a_silence_is_pinned_and_held_before_the_next_voice() -> None:
     left = title("そうですね、", 0, 18, [0, 3, 6, 9, QUIET_FRAME, QUIET_FRAME])
     right = title("首輪", VOICE_FRAME, 45, [VOICE_FRAME, 36])
     pinned = cr.pin_silences([left, right], QUIET, RATE)
-    assert int(str(pinned[0]["endFrame"])) == QUIET_FRAME
+    # Held into the silence to the minimum display, ending MIN_GAP_FRAMES before the next voice.
+    assert int(str(pinned[0]["endFrame"])) == VOICE_FRAME - 2
     assert int(str(pinned[1]["startFrame"])) == VOICE_FRAME
+
+
+def test_a_trailing_unspoken_mark_is_shown_before_the_silence() -> None:
+    """'?' after a pause belongs to the word before it, not held across the silence."""
+    page = title("あははん?", 0, 45, [0, 3, 6, 9, 36])
+    parts = cr.split_at_silences([page], QUIET, RATE)
+    assert len(parts) == 1
+    assert parts[0]["text"] == "あははん?"
+    assert int(str(parts[0]["endFrame"])) == VOICE_FRAME - 2
+    assert max(int(str(f)) for f in parts[0]["graphemeFrames"]) < QUIET_FRAME
+
+
+def test_a_short_page_before_a_silence_is_held_into_it() -> None:
+    page = title("そう、首輪", 0, 60, [0, 3, 6, 36, 39])
+    parts = cr.split_at_silences([page], QUIET, RATE)
+    assert [p["text"] for p in parts] == ["そう、", "首輪"]
+    # The left page ends at the silence start but is held into the gap before the next voice.
+    assert int(str(parts[0]["endFrame"])) == VOICE_FRAME - 2
+    assert int(str(parts[0]["endFrame"])) > QUIET_FRAME
 
 
 def test_a_boundary_past_the_voice_is_left_alone() -> None:
@@ -246,6 +267,13 @@ def test_a_page_with_no_sentence_end_inside_is_left_alone(
 
 def test_a_page_reading_across_a_silence_is_reported() -> None:
     assert [kind for _, kind, _ in findings([SPANNING])] == ["silence inside"]
+
+
+def test_silence_findings_count_drops_to_zero_after_the_split() -> None:
+    page = title("そうですね、首輪です", 0, 60, [0, 2, 4, 6, 8, 10, 36, 39, 42, 45])
+    assert len(findings([page])) == 1
+    parts = cr.split_at_silences([page], QUIET, RATE)
+    assert len(findings(parts)) == 0
 
 
 def test_a_clean_page_reports_nothing() -> None:

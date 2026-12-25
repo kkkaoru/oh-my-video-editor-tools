@@ -793,6 +793,13 @@ it("keeps an edited title's own onsets as the native reader does", () => {
   expect(retimed("ここ", 5, 50, null, [0, 1])).toStrictEqual([5, 5]);
 });
 
+it("shows a bracket on the previous grapheme's onset, as the native reader does", () => {
+  expect(retimed("（笑）です[はい]", 100, 200, null, [10, 3])).toStrictEqual([
+    100, 103, 103, 110, 113, 113, 120, 123, 123,
+  ]);
+  expect(retimed("「あ」", 100, 200, null, [10, 3])).toStrictEqual([100, 103, 103]);
+});
+
 it("applies an edit to its title line breaks aside, as the native reader does", () => {
   const base = { version: 1, titles: [], offsetX: 0, offsetY: 0, spacing: 0, icons: {} };
   const edit = (text: string, speaker = "left", startFrame = 10) => ({
@@ -1017,6 +1024,30 @@ it("applies the viewers' caption edits as the native reader does", () => {
   expect(() => parsePlan({ ...planV2(), edits: { version: 2 } })).toThrow(
     "unsupported caption edits",
   );
+});
+
+it("trims an inserted version-1 caption against the unassigned caption it overlaps", () => {
+  const edits = {
+    version: 1,
+    titles: [],
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+    added: [{ text: "追加", startFrame: 110, endFrame: 125, dx: 0, dy: 0 }],
+  };
+  const edited = parsePlan({ ...fixture(), edits });
+  expect(
+    edited.titles.map((title: { text: string; startFrame: number; endFrame: number }) => [
+      title.text,
+      title.startFrame,
+      title.endFrame,
+    ]),
+  ).toStrictEqual([
+    ["ふぅ", 14, 34],
+    ["なんかミスっ\nてないかなぁ", 40, 110],
+    ["追加", 110, 120],
+    ["来てくれてありがとう\nございます", 120, 157],
+  ]);
 });
 
 it("moves one edited title by its own dx and dy", () => {

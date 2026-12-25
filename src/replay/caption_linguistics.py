@@ -22,7 +22,7 @@ DEPENDENT_PARTS = frozenset({"助詞", "助動詞"})
 MAX_TEXT_LENGTH = 8192
 READING_FEATURE = 7  # IPADIC: the reading of a morpheme
 KANA_SHIFT = 0x60  # from hiragana to the katakana of the same sound
-UNSPOKEN_MARKS = frozenset("、。!?！？,.・「」『』…ー~〜-")
+UNSPOKEN_MARKS = frozenset("、。!?！？,.・「」『』（）()[]［］【】…ー~〜-")
 MAX_LAYOUT_CANDIDATES = 65_536
 DICTIONARY_PATH = Path("edits/models/vibrato/system.dic")
 DICTIONARY_SHA256 = "f3ddd9cacbd6eff696e49bb9266824eed28dceaa89c55e75e4a13384cc7f9d02"
@@ -727,11 +727,13 @@ def _atomic_group(
 @lru_cache(maxsize=256)
 def semantic_break(previous: str, following: str) -> bool:
     """Start a fresh page for an independent interjection or completed clause."""
+    if not previous or not following:
+        return False
     boundaries(previous)
     boundaries(following)
     before = tuple(_tokenizer().tokenize(previous))[-1].feature().split(",")
     after = _tokenizer().tokenize(following)[0].feature().split(",")
-    return after[0] == "感動詞" or before[1] == "終助詞"
+    return after[0] == "感動詞" or "終助詞" in before[1].split("／")
 
 
 def main() -> None:

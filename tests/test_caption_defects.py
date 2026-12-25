@@ -15,6 +15,7 @@ from replay.caption_defects import (
     late,
     main,
     overlaps,
+    reveal,
     rewrapped,
     stale,
 )
@@ -184,6 +185,33 @@ def test_a_cue_that_dropped_the_plans_break_is_named() -> None:
     ]
     kept = flattened([{"start": 0.3, "end": 1.3, "text": "もうかわいくない\nほんとに"}], titles)
     assert kept == []
+
+
+def test_reveal_names_a_stalled_and_a_flash_page() -> None:
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "caption-plan-v1.json").read_text(encoding="utf-8")
+    )
+    base = fixture["titles"][0]
+    stalled = {
+        **base,
+        "text": "コンテンツを",
+        "startFrame": 0,
+        "endFrame": 30,
+        "graphemeFrames": [0, 20, 22, 24, 26, 28],
+    }
+    assert [
+        (one.kind, one.text) for one in reveal({**fixture, "frames": 300, "titles": [stalled]})
+    ] == [("stalled-reveal", "コンテンツを")]
+    flash = {
+        **base,
+        "text": "コンテンツを",
+        "startFrame": 0,
+        "endFrame": 30,
+        "graphemeFrames": [0] * 6,
+    }
+    assert [one.kind for one in reveal({**fixture, "frames": 300, "titles": [flash]})] == [
+        "flash-reveal"
+    ]
 
 
 def test_a_caption_the_edits_only_removed_is_a_deletion_not_a_hole() -> None:

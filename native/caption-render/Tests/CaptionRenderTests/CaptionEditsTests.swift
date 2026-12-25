@@ -298,6 +298,17 @@ struct CaptionEditsTests {
       CaptionEdits.retimed("ここ", from: 5, to: 50, keeping: nil, pace: (0, 1)) == [5, 5])
   }
 
+  /// A bracket frames its words rather than being said: it shows on the previous grapheme's onset.
+  @Test func aBracketShowsOnTheOnsetOfTheGraphemeBeforeIt() {
+    #expect(
+      CaptionEdits.retimed(
+        "（笑）です[はい]", from: 100, to: 200, keeping: nil, pace: (10, 3))
+        == [100, 103, 103, 110, 113, 113, 120, 123, 123])
+    #expect(
+      CaptionEdits.retimed("「あ」", from: 100, to: 200, keeping: nil, pace: (10, 3))
+        == [100, 103, 103])
+  }
+
   /// 2026-11-28: an edited title longer than its window at the title's pace piled its tail onto
   /// the last frame, so a short second line never showed in the Viewer or the export.
   @Test func anEditTooLongForItsWindowShowsEveryGraphemeBeforeTheEnd() {

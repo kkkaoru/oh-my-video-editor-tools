@@ -621,6 +621,77 @@ def test_a_leaning_word_does_not_measure_as_one_with_what_it_follows() -> None:
     ]  # fmt: skip
 
 
+def test_a_line_of_one_or_two_morae_is_a_stray_line() -> None:
+    """Mora counts, not only graphemes: 「きょう」 is three graphemes but two morae."""
+    found = caption_revision.break_findings(
+        plan(title("今日は\nきょう", 0, 30, [0, 3, 6, 6, 9, 12, 15]))
+    )
+    assert found == [(0, "stray line", "今日は/きょう")]
+
+
+def test_a_measured_breath_makes_a_leaning_page_break_natural() -> None:
+    """A break before a leaning word is a finding only when the voice did not pause there."""
+    pages = plan(
+        title("コントロールをする", 0, 30, [0, 3, 6, 9, 12, 15, 18, 21, 24]),
+        title("のもね", 33, 60, [33, 36, 39]),
+    )
+    assert caption_revision.break_findings(pages) == [(33, "page", "コントロールをする|のもね")]
+    breath = caption_revision.VoiceMap(gaps=((25 / 30, 33 / 30),))
+    assert caption_revision.break_findings(pages, voice=breath) == []
+
+
+def test_a_measured_breath_makes_a_leaning_break_cheap_to_page_at() -> None:
+    titles = [title("長いんだよ", 0, 60, [0, 6, 15, 27, 36])]
+    plain = caption_revision.speech_run(titles, "", (), size=83.0, width=972.0, rate=30)
+    assert caption_revision.break_cost(plain, 2) == 60.0
+    breathed = caption_revision.speech_run(
+        titles, "", (), size=83.0, width=972.0, rate=30, pauses=((0.21, 0.5),)
+    )
+    assert caption_revision.break_cost(breathed, 2) == caption_revision.CLAUSE_COST
+
+
+def test_compare_reports_the_reduced_unnatural_breaks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = written(
+        tmp_path,
+        plan(title("長い\nんだよ", 0, 30, [0, 3, 6, 6, 9, 12])),
+        None,
+    )
+    after = tmp_path / "after.captions.json"
+    after.write_text(
+        json.dumps(plan(title("長いんだよ", 0, 30, [0, 3, 6, 9, 12]))), encoding="utf-8"
+    )
+    result = caption_revision.compare_plans(
+        json.loads(before.read_text(encoding="utf-8")),
+        json.loads(after.read_text(encoding="utf-8")),
+    )
+    assert result["before"]["total"] == 2
+    assert result["after"]["total"] == 0
+    assert result["reduced"] == 2
+    assert caption_revision.main(["compare", str(before), str(after)]) == 0
+    out = capsys.readouterr().out
+    assert "before: 2 unnatural breaks" in out
+    assert "after: 0 unnatural breaks" in out
+    assert "reduced: 2 (100.0%)" in out
+
+
+def test_compare_plans_counts_silence_inside_pages() -> None:
+    before = plan(title("そうですね、首輪です", 0, 60, [0, 2, 4, 6, 8, 10, 36, 39, 42, 45]))
+    after = {
+        **before,
+        "titles": caption_revision.split_at_silences(
+            caption_plan.rows(before["titles"], "titles"), [(0.4, 1.1)], 30
+        ),
+    }
+    result = caption_revision.compare_plans(before, after, silences=[(0.4, 1.1)])
+    assert result["before"]["kinds"].get("silence inside") == 1
+    assert result["after"]["kinds"].get("silence inside") is None
+    assert result["before"]["total"] == 1
+    assert result["after"]["total"] == 0
+    assert result["reduced"] == 1
+
+
 def test_the_findings_name_each_unnatural_break() -> None:
     assert caption_revision.break_findings(
         plan(
@@ -762,12 +833,12 @@ def test_a_first_grapheme_after_an_unclaimed_voice_moves_to_its_start() -> None:
     assert caption_revision.voice_aligned(new, voice, 30) == new
 
 
-def test_moving_a_page_up_ends_the_last_page_there() -> None:
+def test_moving_a_page_up_ends_the_last_page_with_the_minimum_gap() -> None:
     voice = caption_revision.VoiceMap(gaps=[(0.5, 1.0), (1.3, 1.5)])
     new = caption_revision.voice_aligned(
         [title("前", 0, 39, [0]), title("後", 39, 60, [39])], voice, 30
     )
-    assert new == [title("前", 0, 30, [0]), title("後", 30, 60, [30])]
+    assert new == [title("前", 0, 28, [0]), title("後", 30, 60, [30])]
 
 
 def test_a_voice_the_last_page_said_or_a_far_or_short_one_is_not_claimed() -> None:
@@ -797,6 +868,15 @@ def test_audit_voice_lists_what_the_alignment_would_move(
     out = capsys.readouterr().out
     assert "00:02\tbefore voice\t+1.00s 風呂\n" in out
     assert "00:05\tno voice\t無\n" in out
+
+
+def test_audit_voice_names_a_page_held_after_its_speech() -> None:
+    page = title("あい", 0, 40, [0, 3])
+    voice = caption_revision.VoiceMap(gaps=((0.2, 0.25),))
+    found = caption_revision.lingering_findings(plan(page), voice)
+    assert [(one[1], one[2]) for one in found] == [("after speech", "0.50s あい")]
+    held = caption_revision.lingering_findings(plan(title("あい", 0, 25, [0, 3])), voice)
+    assert held == []
 
 
 def test_voice_map_reads_both_levels(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1091,6 +1171,17 @@ def test_the_plan_keeps_the_reveal_tail_visible_before_the_page_ends() -> None:
     assert int(str(fitted[0]["endFrame"])) - onsets[-1] >= 9
 
 
+def test_upgrading_spreads_a_stalled_reveal() -> None:
+    """A page holding one grapheme while the rest wait is respaced on upgrade (user, 2026-12-22)."""
+    value = plan(
+        title("コンテンツを", 0, 30, [0, 20, 22, 24, 26, 28]),
+        captionRevision=caption_plan.REVISION,
+    )
+    new, _ = caption_revision.upgraded(value, "コンテンツを")
+    assert caption_plan.stalled_pages(new) == []
+    assert caption_plan.crammed_pages(new) == []
+
+
 def test_a_page_opens_at_its_first_grapheme_not_an_earlier_later_one() -> None:
     """A later grapheme placed before the first must not start the page: that drew it blank."""
     page = title("あと", 40, 80, [60, 40])
@@ -1121,6 +1212,26 @@ def test_a_page_whose_words_run_past_the_next_keeps_them_and_the_next_waits() ->
     assert int(str(moved[1]["startFrame"])) == 43
     assert moved[1]["graphemeFrames"] == [43, 45]
     caption_plan.validate(plan(*moved, frames=300))
+
+
+def test_a_page_ends_where_the_delivered_voice_stops() -> None:
+    """The recognizer's token end overshoots a pause; the measured voice end bounds the page."""
+    page = title("あい", 0, 40, [0, 3])
+    tokens = [
+        {"text": "あ", "start": 0.0, "end": 0.4},
+        {"text": "い", "start": 0.1, "end": 0.5},
+    ]
+    voice = caption_revision.VoiceMap(quiet=(), gaps=((0.2, 0.25),))
+    moved = caption_revision.timed_to_onsets([page], tokens, rate=30, frames=300, voice=voice)
+    assert int(str(moved[0]["endFrame"])) <= 30
+
+
+def test_a_pause_the_onset_sits_inside_keeps_the_recognized_end() -> None:
+    inside = caption_revision.VoiceMap(gaps=((0.2, 0.4),))
+    after = caption_revision.VoiceMap(gaps=((0.4, 0.5),))
+    assert caption_revision.voiced_stop(9, 40, inside, 30) == 40
+    assert caption_revision.voiced_stop(9, 40, after, 30) == 12
+    assert caption_revision.voiced_stop(9, 40, None, 30) == 40
 
 
 def test_a_repeated_phrase_is_placed_on_its_own_saying_not_the_one_before() -> None:
@@ -1448,6 +1559,23 @@ def test_a_word_split_across_pages_without_a_pause_is_joined() -> None:
     assert [page["text"] for page in joined] == ["ラーメン", "あいうえ"]
     assert pairs == [("ラー", "メン")]
     assert [page["text"] for page in joined] == ["ラーメン", "あいうえ"]
+
+
+def test_joining_a_word_split_never_creates_an_over_width_line() -> None:
+    titles = pages(
+        plan(
+            spoken("今日もいらっしゃい", 0),
+            spoken("いらっしゃい\nミラチさんリスナーが", 32),
+            title("あ" * 15, 100, 140, list(range(100, 115))),
+            frames=300,
+        )
+    )
+    words = "今日もいらっしゃいいらっしゃいミラチさんリスナーが" + "あ" * 15
+    joined, pairs = caption_revision.join_word_pages(
+        titles, words, (), 30, width=972.0, style={"fontSize": 82.96}
+    )
+    assert pairs == []
+    assert [page["text"] for page in joined] == [str(t["text"]) for t in titles]
 
 
 def test_a_phrase_said_twice_on_either_saying_is_on_the_voice(tmp_path: Path) -> None:

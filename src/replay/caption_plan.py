@@ -27,6 +27,7 @@ import math
 import os
 import re
 import subprocess
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
@@ -34,7 +35,13 @@ from pathlib import Path
 
 import regex
 
-from replay import caption_layout, caption_render_native, caption_safe_zone, video_config
+from replay import (
+    caption_display_hold,
+    caption_layout,
+    caption_render_native,
+    caption_safe_zone,
+    video_config,
+)
 from replay.caption_timing import FULL_STOPS, TERMINAL_MARKS
 from replay.core import ReplayError, write_private_text
 from replay.recordings import record
@@ -72,7 +79,7 @@ MINIMUM_FLASH_GRAPHEMES = 5
 MINIMUM_FLASH_COLLISION = 3
 SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
-REVISION_KEY, REVISION = "captionRevision", 40
+REVISION_KEY, REVISION = "captionRevision", 42
 # The user's ground truth for pages the pipeline misheard, as ``restated`` recorded it.
 RESTATEMENTS_KEY = "restatements"
 RESTATEMENT_KEYS = frozenset({"asr", "text", "startFrame"})
@@ -1002,6 +1009,69 @@ def ending_marks(plan: dict[str, object]) -> list[dict[str, object]]:
     return found
 
 
+def short_pages(plan: dict[str, object]) -> list[dict[str, object]]:
+    """Every page shown for less than the minimum display time (5/6 s: EBU 1052F, Netflix).
+
+    Fast speech and a page that opens right after it can leave a page on screen for a single
+    frame (measured 2026-12-22: 90 pages under 5/6 s in a delivered plan, one 'えっ?' at 0.03 s).
+    """
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    minimum = float(caption_display_hold.MIN_DISPLAY)
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        start = integer(title["startFrame"], "startFrame")
+        end = integer(title["endFrame"], "endFrame")
+        seconds = (end - start) / rate
+        if seconds + 1e-9 < minimum:
+            found.append(
+                {
+                    "index": index,
+                    "text": title["text"],
+                    "startFrame": start,
+                    "endFrame": end,
+                    "seconds": round(seconds, 3),
+                    "minimumSeconds": round(minimum, 3),
+                }
+            )
+    return found
+
+
+def fast_pages(plan: dict[str, object]) -> list[dict[str, object]]:
+    """Every page that meets the minimum display but is still shorter than its text needs to read
+    at the fast reading ceiling (``caption_display_hold.required``; 12 cps). Fast speech can leave
+    a readable-length page too quick to read (measured 2026-12-23: 37 pages)."""
+    validated = validate(plan)
+    rate = integer(validated["rate"], "rate")
+    minimum = float(caption_display_hold.MIN_DISPLAY)
+    found: list[dict[str, object]] = []
+    for index, title in enumerate(rows(validated["titles"], "titles")):
+        start = integer(title["startFrame"], "startFrame")
+        end = integer(title["endFrame"], "endFrame")
+        seconds = (end - start) / rate
+        if seconds + 1e-9 < minimum:
+            continue  # already a short page
+        text = str(title["text"])
+        count = len("".join(text.split()))
+        if seconds * 12.0 >= 2 * count + 1:
+            continue  # at most two morae per grapheme: clearly enough time, skip the analyzer
+        needed = float(
+            caption_display_hold.required(text, Fraction(start, rate), Fraction(end, rate))
+        )
+        if seconds + 1e-9 < needed:
+            found.append(
+                {
+                    "index": index,
+                    "text": text,
+                    "startFrame": start,
+                    "endFrame": end,
+                    "seconds": round(seconds, 3),
+                    "requiredSeconds": round(needed, 3),
+                }
+            )
+    return found
+
+
 def held_span(
     onsets: Sequence[int],
     position: int,
@@ -1240,6 +1310,32 @@ def started_with_first_grapheme(plan: dict[str, object]) -> dict[str, object]:
     return validate({**validated, "titles": titles})
 
 
+# Bracket marks frame the words they enclose rather than being said themselves, so they appear
+# on the onset of the grapheme before them instead of getting a frame of their own (user, 2026-12-20).
+BRACKETS = frozenset("()（）[]［］{}｛｝「」『』【】〔〕〈〉《》")
+
+
+def bracket_onsets(plan: dict[str, object]) -> dict[str, object]:
+    """Every bracket grapheme on the onset of the grapheme before it (user, 2026-12-20)."""
+    validated = validate(plan)
+    titles = rows(validated["titles"], "titles")
+    for title in titles:
+        marks = regex.findall(r"\X", str(title["text"]))
+        onsets = [integer(frame, "graphemeFrames") for frame in rows_of(title["graphemeFrames"])]
+        if len(marks) != len(onsets):
+            continue
+        for index, mark in enumerate(marks):
+            if mark not in BRACKETS:
+                continue
+            before = next(
+                (onsets[at] for at in range(index - 1, -1, -1) if marks[at] != "\n"), None
+            )
+            if before is not None:
+                onsets[index] = before
+        title["graphemeFrames"] = onsets
+    return validate({**validated, "titles": titles})
+
+
 def publish_once(target: Path, data: bytes) -> None:
     """Create ``target`` (0600) atomically; an identical one is kept, a different one refused."""
     if target.exists():
@@ -1258,8 +1354,14 @@ def publish_once(target: Path, data: bytes) -> None:
         staged.unlink()
 
 
-def write(plan: dict[str, object], delivery_dir: Path, icon: Path | None = None) -> Path:
-    """Write the plan beside its movie, with its nameplate icon verified by SHA-256."""
+def write(
+    plan: dict[str, object], delivery_dir: Path, icon: Path | None = None, *, replace: bool = False
+) -> Path:
+    """Write the plan beside its movie, with its nameplate icon verified by SHA-256.
+
+    ``replace`` retires a differing plan beside the same movie aside first: a redo of placement
+    rebuilds the plan for an unchanged movie, so the older plan is stale, not another delivery's.
+    """
     validate(plan)
     plate = nameplate(plan["nameplate"])
     if (plate is None) != (icon is None):
@@ -1271,6 +1373,8 @@ def write(plan: dict[str, object], delivery_dir: Path, icon: Path | None = None)
         publish_once(delivery_dir / str(plate["icon"]), data)
     target = delivery_dir / f"{Path(str(plan['movie'])).stem}{SUFFIX}"
     text = json.dumps(plan, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+    if replace and target.is_file() and target.read_bytes() != text.encode("utf-8"):
+        target.rename(target.with_name(f"{target.name}.superseded-{time.time_ns()}"))
     publish_once(target, text.encode("utf-8"))
     return target
 
@@ -1328,30 +1432,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         marks = ending_marks(plan)
         leading = leading_marks(plan)
         stalled = stalled_pages(plan)
+        short = short_pages(plan)
+        fast = fast_pages(plan)
         # A page held across a silence is found from the delivery's own audio, so the movie is
         # measured rather than assumed; a plan whose movie is absent reports the check as unrun.
         from replay import caption_revision  # noqa: PLC0415 - caption_revision imports this module
 
         movie = args.movie or args.plan.parent / str(validate(plan)["movie"])
-        held = (
-            held_pages(plan, caption_revision.silent_spans("ffmpeg", movie))
+        silences = caption_revision.silent_spans("ffmpeg", movie) if movie.is_file() else []
+        held = held_pages(plan, silences) if movie.is_file() else []
+        rate = integer(plan["rate"], "rate")
+        silence = (
+            [
+                {
+                    "frame": frame,
+                    "seconds": round(frame / rate, 3),
+                    "detail": detail,
+                }
+                for frame, _, detail in caption_revision.silence_findings(plan, silences)
+            ]
             if movie.is_file()
             else []
         )
         report = {
             "plan": str(args.plan),
-            "rate": integer(plan["rate"], "rate"),
+            "rate": rate,
             "titles": len(rows(validate(plan)["titles"], "titles")),
             "heldChecked": movie.is_file(),
             "crammed": crammed,
             "endingMarks": marks,
             "leadingMarks": leading,
             "stalled": stalled,
+            "short": short,
+            "fast": fast,
+            "silence": silence,
+            "silenceCount": len(silence),
             "held": held,
         }
         print(json.dumps(report, ensure_ascii=False, indent=1))
         blocked = [item for item in crammed if item["fixable"]]
-        return 0 if not blocked and not marks and not leading and not stalled and not held else 1
+        return (
+            0
+            if not blocked
+            and not marks
+            and not leading
+            and not stalled
+            and not short
+            and not fast
+            and not silence
+            and not held
+            else 1
+        )
     if args.command == "restate":
         original = args.plan.read_text(encoding="utf-8")
         plan = restated(record(json.loads(original)), at=args.at, text=args.text, start=args.start)

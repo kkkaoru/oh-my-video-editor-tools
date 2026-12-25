@@ -25,11 +25,15 @@ every one of them from the plan alone — no render, no decoding of the movie:
 .venv/bin/python -m replay.caption_plan audit DELIVERY.captions.json
 ```
 
-It prints `rate`, `titles`, `endingMarks` and `crammed`: each crammed page with its `index`, `text`,
-`startFrame`, `seconds`, `graphemesPerSecond`, `graphemes`, `pageFrames`, `burstRun` and `fixable`.
-A page holding fewer frames than graphemes has no room to spread and is not reported. The command
-exits non-zero while any page is fixable or any title ends on a terminal mark, so it gates a delivery
-without a human watching it.
+It prints `rate`, `titles`, `endingMarks`, `crammed`, `leadingMarks`, `stalled`, `short`, `fast` and
+`held` (measured only when the movie is present). `short` lists every page shown for less than the
+minimum display time (5/6 s: EBU 1052F, Netflix) with its `index`, `text`, `startFrame`,
+`endFrame`, `seconds` and `minimumSeconds`; fast speech can leave a page on screen for one frame.
+`fast` lists pages that meet the minimum display but are still shorter than
+`caption_display_hold.required` needs at the 12 cps fast ceiling (`seconds`, `requiredSeconds`). A
+page holding fewer frames than graphemes has no room to spread and is not reported. The command
+exits non-zero while any page is fixable, short, fast, stalled or held, or any title ends or leads
+on a terminal mark, so it gates a delivery without a human watching it.
 
 `fix` applies the shared fixer in place — terminal marks stripped, each crammed page re-spaced into
 the room beside it, not one word changed:

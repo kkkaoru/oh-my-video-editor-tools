@@ -1341,8 +1341,12 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         # instant (user, 2026-12-11); both are properties of the plan, so every plan gets them.
         # A movie with no captions has nothing to strip or respace.
         if plan.get("titles"):
-            plan = caption_plan.respace_crammed(caption_plan.without_full_stops(plan))
-        written = [caption_plan.write(plan, movie.parent, icon)]
+            plan = caption_plan.bracket_onsets(
+                caption_plan.respace_crammed(
+                    caption_plan.respace_stalled(caption_plan.without_full_stops(plan))
+                )
+            )
+        written = [caption_plan.write(plan, movie.parent, icon, replace=True)]
     if kept:  # TranscriptViewer plays no default BGM over a movie with this mark beside it
         movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
     faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie)

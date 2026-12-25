@@ -174,6 +174,8 @@ export function parsePlan(plan) {
 // Onsets for edited text kept from the title's (CaptionEdits.retimed): a run of its text keeps
 // its onsets, else its unchanged first and last graphemes do; others follow the one before at the
 // pace, never past the next kept one; all moved so the first shows at the start, none after the end.
+const BRACKETS = new Set([..."()（）[]［］{}｛｝「」『』【】〔〕〈〉《》"]);
+
 export function retimed(text, start, end, title, [frames, count]) {
   const fresh = graphemes(text);
   const old = graphemes(title?.text ?? "");
@@ -203,6 +205,13 @@ export function retimed(text, start, end, title, [frames, count]) {
     } else anchor = [index, frame];
     onsets.push(Math.max(onset, onsets.at(-1) ?? onset));
   });
+  // A bracket frames its words rather than being said: it shows on the previous grapheme's onset.
+  fresh.forEach((mark, index) => {
+    if (!BRACKETS.has(mark)) return;
+    let before = index - 1;
+    while (before >= 0 && fresh[before] === "\n") before--;
+    if (before >= 0) onsets[index] = onsets[before];
+  });
   const shift = start - (onsets[0] ?? start);
   return onsets.map((onset) => Math.min(onset + shift, end - 1));
 }
@@ -214,12 +223,14 @@ function checkPiece(item) {
   if (![item.dx ?? 0, item.dy ?? 0].every(Number.isInteger)) fail(`${item.text} moves by whole pixels`);
 }
 
-// The earlier caption of one speaker ends where a later one starts. Unassigned captions stay.
-function yieldSameSpeaker(titles) {
+// The earlier caption of one speaker ends where a later one starts. Unassigned captions stay
+// unless the plan stacks them (version 2); a version-1 plan holds one caption at a time.
+function yieldSameSpeaker(titles, stackingUnassigned = true) {
+  const key = (title) => title.speaker ?? (stackingUnassigned ? null : "");
   const result = [];
   const ends = new Map();
   for (const title of titles) {
-    const speaker = title.speaker ?? null;
+    const speaker = key(title);
     if (speaker === null) {
       result.push(title);
       continue;
@@ -228,7 +239,7 @@ function yieldSameSpeaker(titles) {
     if (end !== undefined && title.startFrame < end) {
       let index = -1;
       for (let cursor = result.length - 1; cursor >= 0; cursor -= 1) {
-        if (result[cursor].speaker === speaker) {
+        if (key(result[cursor]) === speaker) {
           index = cursor;
           break;
         }
@@ -330,7 +341,10 @@ export function applyEdits(plan, edits) {
   if (edits.added !== undefined && !Array.isArray(edits.added)) fail("added must be a list");
   (edits.added ?? []).forEach((item, number) => keyed.push([[item.startFrame, plan.titles.length, number], piece(item, null)]));
   const byKey = ([a], [b]) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-  const titles = yieldSameSpeaker(keyed.sort(byKey).map(([, title]) => title));
+  const titles = yieldSameSpeaker(
+    keyed.sort(byKey).map(([, title]) => title),
+    plan.version > 1,
+  );
   const moved = plan.speakers?.map((item, index) => {
     if (!item.iconBox) return item;
     const { dx = 0, dy = 0, scale = 1, image, imageSha256, imageData } = edits.icons?.[item.id] ?? {};

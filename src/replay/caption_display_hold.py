@@ -83,7 +83,7 @@ def beats(text: str) -> int:
 def required(text: str, start: Fraction, end: Fraction) -> Fraction:
     """On-screen time from the caption's start that its text needs at its speech's rate."""
     count = beats(text)
-    spoken = Fraction(count) / (end - start)
+    spoken = Fraction(count) / (end - start) if end > start else MORA_FAST_READING_CPS
     rate = min(max(spoken, MORA_READING_CPS), MORA_FAST_READING_CPS)
     return max(MIN_DISPLAY, count / rate)
 
@@ -114,6 +114,31 @@ def held_frames(captions: Sequence[tuple[str, int, int]], *, rate: int, limit: i
         )  # fmt: skip
         ends.append(max(end, int(held * rate)))
     return ends
+
+
+def reemits(
+    entries: Sequence[tuple[str, int, int]], index: int, before: str, *, rate: int
+) -> bool:
+    """Whether the entry at ``index`` repeats the page ``before`` (same or shorter text) and
+    either is identical to it or grows back past it.
+
+    Paging can re-emit a page unchanged (``えっ?えっ?`` twice, youtube-kvKP_J3zDRc 23:02) or
+    restart it from fewer words than it already showed (measured: ``ミニ同士ちびみ`` then
+    ``ミニ`` 3 frames later) and grow it on past the earlier text. A short utterance that only
+    starts like the page before it (``バカ大変`` after ``バカ大変だよ\n楽しいけど``,
+    youtube-jRMSwjjJQ4c 25:31) never grows past it and is its own caption.
+    """
+    flat, end = entries[index][0].replace("\n", ""), entries[index][2]
+    if flat == before:
+        return True
+    for text, start, stop in entries[index + 1 :]:
+        grown = text.replace("\n", "")
+        if not 0 <= start - end <= round(CHAIN_GAP * rate) or not grown.startswith(flat):
+            return False
+        if len(grown) >= len(before) and grown.startswith(before):
+            return True
+        flat, end = grown, stop
+    return False
 
 
 def reveal_tail(frames: list[int], first: int, end: int, rate: int) -> list[int]:

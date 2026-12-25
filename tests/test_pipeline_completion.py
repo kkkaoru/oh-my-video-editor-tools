@@ -232,6 +232,21 @@ def test_a_short_utterance_after_a_gap_keeps_its_frame_boundary(tmp_path: Path) 
     assert completion.transcript(path) == [("うんふふ", 0, 30), ("うん", 46, 60)]
 
 
+def test_a_shorter_utterance_that_does_not_regrow_is_its_own_caption(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    # 「バカ大変」 starts like the page before it but is spoken on its own (youtube-jRMSwjjJQ4c).
+    rows = [
+        cue("バカ大変だよ\n楽しいけど", 0, 1), cue("バカ大変", 1.1, 1.6),
+        cue("カシミラーニートより", 3, 4),
+    ]  # fmt: skip
+    path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
+    assert completion.displayed(path) == [
+        ("バカ大変だよ\n楽しいけど", 0, 30), ("バカ大変", 33, 48),
+        ("カシミラーニートより", 90, 120),
+    ]  # fmt: skip
+    assert completion.transcript(path) == completion.displayed(path)
+
+
 def test_a_word_split_by_a_cut_is_one_caption_in_the_srt(tmp_path: Path) -> None:
     path = tmp_path / "placement.json"
     rows = [cue("合", 0, 1), cue("わない配信は", 1, 2), cue("合", 3, 4), cue("わない", 6, 7)]

@@ -537,6 +537,17 @@ def test_write_refuses_to_replace_another_plan(tmp_path: Path) -> None:
         caption_plan.write({**plan, "burned": True}, tmp_path)
 
 
+def test_write_replace_retires_the_stale_plan_aside(tmp_path: Path) -> None:
+    plan = {**fixture(), "nameplate": None}
+    target = caption_plan.write(plan, tmp_path)
+    newer = {**plan, "burned": True}
+    assert caption_plan.write(newer, tmp_path, replace=True) == target
+    assert json.loads(target.read_text(encoding="utf-8")) == newer
+    retired = [path for path in tmp_path.iterdir() if ".superseded-" in path.name]
+    assert len(retired) == 1
+    assert json.loads(retired[0].read_text(encoding="utf-8")) == plan
+
+
 def test_write_refuses_another_icon(tmp_path: Path) -> None:
     icon = tmp_path / "icon.png"
     icon.write_bytes(b"other")
@@ -1028,6 +1039,68 @@ def test_no_page_ends_on_a_full_stop_or_a_comma() -> None:
         assert len(caption_plan.rows_of(title["graphemeFrames"])) == len(str(title["text"]))
 
 
+def test_a_page_shown_for_less_than_the_minimum_display_is_found() -> None:
+    """Fast speech can leave a page on screen for one frame ('えっ?' at 0.03 s)."""
+    plan = plan_of(
+        [
+            page("えっ?", 0, 1),
+            page("あいうえお", 1, 30),
+            page("かきくけこ", 30, 55),
+        ]
+    )
+    found = caption_plan.short_pages(plan)
+    assert [(item["index"], item["text"], item["seconds"]) for item in found] == [
+        (0, "えっ?", 0.033)
+    ]
+    assert found[0]["minimumSeconds"] == 0.833
+
+
+def test_a_page_too_quick_to_read_at_the_fast_ceiling_is_found() -> None:
+    """A page that meets the minimum display can still be shorter than its text needs."""
+    plan = plan_of(
+        [
+            page("あいうえおかきくけこさしすせそ", 0, 30),
+            page("あいうえお", 30, 60),
+        ]
+    )
+    found = caption_plan.fast_pages(plan)
+    assert [(item["index"], item["text"]) for item in found] == [
+        (0, "あいうえおかきくけこさしすせそ")
+    ]
+    assert found[0]["requiredSeconds"] > found[0]["seconds"]
+
+
+def test_audit_reports_a_short_page_and_exits_nonzero(tmp_path, capsys) -> None:
+    path = put(tmp_path / "synthetic-review.captions.json", plan_of([page("えっ?", 0, 1)]))
+    assert caption_plan.main(["audit", str(path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert [item["text"] for item in report["short"]] == ["えっ?"]
+
+
+def test_audit_reports_a_page_across_a_silence_with_a_count(tmp_path, capsys, monkeypatch) -> None:
+    from replay import caption_revision
+
+    monkeypatch.setattr(caption_revision, "silent_spans", lambda *_args, **_kwargs: [(0.4, 1.1)])
+    plan = plan_of(
+        [
+            {
+                "text": "そうですね、首輪です",
+                "startFrame": 0,
+                "endFrame": 60,
+                "x": 0,
+                "y": 0,
+                "graphemeFrames": [0, 2, 4, 6, 8, 10, 36, 39, 42, 45],
+            }
+        ]
+    )
+    path = put(tmp_path / "synthetic-review.captions.json", plan)
+    (tmp_path / "synthetic-review.mp4").write_bytes(b"movie")
+    assert caption_plan.main(["audit", str(path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["silenceCount"] == 1
+    assert report["silence"][0]["detail"].startswith("0.70s")
+
+
 def test_a_page_with_room_that_bursts_is_found_and_respaced() -> None:
     """26 graphemes over 128 frames, yet two holds of 48 frames then 21 one frame apart."""
     text = "あ" * 25
@@ -1351,6 +1424,14 @@ def test_a_page_of_nothing_but_marks_is_dropped() -> None:
     """Such a page says nothing; stripping it bare would leave a caption with no words."""
     plan = caption_plan.without_full_stops(stalled_plan("、", [129399]))
     assert caption_plan.rows(plan["titles"], "titles") == []
+
+
+def test_brackets_show_on_the_onset_of_the_grapheme_before_them() -> None:
+    """A bracket frames its words rather than being said: it shares their onset (user, 2026-12-20)."""
+    plan = stalled_plan("（笑）です[はい]", [100, 106, 112, 118, 124, 130, 136, 142, 148])
+    title = caption_plan.rows(caption_plan.bracket_onsets(plan)["titles"], "titles")[0]
+    assert title["text"] == "（笑）です[はい]"
+    assert title["graphemeFrames"] == [100, 106, 106, 118, 124, 124, 136, 142, 142]
 
 
 def test_a_title_may_not_carry_a_blank_line() -> None:

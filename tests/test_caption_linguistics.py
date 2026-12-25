@@ -43,6 +43,7 @@ def synthetic_dictionary(monkeypatch: pytest.MonkeyPatch) -> Vibrato:
             "クラウド,0,0,0,名詞,固有名詞,*,*,*,*,クラウド,クラウド,クラウド\n"
             "ペガサス,0,0,0,名詞,固有名詞,*,*,*,*,ペガサス,ペガサス,ペガサス\n"
             "ちゃん,0,0,0,名詞,接尾,人名,*,*,*,ちゃん,チャン,チャン\n"
+            "ね,0,0,0,助詞,副助詞／並立助詞／終助詞\n"
         ),
         "1 1\n0 0 0\n",
         "DEFAULT 0 1 0\nSPACE 0 1 0\n0x0020 SPACE\n",
@@ -1067,6 +1068,13 @@ def test_a_split_word_breaks_elsewhere_than_at_a_sokuon() -> None:
 def test_a_sokuon_before_a_kanji_splits_no_sound() -> None:
     assert caption_linguistics.splits_sound("あっ今", 2) is False
     assert caption_linguistics.splits_sound("あって", 2) is True
+
+
+def test_semantic_break_reads_an_interjection_or_a_compound_closing_particle() -> None:
+    assert caption_linguistics.semantic_break("今日", "ありがとう")
+    assert caption_linguistics.semantic_break("今日ね", "青い空")
+    assert not caption_linguistics.semantic_break("今日は", "青い空")
+    assert not caption_linguistics.semantic_break("", "")
 
 
 def test_readings_compare_spellings_by_sound() -> None:

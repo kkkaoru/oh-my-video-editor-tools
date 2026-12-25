@@ -301,7 +301,7 @@ fn a_job_with_the_default_model_writes_the_chosen_format_and_the_transcript() {
     assert!(!outcome.faceless);
     assert_eq!(
         fs::read_to_string(root.join("clip.srt")).unwrap(),
-        "1\n00:00:00,100 --> 00:00:01,870\n<font color=\"#005A9C\">はいどうも</font>\n\n"
+        "1\n00:00:00,100 --> 00:00:01,933\n<font color=\"#005A9C\">はいどうも</font>\n\n"
     );
     assert_eq!(fs::read_dir(paths.jobs_dir()).unwrap().count(), 0);
 }

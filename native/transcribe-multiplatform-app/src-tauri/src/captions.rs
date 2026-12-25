@@ -50,17 +50,31 @@ const MAX_CUE_SECONDS: f64 = 7.0;
 /// Further than this from the words' own time, a voice's start belongs to some other words.
 const VOICE_ONSET_REACH_SECONDS: f64 = 0.6;
 const MIN_DISPLAY: f64 = 5.0 / 6.0;
-/// `caption_phrase_ass.HOLD_SECONDS`: a caption leaves soon after its speech unless it needs reading.
-const LINGER: f64 = 0.12;
+/// `caption_display_hold.LINGER`: a caption stays this long past its speech unless it needs reading.
+const LINGER: f64 = 0.5;
+const MAX_LINGER: f64 = MIN_DISPLAY;
+const CHAIN_GAP: f64 = 0.5;
 const MIN_GAP_FRAMES: f64 = 2.0;
 const READING_CPS: f64 = 4.0;
 const FAST_READING_CPS: f64 = 12.0;
+/// `caption_display_hold.MORA_PER_CHARACTER`: measured morae a character over the transcript samples.
+const MORA_PER_CHARACTER: f64 = 1.066;
+const MORA_READING_CPS: f64 = READING_CPS * MORA_PER_CHARACTER;
+const MORA_FAST_READING_CPS: f64 = FAST_READING_CPS * MORA_PER_CHARACTER;
 /// `caption_phrase_ass`: page length to aim for and a real gap.
 const PAGE_TARGET_SECONDS: f64 = 3.0;
 const PHRASE_GAP_SECONDS: f64 = 0.25;
 /// A page never reads across a silence this long: the next voice starts another utterance, so the
 /// page ends when the voice stops and the next one opens after it (`SILENCE_BREAK_SECONDS`).
 const SILENCE_BREAK_SECONDS: f64 = 0.6;
+/// A measured drop in the voice this long is a breath: a natural break (caption_revision.BREATH_PAUSE_SECONDS).
+const BREATH_PAUSE_SECONDS: f64 = 0.25;
+/// A page of one or two morae reads as a stray fragment however it is written.
+const STRAY_MORAE: usize = 2;
+/// An onset this near a pause edge is timing error, not misplaced (caption_revision.SILENCE_EDGE_SECONDS).
+const SILENCE_EDGE_SECONDS: f64 = 0.1;
+/// A voice shorter than this is a blip, not the speech a page onset belongs to.
+const SHORTEST_VOICE_SECONDS: f64 = 0.08;
 /// Graphemes from a page's edge within which a sentence end is that page's own end.
 const SENTENCE_MARGIN: usize = 3;
 /// A hard break needs room for `MIN_DISPLAY` plus the two-frame gap at the slowest common rates.
@@ -92,6 +106,10 @@ const HALF_WIDTH_GLYPH_EM: f64 = 0.5;
 const FCPXML_ADVANCE_RATIO: f64 = 0.974;
 const FCPXML_REFERENCE_HEIGHT: f64 = 1080.0;
 const SENTENCE_ENDS: [char; 6] = ['。', '！', '？', '!', '?', '．'];
+/// `caption_timing.FULL_STOPS` / `TERMINAL_MARKS`: subtitles carry no full stop, and a page's
+/// own last shown character carries neither a full stop nor a comma.
+const FULL_STOPS: &str = "。．.";
+const TERMINAL_MARKS: &str = "。．.、,";
 /// Kinsoku rules shared with `replay.speaker_subtitles` and `caption_linguistics`.
 const NO_LINE_START: &str = "、。！？!?.,;:…」』）)]｝〜～";
 const NO_LINE_END: &str = "「『（([｛";
@@ -171,6 +189,9 @@ struct Run<'a> {
     speaker: Option<u32>,
     /// Silence after the run, which keeps its last page readable without more speech.
     following_gap: f64,
+    /// Measured voice spans: a real pause ends a page the recognized times may run across.
+    voice: &'a [VoiceSpan],
+    segmenter: &'a Segmenter,
 }
 
 /// Where a shot's faces stay, as the union of their clean samples.
@@ -227,6 +248,8 @@ pub struct VoiceSpan {
 struct Page {
     start: f64,
     end: f64,
+    /// The last grapheme onset, which decides whether a pause ends this page.
+    last_onset: f64,
     speaker: Option<u32>,
     lines: Vec<String>,
     /// The narrowest natural two lines, for when only a narrow place beside a face is free.
@@ -758,8 +781,9 @@ fn ends_sentence(word: &Word) -> bool {
     word.text.trim_end().ends_with(SENTENCE_ENDS)
 }
 
-/// Hard breaks only: speaker change, a real pause, and a sentence end once the page can be read.
-fn starts_new_group(group: &[Word], next: &Word) -> bool {
+/// Hard breaks only: speaker change, a real pause, a sentence end or a morphological phrase
+/// break (`caption_timing._reset_context`), once the page can be read.
+fn starts_new_group(group: &[Word], next: &Word, segmenter: &Segmenter) -> bool {
     let (Some(first), Some(last)) = (group.first(), group.last()) else {
         return false;
     };
@@ -767,15 +791,21 @@ fn starts_new_group(group: &[Word], next: &Word) -> bool {
     if last.speaker != next.speaker {
         return true;
     }
-    (gap > CUE_BREAK_PAUSE_SECONDS || ends_sentence(last))
-        && next.start - first.start >= SHORTEST_GROUP_SECONDS
+    if next.start - first.start < SHORTEST_GROUP_SECONDS {
+        return false;
+    }
+    gap > CUE_BREAK_PAUSE_SECONDS
+        || ends_sentence(last)
+        || segmenter
+            .semantic_break(&last.text, &next.text)
+            .unwrap_or(false)
 }
 
-fn group_words(words: &[Word]) -> Vec<Vec<Word>> {
+fn group_words(words: &[Word], segmenter: &Segmenter) -> Vec<Vec<Word>> {
     let mut groups: Vec<Vec<Word>> = Vec::new();
     for word in words {
         match groups.last_mut() {
-            Some(group) if !starts_new_group(group, word) => group.push(word.clone()),
+            Some(group) if !starts_new_group(group, word, segmenter) => group.push(word.clone()),
             _ => groups.push(vec![word.clone()]),
         }
     }
@@ -926,7 +956,8 @@ impl<'a> Run<'a> {
         group: &[Word],
         following_gap: f64,
         metrics: &'a Metrics,
-        segmenter: &Segmenter,
+        voice: &'a [VoiceSpan],
+        segmenter: &'a Segmenter,
     ) -> AppResult<Self> {
         let mut chars: Vec<char> = Vec::new();
         let mut times: Vec<(f64, f64)> = Vec::new();
@@ -961,6 +992,8 @@ impl<'a> Run<'a> {
             metrics,
             speaker: group.iter().find_map(|word| word.speaker),
             following_gap,
+            voice,
+            segmenter,
         };
         run.kept_runs = run.fitting_word_runs();
         Ok(run)
@@ -1056,12 +1089,29 @@ impl<'a> Run<'a> {
                     self.width(left_start, left_end),
                     self.width(right_start, right_end),
                 );
+                if left.max(right) > self.metrics.max_line_px {
+                    return None;
+                }
+                let left_text: String = self.chars[left_start..left_end].iter().collect();
+                let right_text: String = self.chars[right_start..right_end].iter().collect();
+                // A line of one or two graphemes or morae reads as a stray row, however it is
+                // written (`caption_revision.line_tier`): avoid it before weighing balance.
+                let stray = (left_end - left_start).min(right_end - right_start)
+                    <= STRAY_CHARACTERS
+                    || self
+                        .segmenter
+                        .mora_beats(&left_text)
+                        .min(self.segmenter.mora_beats(&right_text))
+                        <= STRAY_MORAE;
                 let imbalance = (left - right).abs() / self.metrics.font_px;
-                (left.max(right) <= self.metrics.max_line_px)
-                    .then_some((point, imbalance + self.line_break_cost(point, keep_runs)))
+                Some((
+                    point,
+                    f64::from(stray),
+                    imbalance + self.line_break_cost(point, keep_runs),
+                ))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(point, _)| point)
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+            .map(|(point, _, _)| point)
     }
 
     /// Lines of one page: phrase ends, then intact morphemes, then characters for a single long word.
@@ -1132,7 +1182,18 @@ impl<'a> Run<'a> {
             return 0.0;
         }
         if self.token_edges.contains(&phrase.offset) {
-            class_cost
+            // The voice itself paused for a breath before this phrase end (volume, not the
+            // recognizer's times): the break reads as a clause break.
+            let first = self.times[phrase.offset - 1].0;
+            let last = self.times[phrase.offset].0;
+            let breath = voice_pauses(self.voice)
+                .into_iter()
+                .any(|(start, stop)| stop.min(last) - start.max(first) >= BREATH_PAUSE_SECONDS);
+            if breath {
+                0.0
+            } else {
+                class_cost
+            }
         } else {
             class_cost + INSIDE_TOKEN_COST
         }
@@ -1205,8 +1266,11 @@ impl<'a> Run<'a> {
         let seconds = self.speech_seconds(start, end);
         // How much a page holds follows the speech: the same time holds more when it is fast.
         let fill = seconds / PAGE_TARGET_SECONDS;
+        let text: String = self.chars[start..end].iter().collect();
+        let morae = self.segmenter.mora_beats(&text);
         let tiny = match count {
             0..=STRAY_CHARACTERS => TINY_PAGE_COST,
+            _ if morae <= STRAY_MORAE => TINY_PAGE_COST,
             _ if count <= WRAP_ORPHAN_MAXIMUM => SHORT_PAGE_COST,
             _ => 0.0,
         };
@@ -1290,22 +1354,23 @@ impl<'a> Run<'a> {
 
     /// Offsets that must open a page because the speech stopped before them.
     ///
-    /// The pause opens a page only where the reading also ends a phrase: a pause inside a phrase
-    /// (ですね after 雨) keeps its page together, because a dependent kana cannot start one. A
-    /// closing mark likewise ends the page it belongs to.
+    /// A silent section always opens a page (user, 2026-12-25), even when no phrase ends there:
+    /// otherwise words from after the pause stay on the same page and show before the pause.
     fn silence_breaks(&self) -> Vec<usize> {
-        let phrase_ends: HashSet<usize> = self
-            .boundaries
-            .phrases
-            .iter()
-            .map(|phrase| phrase.offset)
-            .collect();
         let mut offsets = Vec::new();
         for offset in 1..self.chars.len() {
-            if self.times[offset].0 - self.times[offset - 1].1 < SILENCE_BREAK_SECONDS {
+            let gap = self.times[offset].0 - self.times[offset - 1].1;
+            // A measured pause between two voice spans ends a page the recognized times stretch
+            // across, the way Python measured silences do.
+            let measured = voice_pauses(self.voice).into_iter().any(|(start, stop)| {
+                stop - start >= SILENCE_BREAK_SECONDS
+                    && self.times[offset].0 >= stop
+                    && self.times[offset - 1].0 <= start
+            });
+            if gap < SILENCE_BREAK_SECONDS && !measured {
                 continue;
             }
-            if phrase_ends.contains(&offset) && self.may_break_line(offset) {
+            if self.may_break_line(offset) {
                 offsets.push(offset);
             }
         }
@@ -1345,7 +1410,7 @@ impl<'a> Run<'a> {
 
     fn line(&self, start: usize, end: usize) -> String {
         let (start, end) = self.trimmed(start, end);
-        self.chars[start..end].iter().collect()
+        strip_full_stops(&self.chars[start..end].iter().collect::<String>())
     }
 
     fn pages(&self) -> Vec<Page> {
@@ -1376,43 +1441,64 @@ impl<'a> Run<'a> {
                     |point| vec![self.line(start, point), self.line(point, end)],
                 );
                 Page {
-                    narrow,
+                    narrow: narrow
+                        .into_iter()
+                        .map(|line| strip_full_stops(&line))
+                        .collect(),
                     start: self.times[start].0,
                     end: self.times[end - 1].1,
+                    last_onset: self.times[end - 1].0,
                     speaker: self.speaker,
                     lines,
                     metrics: *self.metrics,
                 }
             })
+            .filter(|page| !page.lines.concat().trim().is_empty())
             .collect()
     }
 }
 
-/// The time a text needs on screen at its speech's rate (`caption_display_hold.required`).
-fn required_seconds(characters: usize, start: f64, end: f64) -> f64 {
-    let count = characters as f64;
+/// `caption_timing.strip_full_stops` / `caption_plan.without_full_stops`: no full stop inside,
+/// no terminal mark at the page's own end, and no leading mark carried from a broken phrase.
+fn strip_full_stops(text: &str) -> String {
+    let kept: String = text.chars().filter(|c| !FULL_STOPS.contains(*c)).collect();
+    let mut trimmed = kept.trim();
+    while trimmed.ends_with(|c: char| TERMINAL_MARKS.contains(c) || c.is_whitespace()) {
+        trimmed =
+            trimmed.trim_end_matches(|c: char| TERMINAL_MARKS.contains(c) || c.is_whitespace());
+    }
+    trimmed = trimmed.trim_start_matches(|c: char| TERMINAL_MARKS.contains(c) || c.is_whitespace());
+    trimmed.to_owned()
+}
+
+/// The time a text needs on screen at its speech's rate (`caption_display_hold.required`),
+/// counted in morae: a kanji is usually read in two, so counting characters under-times it.
+fn required_seconds(beats: usize, start: f64, end: f64) -> f64 {
+    let count = beats as f64;
     let spoken = count / (end - start).max(SHORTEST_SPAN_SECONDS);
-    let rate = spoken.clamp(READING_CPS, FAST_READING_CPS);
+    let rate = spoken.clamp(MORA_READING_CPS, MORA_FAST_READING_CPS);
     MIN_DISPLAY.max(count / rate)
 }
 
 /// A cue's end: readable, never stale, never delaying the next cue (`caption_display_hold.held_end`).
-fn held_end(page: &Page, following: f64, rate: f64) -> f64 {
+fn held_end(page: &Page, following: f64, rate: f64, segmenter: &Segmenter) -> f64 {
     let start = page.start;
     let end = page.end.min(start + MAX_CUE_SECONDS);
-    let characters: usize = page
-        .lines
-        .iter()
-        .map(|line| line.chars().filter(|c| !c.is_whitespace()).count())
-        .sum();
-    let latest = (start + MAX_CUE_SECONDS).min(following - MIN_GAP_FRAMES / rate);
-    let wanted = (start + required_seconds(characters, start, end))
-        .max(end + LINGER)
-        .min(latest);
-    if wanted <= end {
+    let text = page.lines.concat();
+    let beats = segmenter.mora_beats(&text);
+    let latest = (end + MAX_LINGER)
+        .min(start + MAX_CUE_SECONDS)
+        .min(following - MIN_GAP_FRAMES / rate);
+    if latest <= end {
         return end.min(following).max(start + SHORTEST_SPAN_SECONDS);
     }
-    wanted
+    let mut wanted = (start + required_seconds(beats, start, end))
+        .max(end + LINGER)
+        .min(latest);
+    if following - wanted < CHAIN_GAP {
+        wanted = latest;
+    }
+    wanted.max(end)
 }
 
 /// The start and end that give a cue at least one frame of its own (`ensure_display_frames`).
@@ -2196,17 +2282,80 @@ fn share_left_edge(cues: &mut [Cue], metrics: &Metrics, settings: &Settings) {
         .for_each(|cue| cue.x = left + half_width(cue));
 }
 
-/// A page timed into silence starts when the voice does. Only later, never earlier: a page whose
-/// start lies in a voice may be mid-sentence, where the voice's own start says nothing about it.
-fn start_with_the_voice(pages: &mut [Page], voice: &[VoiceSpan]) {
-    pages.iter_mut().for_each(|page| {
-        let next = voice.partition_point(|span| span.end < page.start);
-        let onset = voice.get(next).map_or(f64::INFINITY, |span| span.start);
-        if onset > page.start && onset - page.start <= VOICE_ONSET_REACH_SECONDS && onset < page.end
-        {
-            page.start = onset;
+/// The pauses between measured voice spans.
+fn voice_pauses(voice: &[VoiceSpan]) -> Vec<(f64, f64)> {
+    voice
+        .windows(2)
+        .map(|pair| (pair[0].end, pair[1].start))
+        .collect()
+}
+
+/// The start of a voice just before a page's onset that no earlier grapheme claims
+/// (caption_revision.unclaimed_voice).
+fn unclaimed_voice(first: f64, earlier: Option<f64>, voice: &[VoiceSpan]) -> Option<f64> {
+    let after = earlier.map_or(f64::NEG_INFINITY, |at| at + SILENCE_EDGE_SECONDS);
+    for span in voice.iter().rev() {
+        if span.start >= first - SILENCE_EDGE_SECONDS {
+            continue;
         }
-    });
+        if first - span.start > VOICE_ONSET_REACH_SECONDS || span.start < after {
+            return None;
+        }
+        if span.end >= first - SILENCE_EDGE_SECONDS
+            && span.end - span.start >= SHORTEST_VOICE_SECONDS
+        {
+            return Some(span.start);
+        }
+    }
+    None
+}
+
+/// A page timed into a pause starts when the voice does; one just after an unclaimed voice start
+/// moves to that voice (caption_revision.voice_aligned).
+fn start_with_the_voice(pages: &mut [Page], voice: &[VoiceSpan]) {
+    let pauses = voice_pauses(voice);
+    let mut earlier: Option<f64> = None;
+    for page in pages.iter_mut() {
+        let waits = pauses.iter().find_map(|(start, stop)| {
+            if *start <= page.start && page.start < *stop - SILENCE_EDGE_SECONDS {
+                let near = *stop - page.start <= VOICE_ONSET_REACH_SECONDS;
+                let later = page.last_onset >= *stop;
+                ((near || later) && *stop < page.end).then_some(*stop)
+            } else {
+                None
+            }
+        });
+        if let Some(onset) = waits {
+            page.start = onset;
+        } else if let Some(moved) = unclaimed_voice(page.start, earlier, voice) {
+            page.start = moved.min(page.start);
+        }
+        earlier = Some(page.last_onset);
+    }
+}
+
+/// A page ends where the delivered voice stops (caption_revision.voiced_stop): the first pause
+/// after its last onset, when that lies within reach of the recognized end. A page whose last
+/// onset sits inside a pause keeps its recognized end.
+fn end_with_the_voice(pages: &mut [Page], voice: &[VoiceSpan]) {
+    let mut pauses = voice_pauses(voice);
+    if let Some(last) = voice.last() {
+        pauses.push((last.end, f64::INFINITY));
+    }
+    for page in pages.iter_mut() {
+        for (start, stop) in &pauses {
+            if *stop <= page.last_onset {
+                continue;
+            }
+            if *start > page.last_onset
+                && *start < page.end
+                && page.end - *start <= VOICE_ONSET_REACH_SECONDS
+            {
+                page.end = *start;
+            }
+            break;
+        }
+    }
 }
 
 /// Builds positioned cues from timed words. The returned flag reports a face anchor that found no
@@ -2238,7 +2387,7 @@ pub fn build_cues(
     }
     smooth_speakers(&mut shown, segmenter)?;
     close_split_morphemes(&mut shown, segmenter)?;
-    let groups = rejoin_split_words(merge_strays(group_words(&shown)), segmenter)?;
+    let groups = rejoin_split_words(merge_strays(group_words(&shown, segmenter)), segmenter)?;
     let mut pages: Vec<Page> = Vec::new();
     for (index, group) in groups.iter().enumerate() {
         let silence = following_silence(group, groups.get(index + 1));
@@ -2250,12 +2399,13 @@ pub fn build_cues(
         };
         let speaker = group.iter().find_map(|word| word.speaker);
         let laid_out = metrics_for_speaker(*metrics, settings, speaker);
-        pages.extend(Run::new(group, following_gap, &laid_out, segmenter)?.pages());
+        pages.extend(Run::new(group, following_gap, &laid_out, voice, segmenter)?.pages());
     }
     if talk_at_once {
         pages.sort_by(|left, right| left.start.total_cmp(&right.start));
     }
     start_with_the_voice(&mut pages, voice);
+    end_with_the_voice(&mut pages, voice);
     let mut cues: Vec<Cue> = Vec::with_capacity(pages.len());
     let mut grows_down: Vec<bool> = Vec::with_capacity(pages.len());
     let mut faceless = false;
@@ -2271,9 +2421,13 @@ pub fn build_cues(
             .filter(|(earlier, _)| !pages_together(earlier, page))
             .map(|(_, cue)| cue.end)
             .fold(0.0, f64::max);
-        // A caption's minimum time comes first: the next one may start a moment late, never early.
         let shortest = page.start.max(previous_end) + MIN_DISPLAY;
-        let end = held_end(page, following, rate).max(shortest.min(info.duration));
+        // A page keeps MIN_GAP_FRAMES before the next page (caption_revision.voice_aligned); only
+        // the last page may stretch its minimum display to the end of the video.
+        let mut end = held_end(page, following, rate, segmenter);
+        if following >= info.duration {
+            end = end.max(shortest.min(info.duration));
+        }
         let (start, end) = on_frames(page.start, end, previous_end, rate);
         let own = &page.metrics;
         let size = |lines: &[String]| {
@@ -2803,7 +2957,7 @@ mod tests {
             cues.iter()
                 .map(|cue| cue.lines.join(""))
                 .collect::<Vec<_>>(),
-            vec!["はい", "そう。", "次"]
+            vec!["はい", "そう", "次"]
         );
     }
 
@@ -2815,7 +2969,7 @@ mod tests {
         ];
         let (cues, _) =
             build_cues(&words, &[], &FULL_HD, &fcpxml_settings(), test_segmenter()).unwrap();
-        assert_eq!(cues[0].end, 2.12);
+        assert_eq!(cues[0].end, 2.5);
         assert_eq!(cues[1].start, 6.0);
     }
 
@@ -2854,7 +3008,7 @@ mod tests {
             "ちょっとレベルアップしたほうがいいのかなっていうふうに",
             1,
         )];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let pages = run.pages();
         assert!(pages.len() > 1);
         assert!(pages
@@ -2864,7 +3018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_cue_gets_its_minimum_time_before_a_late_next_cue() {
+    fn a_short_cue_keeps_the_minimum_gap_before_the_next_cue() {
         let words = [
             spoken(0.0, 0.3, "はい。", 1),
             spoken(0.81, 2.0, "いいえ", 2),
@@ -2875,7 +3029,7 @@ mod tests {
             cues.iter()
                 .map(|cue| ((cue.start * 1000.0).round(), (cue.end * 1000.0).round()))
                 .collect::<Vec<_>>(),
-            vec![(0.0, 833.0), (833.0, 2120.0)]
+            vec![(0.0, 743.0), (810.0, 2500.0)]
         );
     }
 
@@ -2906,8 +3060,8 @@ mod tests {
                 .map(|cue| (cue.lines.join(""), cue.start, (cue.end * 100.0).round()))
                 .collect::<Vec<_>>(),
             vec![
-                ("言っちゃった".to_owned(), 0.0, 112.0),
-                ("でもねぇまぁ".to_owned(), 4.0, 512.0)
+                ("言っちゃった".to_owned(), 0.0, 150.0),
+                ("でもねぇまぁ".to_owned(), 4.0, 550.0)
             ]
         );
     }
@@ -2972,11 +3126,26 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 6.0, "今日は天気がいいので、みんなで公園へ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(run.lay_out(0, 18).unwrap().split, Some(11));
         let noun = [spoken(0.0, 6.0, "サンフランシスコサンフランシスコ", 1)];
-        let run = Run::new(&noun, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&noun, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(run.lay_out(0, 16).unwrap().split, None);
+    }
+
+    #[test]
+    fn a_line_split_avoids_a_one_or_two_mora_line() {
+        let metrics = Metrics {
+            font_px: 10.0,
+            outline_px: 1.0,
+            max_line_px: 100.0,
+            glyphs: None,
+            rendered_scale: 1.0,
+        };
+        let group = [spoken(0.0, 4.0, "きょうはでした", 1)];
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        // きょう (2 morae) / はでした is balanced, but きょうは / でした avoids the stray line.
+        assert_eq!(run.balanced_split(&[3, 4], 0, 7, false), Some(4));
     }
 
     #[test]
@@ -2990,8 +3159,8 @@ mod tests {
         };
         let short = [spoken(0.0, 3.0, "今日は公園へ", 1)];
         let long = [spoken(0.0, 3.0, "今日はみんなで公園に行きました", 1)];
-        let short = Run::new(&short, f64::INFINITY, &metrics, test_segmenter()).unwrap();
-        let long = Run::new(&long, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let short = Run::new(&short, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        let long = Run::new(&long, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert!(long.page_cost(0, 15) > short.page_cost(0, 6));
     }
 
@@ -3000,7 +3169,7 @@ mod tests {
         let words = [spoken(0.0, 1.0, "はい", 1), spoken(5.0, 5.1, "。", 2)];
         let (cues, _) =
             build_cues(&words, &[], &FULL_HD, &fcpxml_settings(), test_segmenter()).unwrap();
-        assert_eq!(cues[0].lines, vec!["はい。"]);
+        assert_eq!(cues[0].lines, vec!["はい"]);
     }
 
     #[test]
@@ -3682,6 +3851,7 @@ mod tests {
         Page {
             start,
             end,
+            last_onset: start,
             speaker: None,
             lines: vec!["あ".to_owned()],
             narrow: vec!["あ".to_owned()],
@@ -3744,6 +3914,37 @@ mod tests {
     }
 
     #[test]
+    fn a_page_ends_where_the_delivered_voice_stops() {
+        let mut pages = [voice_page(10.0, 12.0)];
+        end_with_the_voice(
+            &mut pages,
+            &[VoiceSpan {
+                start: 9.5,
+                end: 11.5,
+            }],
+        );
+        assert_eq!(pages[0].end, 11.5);
+        let mut continues = [voice_page(10.0, 12.0)];
+        end_with_the_voice(
+            &mut continues,
+            &[VoiceSpan {
+                start: 9.5,
+                end: 13.0,
+            }],
+        );
+        assert_eq!(continues[0].end, 12.0);
+        let mut far = [voice_page(10.0, 12.0)];
+        end_with_the_voice(
+            &mut far,
+            &[VoiceSpan {
+                start: 9.5,
+                end: 10.5,
+            }],
+        );
+        assert_eq!(far[0].end, 12.0);
+    }
+
+    #[test]
     fn no_voice_found_changes_nothing() {
         let mut pages = [voice_page(10.0, 12.0)];
         start_with_the_voice(&mut pages, &[]);
@@ -3751,10 +3952,72 @@ mod tests {
     }
 
     #[test]
+    fn a_page_just_after_an_unclaimed_voice_moves_to_it() {
+        let mut pages = [voice_page(10.2, 12.0)];
+        start_with_the_voice(
+            &mut pages,
+            &[VoiceSpan {
+                start: 10.0,
+                end: 12.0,
+            }],
+        );
+        assert_eq!(pages[0].start, 10.0);
+    }
+
+    #[test]
+    fn a_page_ends_at_the_first_pause_after_its_last_onset() {
+        let mut page = voice_page(10.0, 12.0);
+        page.last_onset = 10.3;
+        let mut pages = [page];
+        end_with_the_voice(
+            &mut pages,
+            &[
+                VoiceSpan {
+                    start: 9.5,
+                    end: 11.5,
+                },
+                VoiceSpan {
+                    start: 12.0,
+                    end: 13.0,
+                },
+            ],
+        );
+        assert_eq!(pages[0].end, 11.5);
+    }
+
+    #[test]
+    fn a_measured_pause_ends_a_page_the_recognized_times_stretch_across() {
+        let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
+        let group = [word(1.0, 1.7, "はい "), word(2.2, 2.5, "そう")];
+        let voice = [
+            VoiceSpan {
+                start: 1.0,
+                end: 1.5,
+            },
+            VoiceSpan {
+                start: 2.2,
+                end: 2.5,
+            },
+        ];
+        let run = Run::new(&group, f64::INFINITY, &metrics, &voice, test_segmenter()).unwrap();
+        assert_eq!(run.silence_breaks(), vec![3]);
+        let without = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        assert!(without.silence_breaks().is_empty());
+    }
+
+    #[test]
+    fn a_silence_without_a_phrase_end_still_breaks_the_page() {
+        let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
+        let group = [word(1.0, 1.2, "雨"), word(2.2, 2.5, "です")];
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        assert!(run.silence_breaks().contains(&1));
+    }
+
+    #[test]
     fn a_line_never_breaks_between_a_sokuon_and_the_kana_it_doubles() {
         let group = vec![word(0.0, 4.0, "怒られなくってって")];
         let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let sokuon = "怒られなくっ".chars().count();
         assert!(!run.may_break_line(sokuon));
         assert!(run.may_break_line(sokuon - 2));
@@ -3764,7 +4027,7 @@ mod tests {
     fn a_line_never_breaks_before_a_long_vowel_or_a_small_kana() {
         let group = vec![word(0.0, 4.0, "コミュニティーガイド")];
         let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let before_long_vowel = "コミュニティ".chars().count();
         assert!(!run.may_break_line(before_long_vowel));
         assert!(!run.may_break_line("コミ".chars().count()));
@@ -3775,7 +4038,7 @@ mod tests {
     fn a_sokuon_before_a_kanji_may_end_a_line() {
         let group = vec![word(0.0, 4.0, "あっ今日")];
         let metrics = metrics_for(&VERTICAL_SMALL, &fcpxml_settings());
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert!(run.may_break_line(2));
     }
 
@@ -4018,7 +4281,7 @@ mod tests {
         assert_eq!(
             cues.iter().map(|cue| cue.lines.clone()).collect::<Vec<_>>(),
             vec![
-                vec!["今日は", "天気がいいので、"],
+                vec!["今日は", "天気がいいので"],
                 vec!["みんなで", "公園に行って"],
                 vec!["お弁当を食べました"],
             ]
@@ -4114,9 +4377,9 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 7.0, "はい、(そうです。)はい", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
-        assert_eq!(lines, vec![vec!["はい、"], vec!["(そうです。)", "はい"]]);
+        assert_eq!(lines, vec![vec!["はい"], vec!["(そうです)", "はい"]]);
     }
 
     #[test]
@@ -4129,7 +4392,7 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 5.0, "サンフランシスコ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
         assert_eq!(lines, vec![vec!["サンフラ", "ンシスコ"]]);
     }
@@ -4144,7 +4407,7 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 1.0, "っっ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
         assert_eq!(lines, vec![vec!["っっ"]]);
     }
@@ -4164,7 +4427,7 @@ mod tests {
         // ようこそ は 1.0 s で終わり、首輪 は 2.0 s から始まる: 間の 1 s は発話の切れ目。
         let metrics = test_metrics(200.0);
         let group = [spoken(0.0, 1.0, "ようこそ", 1), spoken(2.0, 3.0, "首輪", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let lines: Vec<Vec<String>> = run.pages().into_iter().map(|page| page.lines).collect();
         assert_eq!(lines, vec![vec!["ようこそ"], vec!["首輪"]]);
         assert!(
@@ -4178,7 +4441,7 @@ mod tests {
     fn a_sentence_end_away_from_the_page_edge_is_reported() {
         let metrics = test_metrics(200.0);
         let group = [spoken(0.0, 11.0, "あ。いうえおかきくけこ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(run.sentence_ends_inside(0, 11), 1);
         assert!(
             run.paging_defects()
@@ -4193,7 +4456,7 @@ mod tests {
     fn the_morphological_reading_puts_page_breaks_at_its_phrase_ends() {
         let metrics = test_metrics(72.0);
         let group = [spoken(0.0, 4.0, "今日はいい天気ですね", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         let breaks: Vec<usize> = run.page_breaks().into_iter().map(|(at, _)| at).collect();
         assert!(
             run.boundaries.phrases.len() > 1,
@@ -4233,7 +4496,7 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 1.0, "   ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(run.pages(), Vec::<Page>::new());
     }
 
@@ -4298,21 +4561,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (0.0, 7.0, "おいしい".to_owned()),
-                (12.0, 14.12, "すごいこれ".to_owned())
+                (12.0, 14.5, "すごいこれ".to_owned())
             ]
         );
     }
 
     #[test]
-    fn a_gap_before_a_dependent_word_never_splits_it() {
+    fn a_silence_before_a_dependent_word_still_breaks_the_page() {
         let words = [
             spoken(0.0, 1.0, "今日は雨", 1),
             spoken(2.0, 3.0, "ですね", 1),
         ];
         let (cues, _) =
             build_cues(&words, &[], &FULL_HD, &fcpxml_settings(), test_segmenter()).unwrap();
-        assert_eq!(cues.len(), 1);
-        assert_eq!(cues[0].lines, vec!["今日は雨ですね"]);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].lines, vec!["今日は雨"]);
+        assert_eq!(cues[1].lines, vec!["ですね"]);
     }
 
     #[test]
@@ -4341,9 +4605,9 @@ mod tests {
             spoken(1.3, 2.3, "今日は", 1),
             spoken(2.3, 3.3, "公園に", 1),
         ];
-        let group = group_words(&words);
+        let group = group_words(&words, test_segmenter());
         let metrics = metrics_for(&FULL_HD, &fcpxml_settings());
-        let run = Run::new(&group[0], f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group[0], f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(
             run.phrase_cost(&PhraseEnd {
                 offset: 5,
@@ -4354,10 +4618,48 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_breath_makes_a_phrase_break_natural() {
+        let words = [spoken(0.0, 1.0, "公園に", 1), spoken(1.1, 2.0, "行く人", 1)];
+        let metrics = metrics_for(&FULL_HD, &fcpxml_settings());
+        let silent = Run::new(&words, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        let phrase = PhraseEnd {
+            offset: 3,
+            class: BreakClass::Plain,
+        };
+        assert!(silent.phrase_cost(&phrase) > 0.0);
+        let voice = [
+            VoiceSpan {
+                start: 0.0,
+                end: 0.7,
+            },
+            VoiceSpan {
+                start: 1.1,
+                end: 2.0,
+            },
+        ];
+        let breathed = Run::new(&words, f64::INFINITY, &metrics, &voice, test_segmenter()).unwrap();
+        assert_eq!(breathed.phrase_cost(&phrase), 0.0);
+    }
+
+    #[test]
+    fn a_page_of_one_or_two_morae_is_a_stray_page() {
+        let metrics = metrics_for(&FULL_HD, &fcpxml_settings());
+        let kana = [spoken(0.0, 1.0, "きょう", 1)];
+        let three = [spoken(0.0, 1.0, "きよう", 1)];
+        let two = Run::new(&kana, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        let other = Run::new(&three, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
+        assert!(
+            (two.page_cost(0, 3) - other.page_cost(0, 3) - (TINY_PAGE_COST - SHORT_PAGE_COST))
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
     fn a_break_inside_a_token_costs_more_than_one_at_its_edge() {
         let group = [spoken(0.0, 1.0, "公園に", 1), spoken(1.0, 2.0, "行く人", 1)];
         let metrics = metrics_for(&FULL_HD, &fcpxml_settings());
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(
             run.phrase_cost(&PhraseEnd {
                 offset: 3,
@@ -4663,7 +4965,7 @@ mod tests {
             cues.iter()
                 .map(|cue| (cue.start, cue.end.round() as u32))
                 .collect::<Vec<_>>(),
-            vec![(0.0, 3), (1.0, 4)]
+            vec![(0.0, 4), (1.0, 5)]
         );
         assert_eq!(
             rows(&cues, &settings, &FULL_HD),
@@ -4988,8 +5290,25 @@ mod tests {
 
     #[test]
     fn nothing_groups_with_no_group() {
-        assert!(!starts_new_group(&[], &word(0.0, 1.0, "は")));
+        assert!(!starts_new_group(
+            &[],
+            &word(0.0, 1.0, "は"),
+            test_segmenter()
+        ));
         assert!(!joins_stray(&[], &[word(0.0, 1.0, "は")]));
+    }
+
+    #[test]
+    fn an_interjection_after_a_clause_opens_its_own_group() {
+        let words = [
+            spoken(0.0, 1.0, "そう", 1),
+            spoken(1.0, 2.0, "ありがとう", 1),
+            spoken(2.0, 3.0, "ございます", 1),
+        ];
+        let groups = group_words(&words, test_segmenter());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0][0].text, "そう");
+        assert_eq!(groups[1][0].text, "ありがとう");
     }
 
     #[test]
@@ -5011,7 +5330,7 @@ mod tests {
         ];
         let (cues, _) =
             build_cues(&words, &[], &FULL_HD, &fcpxml_settings(), test_segmenter()).unwrap();
-        assert_eq!(cues[0].lines, vec!["うん。っていう"]);
+        assert_eq!(cues[0].lines, vec!["うんっていう"]);
     }
 
     #[test]
@@ -5175,7 +5494,7 @@ mod tests {
     }
 
     #[test]
-    fn cues_stay_long_enough_to_read_and_never_overlap_the_next() {
+    fn cues_keep_the_minimum_gap_before_the_next_and_hold_the_last_page() {
         let words = [
             spoken(0.0, 0.1, "はい。", 1),
             spoken(0.7, 2.0, "いいえ。", 2),
@@ -5187,7 +5506,7 @@ mod tests {
             cues.iter()
                 .map(|cue| (cue.start, (cue.end * 1000.0).round()))
                 .collect::<Vec<_>>(),
-            vec![(0.0, 833.0), (0.8333333333333334, 2120.0), (2.6, 3433.0)]
+            vec![(0.0, 633.0), (0.7, 2533.0), (2.6, 3433.0)]
         );
     }
 
@@ -5196,22 +5515,30 @@ mod tests {
         let page = Page {
             start: 10.0,
             end: 11.0,
+            last_onset: 10.0,
             speaker: None,
             lines: vec!["はい".to_owned()],
             narrow: Vec::new(),
             metrics: metrics_for(&FULL_HD, &Settings::default()),
         };
-        assert_eq!(held_end(&page, 100.0, 30.0), 11.12);
-        assert_eq!(held_end(&page, 11.2, 30.0), 11.12);
-        assert_eq!((held_end(&page, 11.1, 30.0) * 1000.0).round(), 11033.0);
-        assert_eq!(held_end(&page, 10.5, 30.0), 10.5);
+        assert_eq!(held_end(&page, 100.0, 30.0, test_segmenter()), 11.5);
+        assert_eq!(
+            (held_end(&page, 11.2, 30.0, test_segmenter()) * 1000.0).round(),
+            11133.0
+        );
+        assert_eq!(
+            (held_end(&page, 11.1, 30.0, test_segmenter()) * 1000.0).round(),
+            11033.0
+        );
+        assert_eq!(held_end(&page, 10.5, 30.0, test_segmenter()), 10.5);
     }
 
     #[test]
     fn a_long_text_holds_for_its_reading_time() {
         let page = Page {
             start: 0.0,
-            end: 0.5,
+            end: 1.0,
+            last_onset: 0.0,
             speaker: None,
             lines: vec![
                 "あいうえおかきくけこ".to_owned(),
@@ -5220,8 +5547,51 @@ mod tests {
             narrow: Vec::new(),
             metrics: metrics_for(&FULL_HD, &Settings::default()),
         };
-        assert_eq!((required_seconds(20, 0.0, 0.5) * 1000.0).round(), 1667.0);
-        assert_eq!((held_end(&page, 100.0, 30.0) * 1000.0).round(), 1667.0);
+        // 20 morae spoken in 1 s: read at 12 * 1.066 morae a second needs 1.563 s.
+        assert_eq!((required_seconds(20, 0.0, 1.0) * 1000.0).round(), 1563.0);
+        assert_eq!(
+            (held_end(&page, 100.0, 30.0, test_segmenter()) * 1000.0).round(),
+            1563.0
+        );
+    }
+
+    #[test]
+    fn full_stops_and_terminal_marks_are_not_shown() {
+        assert_eq!(strip_full_stops("はい。"), "はい");
+        assert_eq!(strip_full_stops("そう、次。"), "そう、次");
+        assert_eq!(strip_full_stops("、そこは"), "そこは");
+        assert_eq!(strip_full_stops("(そうです。)"), "(そうです)");
+        assert_eq!(strip_full_stops("はい、"), "はい");
+    }
+
+    #[test]
+    fn a_kanji_dense_page_is_held_longer_than_the_same_kana() {
+        let page = |text: &str| Page {
+            start: 0.0,
+            end: 0.5,
+            last_onset: 0.0,
+            speaker: None,
+            lines: vec![text.to_owned()],
+            narrow: Vec::new(),
+            metrics: metrics_for(&FULL_HD, &Settings::default()),
+        };
+        let kanji = held_end(
+            &page("今日は明日の会議資料"),
+            1000.0,
+            30.0,
+            test_segmenter(),
+        );
+        let kana = held_end(
+            &page("ああああああああああ"),
+            1000.0,
+            30.0,
+            test_segmenter(),
+        );
+        assert_eq!(test_segmenter().mora_beats("今日は明日の会議資料"), 13);
+        assert_eq!(test_segmenter().mora_beats("明日"), 3);
+        assert_eq!(test_segmenter().mora_beats("ああ"), 2);
+        assert_eq!(kana, 1.0);
+        assert!(kanji > kana);
     }
 
     #[test]
@@ -5338,7 +5708,7 @@ mod tests {
             rendered_scale: 1.0,
         };
         let group = [spoken(0.0, 3.0, "今日は天気がいいので、みんなで公園へ", 1)];
-        let run = Run::new(&group, f64::INFINITY, &metrics, test_segmenter()).unwrap();
+        let run = Run::new(&group, f64::INFINITY, &metrics, &[], test_segmenter()).unwrap();
         assert_eq!(run.lay_out(0, 18).unwrap().split, Some(11));
     }
 

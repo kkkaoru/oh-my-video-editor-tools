@@ -899,6 +899,12 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
       }
       onsets.append(max(onset, onsets.last ?? onset))
     }
+    // A bracket frames its words rather than being said: it shows on the previous grapheme's onset.
+    for index in new.indices where BRACKETS.contains(new[index]) {
+      var before = index - 1
+      while before >= 0, new[before] == "\n" { before -= 1 }
+      if before >= 0 { onsets[index] = onsets[before] }
+    }
     let shift = start - (onsets.first ?? start)
     let shifted = onsets.map { $0 + shift }
     // An edit longer than its window at the title's own pace would pile its tail onto the last
@@ -908,6 +914,11 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
     let span = end - 1 - first
     return shifted.map { first + ($0 - first) * span / (last - first) }
   }
+}
+
+extension CaptionEdits {
+  /// Bracket marks frame their words rather than being said themselves.
+  static let BRACKETS: Set<Character> = Set("()（）[]［］{}｛｝「」『』【】〔〕〈〉《》")
 }
 
 extension CaptionEdits.Icon {

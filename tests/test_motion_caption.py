@@ -1586,6 +1586,33 @@ def test_a_page_re_emitted_shorter_adds_no_title() -> None:
     ]
 
 
+def test_a_page_re_emitted_unchanged_adds_no_title() -> None:
+    """``えっ?えっ?`` shown twice 2 frames apart is one title (youtube-kvKP_J3zDRc)."""
+    stages = [
+        reveal_stage("えっ?えっ?", 0, 27),
+        reveal_stage("えっ?えっ?", 28, 44),
+        reveal_stage("2日目で", 70, 80),
+    ]
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["えっ?えっ?"],
+        ["2日目で"],
+    ]
+
+
+def test_a_shorter_utterance_that_does_not_regrow_is_its_own_title() -> None:
+    """``バカ大変`` starts like ``バカ大変だよ\n楽しいけど`` but is spoken on its own."""
+    stages = [
+        reveal_stage("バカ大変だよ\n楽しいけど", 0, 10),
+        reveal_stage("バカ大変", 13, 20),
+        reveal_stage("カシミラーニートより", 60, 70),
+    ]
+    assert [[s.text for s in c] for c in motion_reveal_stages.chains(stages, rate=30)] == [
+        ["バカ大変だよ\n楽しいけど"],
+        ["バカ大変"],
+        ["カシミラーニートより"],
+    ]
+
+
 def test_reveal_keys_show_each_stage_on_its_own_frames() -> None:
     chain = [reveal_stage("あ", 0, 3), reveal_stage("あい", 3, 5), reveal_stage("あいう", 5, 9)]
     assert motion_reveal_stages.reveal(chain, 30) == (

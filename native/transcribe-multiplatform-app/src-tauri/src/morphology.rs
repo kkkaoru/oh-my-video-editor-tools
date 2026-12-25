@@ -90,7 +90,9 @@ pub struct Segmenter {
 const READING_FEATURE: usize = 7;
 /// From hiragana to the katakana of the same sound.
 const KANA_SHIFT: u32 = 0x60;
-const UNSPOKEN_MARKS: &str = "、。!?！？,.・「」『』…ー~〜-";
+const UNSPOKEN_MARKS: &str = "、。!?！？,.・「」『』（）()[]［］【】…ー~〜-";
+/// Small kana that add no mora of their own (asr_dtw_timing.SILENT_BEATS).
+const SILENT_BEATS: &str = "ぁぃぅぇぉゃゅょァィゥェォャュョ";
 
 struct Morpheme {
     start: usize,
@@ -107,6 +109,21 @@ impl Morpheme {
     fn is_known(&self) -> bool {
         self.features.len() >= DICTIONARY_FEATURES
     }
+}
+
+fn beats_of(c: char) -> usize {
+    if ('\u{3400}'..='\u{9FFF}').contains(&c) {
+        2
+    } else if SILENT_BEATS.contains(c) {
+        0
+    } else {
+        1
+    }
+}
+
+/// About how many beats a written text takes: a kanji is usually read in two, a small kana adds none.
+fn written_beats(text: &str) -> usize {
+    text.chars().map(beats_of).sum()
 }
 
 pub(crate) fn is_kana(c: char) -> bool {
@@ -258,7 +275,8 @@ fn break_class(previous: &Morpheme, item: &Morpheme) -> BreakClass {
     if previous.part(1) == "接続助詞" {
         return BreakClass::Connective;
     }
-    if matches!(previous.part(1), "格助詞" | "係助詞") && matches!(item.part(0), "動詞" | "形容詞")
+    if matches!(previous.part(1), "格助詞" | "係助詞")
+        && (matches!(item.part(0), "動詞" | "形容詞") || item.part(1) == "サ変接続")
     {
         return BreakClass::Argument;
     }
@@ -557,6 +575,15 @@ impl Segmenter {
         Ok(out)
     }
 
+    /// The morae `text` is said in: the dictionary reading's beats, or the written form when the
+    /// dictionary is missing or has no reading (asr_dtw_timing.mora_beats without Mecari).
+    pub(crate) fn mora_beats(&self, text: &str) -> usize {
+        match self.readings(text) {
+            Ok(items) if !items.is_empty() => items.iter().map(|item| beats_of(item.reading)).sum(),
+            _ => written_beats(text),
+        }
+    }
+
     /// Whether `text` opens with something that cannot stand alone; text without Japanese never does.
     pub(crate) fn leans_on_previous(&self, text: &str) -> AppResult<bool> {
         if !is_japanese(text) {
@@ -567,6 +594,21 @@ impl Segmenter {
                 || matches!(item.part(1), "接尾" | "非自立")
                 || item.surface.chars().next().is_some_and(is_dependent_kana)
         }))
+    }
+
+    /// Whether a caption starts a fresh page before `following` after `previous`
+    /// (`caption_linguistics.semantic_break`): an independent interjection opens one and a
+    /// sentence-ending particle closes one.
+    pub(crate) fn semantic_break(&self, previous: &str, following: &str) -> AppResult<bool> {
+        if !is_japanese(previous) && !is_japanese(following) {
+            return Ok(false);
+        }
+        let before = self.morphemes(previous)?;
+        let after = self.morphemes(following)?;
+        Ok(after.first().is_some_and(|item| item.part(0) == "感動詞")
+            || before
+                .last()
+                .is_some_and(|item| item.part(1).split('／').any(|part| part == "終助詞")))
     }
 
     /// Whether a hiragana word opens with something that reads as a particle by itself.
@@ -667,6 +709,8 @@ mod tests {
         assert_eq!(sound("今日、はい。"), sound("きょうはい"));
         assert_eq!(sound(""), "");
         assert_eq!(sound("iPhone!"), "iphone");
+        // Brackets are not spoken, so a bracket frame shares the onset of the word beside it.
+        assert_eq!(sound("（笑）です[はい]"), sound("笑ですはい"));
         let offsets: Vec<usize> = segmenter
             .readings("今日は")
             .unwrap()
@@ -938,6 +982,33 @@ mod tests {
         assert_eq!(finished.phrases[0].class, BreakClass::Predicate);
         let modifying = test_segmenter().boundaries("行く人").unwrap();
         assert_eq!(modifying.phrases[0].class, BreakClass::Plain);
+    }
+
+    #[test]
+    fn a_kanji_is_read_in_its_morae_not_its_characters() {
+        let segmenter = test_segmenter();
+        assert_eq!(segmenter.mora_beats("明日"), 3);
+        assert_eq!(segmenter.mora_beats("ああ"), 2);
+        assert_eq!(segmenter.mora_beats("今日は明日の会議資料"), 13);
+        // A small kana adds no beat of its own.
+        assert_eq!(segmenter.mora_beats("きょう"), 2);
+    }
+
+    #[test]
+    fn an_interjection_or_a_closing_particle_opens_a_new_phrase() {
+        let segmenter = test_segmenter();
+        assert!(segmenter.semantic_break("そう", "ありがとう").unwrap());
+        assert!(segmenter.semantic_break("そうですか", "次です").unwrap());
+        assert!(segmenter.semantic_break("行くよ", "次です").unwrap());
+        assert!(!segmenter.semantic_break("今日は", "青い空").unwrap());
+        assert!(!segmenter.semantic_break("", "").unwrap());
+    }
+
+    #[test]
+    fn a_case_particle_before_a_sahen_noun_leans_like_one_before_a_verb() {
+        let boundaries = test_segmenter().boundaries("会議を確認").unwrap();
+        assert_eq!(boundaries.phrases[0].offset, 3);
+        assert_eq!(boundaries.phrases[0].class, BreakClass::Argument);
     }
 
     #[test]
