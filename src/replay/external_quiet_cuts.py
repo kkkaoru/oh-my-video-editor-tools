@@ -17,13 +17,12 @@ import subprocess
 import wave
 from dataclasses import asdict
 from fractions import Fraction
-from math import ceil
 from pathlib import Path
 from typing import Final
 
 from replay.audio_clock import AudioFrameClock
 from replay.continuous_quiet_plan import _labels as _projected_labels
-from replay.continuous_quiet_plan import source_quiet
+from replay.continuous_quiet_plan import grid_frames, source_quiet
 from replay.core import ReplayError
 from replay.delivery_media import read_clock
 from replay.quiet_cuts import quiet_cut_frames
@@ -86,7 +85,7 @@ def run(config: Path, output: Path, *, ffmpeg: str) -> int:
         ):
             raise ReplayError("Quiet input must preserve stereo decoded-sample duration")
     video = read_clock(paths["videoClock"])
-    source_frames = ceil((video.pts[-1] + video.last_duration) * video.time_base * fps)
+    source_frames = grid_frames(video, fps)
     output.mkdir(mode=0o700)
     peaks = output / "peaks.txt"
     window = max(1, rate // 50)

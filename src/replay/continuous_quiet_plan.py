@@ -9,14 +9,14 @@ from bisect import bisect_right
 from dataclasses import asdict
 from fractions import Fraction
 from itertools import groupby
-from math import ceil, isfinite
+from math import floor, isfinite
 from pathlib import Path
 
 from replay.audio_clock import AudioFrameClock
 from replay.caption_projection import CutSpan, MeasuredQuietSpan
 from replay.caption_repair import ClockLabel
 from replay.core import ReplayError
-from replay.delivery_media import read_clock
+from replay.delivery_media import FrameClock, read_clock
 from replay.input_hash_snapshot import InputHashSnapshot
 from replay.quiet_cuts import quiet_cut_frames
 from replay.recordings import record
@@ -29,6 +29,15 @@ from replay.waveform_quiet import measured_quiet_runs
 QUIET_THRESHOLD_DBFS = -60.0
 FIXED_EXTRACTION_GAIN_DB = -0.1
 MODEL_INPUT_NAME = "model-input.wav"  # separation_pipeline_prepare's and delivery_audio's input
+
+
+def grid_frames(video: FrameClock, fps: int) -> int:
+    """Fully supported nominal grid cells of the decoded video extent (floor, as the cut audit counts).
+
+    A 60 fps source with an odd frame count ends half a 30 fps slot into the last slot; counting that
+    partial cell (ceil) asks media_edit to read past the video track's end.
+    """
+    return floor((video.pts[-1] + video.last_duration) * video.time_base * fps)
 
 
 def jitter_gaps(clock: AudioFrameClock) -> dict[Fraction, Fraction]:
@@ -351,7 +360,7 @@ def run(config: Path, output: Path, *, ffmpeg: str) -> tuple[CutSpan, ...]:
         ):
             raise ReplayError("Quiet input must preserve stereo decoded-sample duration")
     video = read_clock(bindings["videoClock"][0])
-    source_frames = ceil((video.pts[-1] + video.last_duration) * video.time_base * fps)
+    source_frames = grid_frames(video, fps)
     output.mkdir(mode=0o700)
     peaks = output / "peaks.txt"
     window = max(1, rate // 50)

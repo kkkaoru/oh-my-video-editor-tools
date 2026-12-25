@@ -1,6 +1,7 @@
 """Composition groups cuts within request limits, reuses finished groups and joins once."""
 
 import json
+import os
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -191,6 +192,11 @@ def test_finish_encodes_audio_once_and_joins(
         ["ff", "-nostdin", "-v", "error", "-i", str(tempo), *compose.AUDIO_ARGUMENTS,
          str(tmp_path / "final/audio/.tempo.partial.m4a")],
     ]  # fmt: skip
+    part = next((tmp_path / "out").glob("g000/edit-*/g000.mp4"))
+    os.utime(output, (1, 1))
+    os.utime(part, None)
+    assert compose.finish(requests, tempo, output, ffmpeg="ff", packets=size) == 60
+    assert len(joined) == 2
 
 
 def joinable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, packets: int) -> list[list[str]]:

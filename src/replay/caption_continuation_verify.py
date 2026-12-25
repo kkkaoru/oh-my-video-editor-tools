@@ -3,7 +3,6 @@
 import argparse
 import wave
 from dataclasses import asdict
-from math import ceil
 from pathlib import Path
 
 from replay import asr_clock_projection as projection
@@ -120,7 +119,7 @@ def _verify_quiet(
         )  # fmt: skip
     mapped = quiet.source_quiet(measured, clock, measurement_rate=rate)
     video = read_clock(bindings["videoClock"][0])
-    frames = ceil((video.pts[-1] + video.last_duration) * video.time_base * fps)
+    frames = quiet.grid_frames(video, fps)
     cuts = quiet_cut_frames(mapped, quiet._labels(labels), source_frames=frames, fps=fps)
     if (
         result.get("fps") != fps

@@ -235,10 +235,28 @@ def split_cut(cut: Cut, parts: Sequence[Part], layers: int = MAX_LAYERS) -> list
     return pieces
 
 
+def decoded_frame_count(path: Path) -> int:
+    """Decoded video frames of a source, for streams whose packet count includes pre-roll packets."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+                "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", str(path),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return -1
+    try:
+        return int(result.stdout.strip()) if result.returncode == 0 else -1
+    except ValueError:
+        return -1
+
+
 def phased(cuts: Sequence[Cut], frame_clock: Path, source: Path, packets: Packets) -> list[Cut]:
     """The cuts split where the reading phase that shows every slot's frame changes."""
     clock = read_clock(frame_clock)
-    if packets(source) != len(clock.pts):
+    if packets(source) != len(clock.pts) and decoded_frame_count(source) != len(clock.pts):
         raise ReplayError("The frame clock does not describe the composed source")
     windows = frame_slots.phase_windows(clock.pts, clock.time_base, RATE)
     return [
@@ -787,11 +805,6 @@ def finish(
     rows = sorted(groups_of(requests), key=lambda row: int(str(row["group"])))
     expected = sum(int(str(row["frames"])) for row in rows)
     count = packets or packet_count
-    if output.exists() and count(output) == expected:
-        return expected
-    output.unlink(missing_ok=True)
-    audio = encode_audio(tempo, voice(output), ffmpeg=ffmpeg, loudness=loudness,
-                         reference=reference)  # fmt: skip
     files = []
     for row in rows:
         name = str(row["name"])
@@ -799,6 +812,14 @@ def finish(
         if len(found) != 1:
             raise ReplayError(f"{name} is missing")
         files.append(PartFile(found[0], int(str(row["frames"]))))
+    # A re-rendered part or tempo makes an older join stale even when its frames still match.
+    sources = [part.path for part in files] + ([tempo] if tempo.exists() else [])
+    newest = max((path.stat().st_mtime for path in sources), default=0.0)
+    if output.exists() and count(output) == expected and output.stat().st_mtime >= newest:
+        return expected
+    output.unlink(missing_ok=True)
+    audio = encode_audio(tempo, voice(output), ffmpeg=ffmpeg, loudness=loudness,
+                         reference=reference)  # fmt: skip
     return join(files, output=output, audio=audio, ffmpeg=ffmpeg)
 
 
