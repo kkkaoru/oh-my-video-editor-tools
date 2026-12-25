@@ -149,6 +149,95 @@ def test_register_writes_a_state_the_capture_can_control(tmp_path: Path) -> None
     assert youtube_live.control(state_path, "resume") == "running"
 
 
+def test_register_keeps_the_display_choice_for_the_chunks(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.json"
+    state_path = youtube_live.register(
+        f"https://youtu.be/{VIDEO_ID}",
+        work=tmp_path / "work",
+        queue=tmp_path / "queue.json",
+        display="screen",
+        defaults=defaults,
+    )
+    state = youtube_live.load(state_path)
+    assert state["display"] == "screen"
+    assert state["defaults"] == str(defaults)
+    # A bust layout is a measurement, so it cannot be chosen without the detector defaults.
+    with pytest.raises(ReplayError, match="detector defaults"):
+        youtube_live.register(
+            "https://youtu.be/dQw4w9WgXcQ",
+            work=tmp_path / "work",
+            queue=tmp_path / "queue.json",
+            display="bust",
+        )
+    with pytest.raises(ReplayError, match="display is one of"):
+        youtube_live.register(
+            "https://youtu.be/dQw4w9WgXcQ",
+            work=tmp_path / "work",
+            queue=tmp_path / "queue.json",
+            display="stretch",
+        )
+
+
+def test_watch_registers_an_upcoming_stream_and_launches_it_when_live(tmp_path: Path) -> None:
+    known, upcoming = "aaaaaaaaaaa", "bbbbbbbbbbb"
+    answers = [
+        [(known, "was_live"), (upcoming, "is_upcoming")],
+        [(upcoming, "is_live")],
+    ]
+    launched: list[Path] = []
+    sleeps: list[float] = []
+
+    def streams(_ytdlp: Path, _channel: str) -> list[tuple[str, str]]:
+        return answers.pop(0) if answers else [(upcoming, "is_live")]
+
+    def launch(state_path: Path) -> str:
+        launched.append(state_path)
+        return f"live-{upcoming}"
+
+    name = youtube_live.watch(
+        "https://www.youtube.com/@channel/streams",
+        work=tmp_path / "work",
+        root=tmp_path / "originals",
+        queue=tmp_path / "queue.json",
+        ytdlp=tmp_path / "yt-dlp",
+        ffmpeg=tmp_path / "ffmpeg",
+        ffprobe=tmp_path / "ffprobe",
+        known=[known],
+        poll_seconds=1.0,
+        sleep=sleeps.append,
+        streams=streams,
+        launch=launch,
+    )
+    assert name == f"live-{upcoming}"
+    assert sleeps == [1.0]
+    assert youtube_live.load(tmp_path / "work" / upcoming / "live.json")["videoId"] == upcoming
+    assert launched == [tmp_path / "work" / upcoming / "live.json"]
+
+
+def test_channel_streams_reads_only_live_and_upcoming_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    payload = json.dumps(
+        {
+            "entries": [
+                {"id": "a", "live_status": "was_live"},
+                {"id": "b", "live_status": "is_live"},
+                {"id": "c", "live_status": "is_upcoming"},
+                {"id": "d"},
+            ]
+        }
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, payload, "")
+    )
+    assert youtube_live.channel_streams(tmp_path / "yt-dlp", "https://example/streams") == [
+        ("b", "is_live"),
+        ("c", "is_upcoming"),
+    ]
+
+
 def test_restart_keeps_the_interval_already_taken_and_reopens_the_capture(tmp_path: Path) -> None:
     state_path = youtube_live.register(
         f"https://youtu.be/{VIDEO_ID}", work=tmp_path, queue=tmp_path / "queue.json"
@@ -275,3 +364,52 @@ def test_publish_crops_a_wide_chunk_around_the_character(
     settings = json.loads((checkout / "edits" / recording / "video-config.json").read_text())
     assert settings["orientation"] == {"aspect": [9, 16], "follow": "character"}
     assert settings["cut"] == {"nonSpeech": False}
+
+
+def test_publish_places_a_wide_chunk_in_the_measured_bust_screen_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / "src" / "replay").mkdir(parents=True)
+    root, queue = tmp_path / "originals", tmp_path / "queue.json"
+    root.mkdir()
+    queue.write_text(json.dumps({"version": 1, "slots": 1, "paused": False, "recordings": []}))
+    media = tmp_path / "chunk-0000.mp4"
+    media.write_bytes(b"\x00" * 64)
+    monkeypatch.setattr(youtube_live, "portrait", lambda *_: False)
+    recording = youtube_live.publish(
+        {"videoId": VIDEO_ID},
+        youtube_live.Window(0, 0.0, 600.0),
+        media,
+        metadata={"id": VIDEO_ID, "release_timestamp": 1796393132, "channel": "Rua"},
+        root=root,
+        queue=queue,
+        checkout=checkout,
+        ffprobe=tmp_path / "ffprobe",
+        display="screen",
+        inset=lambda original: (1418, 560, 502, 502),
+    )
+    assert media.is_file() is False
+    settings = json.loads((checkout / "edits" / recording / "video-config.json").read_text())
+    assert settings["orientation"] == {
+        "aspect": [9, 16],
+        "follow": "bust",
+        "inset": [1418, 560, 502, 502],
+        "picture": "screen",
+    }
+    # A bust display without its measurement is refused before the chunk is published.
+    again = tmp_path / "chunk-0001.mp4"
+    again.write_bytes(b"\x00" * 64)
+    with pytest.raises(ReplayError, match="measured character window"):
+        youtube_live.publish(
+            {"videoId": VIDEO_ID},
+            youtube_live.Window(1, 600.0, 1200.0),
+            again,
+            metadata={"id": VIDEO_ID, "release_timestamp": 1796393132, "channel": "Rua"},
+            root=root,
+            queue=queue,
+            checkout=checkout,
+            ffprobe=tmp_path / "ffprobe",
+            display="bust",
+        )
+    assert again.is_file() is True

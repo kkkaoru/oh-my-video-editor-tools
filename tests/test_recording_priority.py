@@ -82,6 +82,41 @@ def test_publish_writes_every_lease_priority_and_the_urgent_list(tmp_path: Path)
     assert json.loads((tmp_path / "lease-urgent.json").read_text("utf-8")) == {"urgent": ["2"]}
 
 
+def test_prioritize_now_puts_a_live_chunk_first_without_reordering_the_rest(
+    tmp_path: Path,
+) -> None:
+    for name, text in (
+        ("gpu-leases", '{"capacity": 4, "priority": ["9", "4"]}'),
+        ("compose-leases", '{"capacity": 1, "priority": ["9", "4"]}'),
+        ("compressor-leases", '{"capacity": 1, "priority": ["5"], "manual": true}'),
+    ):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "settings.json").write_text(text, "utf-8")
+    (tmp_path / "lease-urgent.json").write_text('{"urgent": ["7"]}', "utf-8")
+    queue = tmp_path / "recording-pipeline" / "queue.json"
+    queue.parent.mkdir()
+    queue.write_text('{"version": 1, "slots": 2, "paused": false, "recordings": ["9", "4"]}')
+    priority.prioritize_now(queue, "live-chunk", tmp_path)
+    assert json.loads((tmp_path / "gpu-leases/settings.json").read_text("utf-8")) == {
+        "capacity": 4,
+        "priority": ["live-chunk", "9", "4"],
+    }
+    assert json.loads((tmp_path / "compressor-leases/settings.json").read_text("utf-8")) == {
+        "capacity": 1,
+        "priority": ["5"],
+        "manual": True,
+    }
+    assert json.loads((tmp_path / "lease-urgent.json").read_text("utf-8")) == {
+        "urgent": ["live-chunk", "7"]
+    }
+    assert priority.load(queue).urgent == ("live-chunk",)
+    # A second call does not duplicate the entry.
+    priority.prioritize_now(queue, "live-chunk", tmp_path)
+    assert json.loads((tmp_path / "lease-urgent.json").read_text("utf-8")) == {
+        "urgent": ["live-chunk", "7"]
+    }
+
+
 def test_holders_report_the_jobs_holding_now_and_their_typical_time_left(tmp_path: Path) -> None:
     rows = [
         {"t": 100.0, "event": "acquire", "recording": "1", "step": "compose", "pid": 1},

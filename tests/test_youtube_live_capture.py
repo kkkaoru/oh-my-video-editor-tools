@@ -62,6 +62,9 @@ if [ "${MERGE:-1}" = 1 ]; then : > "$SPOOL_DIR/spool.299+140.mp4"; fi
 """
 
 FFMPEG = """\
+case " $* " in
+  *" -encoders "*) printf ' V....D h264_videotoolbox  VideoToolbox H.264 Encoder\\n'; exit 0 ;;
+esac
 printf '%s\\n' "$*" >> "$ARGV_LOG"
 for arg in "$@"; do last="$arg"; done
 printf 'x' > "$last"
@@ -250,9 +253,38 @@ def test_cut_reencodes_a_picture_the_players_cannot_open(
 
     assert out.is_file()
     log = (tmp_path / "argv.log").read_text(encoding="utf-8")
-    assert "libx264" in log and "copy" in log
+    assert "h264_videotoolbox" in log and "copy" in log
     # The re-encode writes into a name the MP4 muxer recognises, then replaces the copy.
     assert not out.with_name(f".{out.name}.cut.mp4").exists()
+
+
+def test_cut_reencodes_with_libx264_without_videotoolbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODEC", "vp9")
+    monkeypatch.setenv("ARGV_LOG", str(tmp_path / "argv.log"))
+    available = tmp_path / "available.txt"
+    available.write_text("60", encoding="utf-8")
+    monkeypatch.setenv("AVAILABLE_FILE", str(available))
+    software = """\
+case " $* " in
+  *" -encoders "*) printf ' V....D libx264  libx264 H.264\\n'; exit 0 ;;
+esac
+printf '%s\\n' "$*" >> "$ARGV_LOG"
+for arg in "$@"; do last="$arg"; done
+printf 'x' > "$last"
+"""
+    out = tmp_path / "chunk-0000.mp4"
+    youtube_live.cut(
+        _tool(tmp_path / "ffmpeg", software),
+        _tool(tmp_path / "ffprobe", FFPROBE),
+        video=tmp_path / "spool.v.mp4",
+        audio=tmp_path / "spool.a.mp4",
+        window=youtube_live.Window(0, 0.0, 60.0),
+        out=out,
+    )
+    log = (tmp_path / "argv.log").read_text(encoding="utf-8")
+    assert "libx264" in log and "copy" in log
 
 
 def test_cut_reports_a_failed_cut(tmp_path: Path) -> None:
@@ -278,6 +310,9 @@ def test_cut_reports_a_failed_reencode(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("ARGV_LOG", str(log))
     # The copy succeeds; the re-encode that follows it is what fails.
     second = """\
+case " $* " in
+  *" -encoders "*) printf ' V....D h264_videotoolbox  VideoToolbox H.264\\n'; exit 0 ;;
+esac
 printf '%s\\n' "$*" >> "$ARGV_LOG"
 if [ "$(wc -l < "$ARGV_LOG")" -gt 1 ]; then exit 1; fi
 for arg in "$@"; do last="$arg"; done

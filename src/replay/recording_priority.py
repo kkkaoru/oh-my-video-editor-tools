@@ -176,6 +176,45 @@ def publish(order: Order, ranking: Sequence[str], work: Path) -> None:
     _write(work / URGENT, {"urgent": [item for item in order.urgent if item in ranking]})
 
 
+def prioritize_now(queue: Path, replay_id: str, work: Path) -> None:
+    """Put one recording first on every machine-wide lease and in the urgent list.
+
+    A live chunk is published while the stream is still running: it goes ahead of the backlog on
+    the GPU, Compressor and compose leases at once, without recomputing every recording's rank
+    (the queue runner's next publish keeps it urgent from the queue order file).
+    """
+    with locked(queue):
+        order = load(queue)
+        if replay_id not in order.urgent:
+            order = replace(order, urgent=(replay_id, *order.urgent))
+            save(queue, order)
+    for name in LEASE_DIRECTORIES:
+        directory = work / name
+        path = directory / "settings.json"
+        if not path.exists():
+            continue
+        raw = record(json.loads(path.read_text(encoding="utf-8")))
+        if raw.get("manual") is True:
+            continue
+        capacity, priority = gpu_lease.settings(directory)
+        kept: list[str] = []
+        for key in [replay_id, *(item for item in priority if item != replay_id)]:
+            if len(json.dumps({"capacity": capacity, "priority": [*kept, key]})) > 4000:
+                break
+            kept.append(key)
+        _write(path, {"capacity": capacity, "priority": kept})
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    urgent_path = work / URGENT
+    existing: list[str] = []
+    if urgent_path.is_file():
+        raw = record(json.loads(urgent_path.read_text(encoding="utf-8")))
+        found = raw.get("urgent")
+        if isinstance(found, list):
+            existing = [str(item) for item in found]
+    urgent = [replay_id, *(item for item in existing if item != replay_id)]
+    _write(urgent_path, {"urgent": urgent})
+
+
 def holders(directory: Path, now: float | None = None) -> list[dict[str, object]]:
     """Jobs holding a lease of ``directory`` now, with the step's typical hold time left."""
     path = directory / gpu_lease.HOLDERS

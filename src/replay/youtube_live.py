@@ -32,7 +32,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from replay import edit_completion, recording_queue, repository, video_config
+from replay import (
+    edit_completion,
+    recording_priority,
+    recording_queue,
+    repository,
+    video_config,
+    youtube_intake,
+)
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -48,6 +55,8 @@ MIN_TAIL = 60.0
 # The capture is one yt-dlp run; the spools it grows are read while it writes them.
 SPOOL = "spool.%(format_id)s.%(ext)s"
 STATUSES = ("running", "paused", "cancelled", "finished")
+# The chunk's display choice: the intake's, so a live chunk gets the layout a finished one would.
+DISPLAYS = youtube_intake.DISPLAYS
 ACTIONS = {"pause": "paused", "resume": "running", "cancel": "cancelled"}
 CHUNK_ID = re.compile(r"youtube-([A-Za-z0-9_-]{11})-c(\d{4})")
 LIVE_LINK = re.compile(
@@ -293,6 +302,8 @@ def register(
     root: Path | None = None,
     back_minutes: int | None = None,
     chunk_minutes: int = DEFAULT_CHUNK_MINUTES,
+    display: str | None = None,
+    defaults: Path | None = None,
 ) -> Path:
     """Start a capture's record; a second registration of the same stream is refused."""
     video_id = video_id_of(url)
@@ -303,6 +314,10 @@ def register(
     chunk = chunk_seconds(chunk_minutes)
     if back_minutes is not None and not 0 <= back_minutes <= 24 * 60:
         raise ReplayError("The back offset is 0 to 1440 minutes")
+    if display is not None and display not in DISPLAYS:
+        raise ReplayError(f"display is one of {', '.join(DISPLAYS)}")
+    if display in ("bust", "screen") and defaults is None:
+        raise ReplayError("a bust display needs the pipeline's detector defaults")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     queue.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not queue.exists():
@@ -321,6 +336,8 @@ def register(
             "backSeconds": None if back_minutes is None else back_minutes * 60.0,
             "root": str(root) if root is not None else None,
             "queue": str(queue),
+            "display": display,
+            "defaults": None if defaults is None else str(defaults),
             "status": "running",
             "origin": None,
             "chunks": [],
@@ -416,6 +433,23 @@ def available_seconds(*spans: float) -> float:
     return min(known) if known else 0.0
 
 
+def picture_encoder(ffmpeg: Path) -> list[str]:
+    """The H.264 encoder for a re-encoded chunk: VideoToolbox where available, libx264 otherwise.
+
+    A live stream that offers only VP9/AV1 is re-encoded to H.264 when it is cut; the hardware
+    encoder keeps that cut near real-time on the media engine (as ``playable_original`` chooses).
+    """
+    listed = subprocess.run(
+        [str(ffmpeg), "-hide_banner", "-encoders"],
+        capture_output=True, text=True, start_new_session=True,
+    )  # fmt: skip
+    if listed.returncode == 0 and "h264_videotoolbox" in listed.stdout:
+        return ["-c:v", "h264_videotoolbox", "-b:v", "10M", "-pix_fmt", "yuv420p",
+                "-profile:v", "high", "-allow_sw", "1"]  # fmt: skip
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-profile:v", "high"]  # fmt: skip
+
+
 def cut(
     ffmpeg: Path, ffprobe: Path, *, video: Path, audio: Path, window: Window, out: Path
 ) -> None:
@@ -431,9 +465,9 @@ def cut(
          "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(video)],
         capture_output=True, text=True, start_new_session=True,
     )  # fmt: skip
-    picture = (["-c:v", "copy"] if probed.stdout.strip() == "h264" else
-               ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                "-pix_fmt", "yuv420p", "-profile:v", "high"])  # fmt: skip
+    picture = (
+        ["-c:v", "copy"] if probed.stdout.strip() == "h264" else picture_encoder(ffmpeg)
+    )  # fmt: skip
     # A copy comes first: seeking far into a spool that is still being written hands a
     # re-encode broken frames, while the finished cut file re-encodes cleanly.
     copied = out if picture == ["-c:v", "copy"] else out.with_name(f".{out.name}.cut.mp4")
@@ -501,8 +535,14 @@ def publish(
     queue: Path,
     checkout: Path,
     ffprobe: Path,
+    display: str | None = None,
+    inset: Callable[[Path], tuple[int, int, int, int]] | None = None,
 ) -> str:
     """Make the chunk a recording of its own: its dated original, evidence and edit config."""
+    if display is not None and display not in DISPLAYS:
+        raise ReplayError(f"display is one of {', '.join(DISPLAYS)}")
+    if display in ("bust", "screen") and inset is None:
+        raise ReplayError("a bust display needs the measured character window")
     video_id = str(state["videoId"])
     recording = f"youtube-{video_id}-c{window.index:04d}"
     stamp = stamp_of(metadata, window.start)
@@ -558,7 +598,21 @@ def publish(
         # for a wide original: a portrait chunk keeps its own frame (user, 2026-12-14).
         data: dict[str, object] = {"version": 1, "cut": {"nonSpeech": False}}
         if not portrait(ffprobe, original):
-            data["orientation"] = dict(video_config.REFRAME)
+            if display in ("bust", "screen"):
+                if inset is None:
+                    raise ReplayError("a bust display needs the measured character window")
+                layout: dict[str, object] = {
+                    "aspect": [9, 16],
+                    "follow": "bust",
+                    "inset": list(inset(original)),
+                }
+                if display == "screen":
+                    layout["picture"] = "screen"
+                data["orientation"] = layout
+            elif display == "fixed":
+                data["orientation"] = {"aspect": [9, 16], "follow": "fixed"}
+            else:
+                data["orientation"] = dict(video_config.REFRAME)
         settings.write_text(json.dumps(data) + "\n", encoding="utf-8")
     # A restarted capture cuts the same window again; its recording is already bound.
     if not (edit_root / "edit-config.json").is_file():
@@ -570,6 +624,12 @@ def publish(
             executor_scope=checkout,
         )
     recording_queue.add(queue, recording)
+    # A live chunk is published while the stream still runs: it goes ahead of backlog
+    # recordings on every machine-wide lease (user, 2026-12-23). Only a queue inside a leases
+    # work root does this, so a test's temporary queue stays local.
+    work = queue.parent.parent
+    if (work / "gpu-leases").is_dir():
+        recording_priority.prioritize_now(queue, recording, work)
     return recording
 
 
@@ -603,6 +663,16 @@ def capture(
     chunk = float(str(state["chunkSeconds"]))
     back = None if state.get("backSeconds") is None else float(str(state["backSeconds"]))
     metadata = probe(ytdlp, url)
+    display = None if state.get("display") is None else str(state["display"])
+    defaults = None if state.get("defaults") is None else Path(str(state["defaults"]))
+
+    def measure(original: Path) -> tuple[int, int, int, int]:
+        if defaults is None:
+            raise ReplayError("a bust display needs the pipeline's detector defaults")
+        return youtube_intake.bust_window(
+            original, defaults=defaults, ffmpeg_directory=ffmpeg.parent, checkout=checkout
+        )()
+
     origin = None if state.get("origin") is None else float(str(state["origin"]))
     base = int(str(state.get("baseIndex") or 0))
     if origin is not None:
@@ -631,7 +701,8 @@ def capture(
         cut(ffmpeg, ffprobe, video=video, audio=audio, window=window, out=media)
         recording = publish(
             state, window, media, metadata=metadata, root=root, queue=queue,
-            checkout=checkout, ffprobe=ffprobe,
+            checkout=checkout, ffprobe=ffprobe, display=display,
+            inset=measure if display in ("bust", "screen") else None,
         )  # fmt: skip
         print(f"{recording}: {window.start:.0f}s-{window.end:.0f}s queued", flush=True)
         state = load(state_path)
@@ -751,6 +822,110 @@ def control(state_path: Path, action: str, *, queue: Path | None = None) -> str:
     return status
 
 
+def channel_streams(ytdlp: Path, channel: str, *, limit: int = 12) -> list[tuple[str, str]]:
+    """(video id, live status) of the channel's recent streams, as yt-dlp's flat listing reports."""
+    done = subprocess.run(
+        [str(ytdlp), "--no-update", "--flat-playlist", "-J", "--playlist-end", str(limit),
+         channel],
+        capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    data = record(json.loads(done.stdout))
+    entries = data.get("entries")
+    found: list[tuple[str, str]] = []
+    for item in entries if isinstance(entries, list) else []:
+        entry = record(item)
+        ident, status = entry.get("id"), entry.get("live_status")
+        if isinstance(ident, str) and ident and status in ("is_live", "is_upcoming"):
+            found.append((ident, str(status)))
+    return found
+
+
+def launch_capture(
+    state_path: Path,
+    *,
+    work: Path,
+    root: Path,
+    queue: Path,
+    ffmpeg: Path,
+    ffprobe: Path,
+    defaults: Path | None = None,
+    checkout: Path | None = None,
+) -> str:
+    """Start the capture in its own tmux-job; the job name is lowercase (tmux takes no capitals)."""
+    repo = repository.root() if checkout is None else checkout
+    video_id = str(load(state_path)["videoId"])
+    name = f"live-{video_id.lower()}"
+    command = [
+        sys.executable, "-m", "replay.youtube_live", "--work", str(work), "--root", str(root),
+        "--queue", str(queue), "--ffmpeg", str(ffmpeg), "--ffprobe", str(ffprobe),
+    ]  # fmt: skip
+    if defaults is not None:
+        command += ["--defaults", str(defaults)]
+    command += ["capture", str(state_path)]
+    subprocess.run(
+        ["bash", str(repo / "scripts/tmux-job.sh"), str(work), name, *command], check=True
+    )
+    return name
+
+
+def watch(
+    channel: str,
+    *,
+    work: Path,
+    root: Path | None,
+    queue: Path,
+    defaults: Path | None = None,
+    display: str | None = None,
+    ytdlp: Path,
+    ffmpeg: Path,
+    ffprobe: Path,
+    known: Sequence[str] = (),
+    poll_seconds: float = 30.0,
+    sleep: Callable[[float], None] = time.sleep,
+    streams: Callable[[Path, str], list[tuple[str, str]]] = channel_streams,
+    launch: Callable[[Path], str] | None = None,
+) -> str:
+    """Wait for a new stream on the channel, register it, and launch its capture once live.
+
+    ``known`` names the streams already listed before the watch began (the channel's recent
+    uploads); an upcoming stream is registered at once and launched when it reports is_live.
+    """
+    if display is not None and display not in DISPLAYS:
+        raise ReplayError(f"display is one of {', '.join(DISPLAYS)}")
+    seen = set(known)
+    while True:
+        found = streams(ytdlp, channel)
+        live = [ident for ident, status in found if ident not in seen and status == "is_live"]
+        upcoming = [
+            ident for ident, status in found if ident not in seen and status == "is_upcoming"
+        ]
+        chosen = live[0] if live else upcoming[0] if upcoming else None
+        if chosen is None:
+            sleep(poll_seconds)
+            continue
+        state_path = work / chosen / "live.json"
+        if not state_path.exists():
+            register(
+                f"https://www.youtube.com/watch?v={chosen}",
+                work=work, root=root, queue=queue, display=display, defaults=defaults,
+            )  # fmt: skip
+        if chosen in live:
+            print(f"{chosen}: live; launching capture", flush=True)
+            if launch is not None:
+                return launch(state_path)
+            return launch_capture(
+                state_path,
+                work=work,
+                root=root or repository.root() / "youtube-originals",
+                queue=queue,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                defaults=defaults,
+            )
+        print(f"{chosen}: upcoming; waiting", flush=True)
+        sleep(poll_seconds)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, default=Path("edits/work/youtube-live"))
@@ -766,6 +941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     start.add_argument("url")
     start.add_argument("--back-minutes", type=int)
     start.add_argument("--chunk-minutes", type=int, default=DEFAULT_CHUNK_MINUTES)
+    start.add_argument("--display", choices=DISPLAYS)
+    start.add_argument("--defaults", type=Path)
     for name in ("capture", "status", "pause", "resume", "cancel", "restart"):
         commands.add_parser(name).add_argument("job", type=Path)
     clips = commands.add_parser("clips")
@@ -778,6 +955,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     upload.add_argument("job", type=Path)
     upload.add_argument("--bucket", required=True)
     upload.add_argument("--watch", action="store_true")
+    waiting = commands.add_parser("watch")
+    waiting.add_argument("--channel", required=True)
+    waiting.add_argument("--display", choices=DISPLAYS)
+    waiting.add_argument("--defaults", type=Path)
+    waiting.add_argument("--known", action="append", default=[])
+    waiting.add_argument("--poll-seconds", type=float, default=30.0)
     args = parser.parse_args(argv)
     checkout = Path.cwd().resolve()
     # A relative originals root resolved against the launch directory split one capture across
@@ -794,6 +977,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     root=args.root,
                     back_minutes=args.back_minutes,
                     chunk_minutes=args.chunk_minutes,
+                    display=args.display,
+                    defaults=args.defaults,
                 )
             )
         elif args.command == "capture":
@@ -835,6 +1020,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not args.watch or load(args.job).get("status") not in ("running", "paused"):
                     break
                 time.sleep(UPLOAD_SECONDS)
+        elif args.command == "watch":
+            print(
+                watch(
+                    args.channel,
+                    work=args.work,
+                    root=args.root,
+                    queue=args.queue,
+                    defaults=args.defaults,
+                    display=args.display,
+                    ytdlp=args.ytdlp,
+                    ffmpeg=args.ffmpeg,
+                    ffprobe=args.ffprobe,
+                    known=args.known,
+                    poll_seconds=args.poll_seconds,
+                )
+            )
         elif args.command == "status":
             print(json.dumps(load(args.job), indent=1, ensure_ascii=False))
         else:
