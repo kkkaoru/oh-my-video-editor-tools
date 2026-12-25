@@ -298,6 +298,12 @@ public struct CaptionExportMusicFit: Codable, Equatable, Sendable {
   public let start: Double
   public let length: Double
   public let similarity: Double
+
+  public init(start: Double, length: Double, similarity: Double) {
+    self.start = start
+    self.length = length
+    self.similarity = similarity
+  }
 }
 
 /// Finds where a BGM sounds alike a loop's length apart, and renders it there as a loop folded at
@@ -418,6 +424,17 @@ enum MusicLoopFit {
           sum += Double(alike[start + window]) - Double(alike[start])
         }
         best = max(best, similarities[lag])
+      }
+    }
+    // A movie no longer than the loop limit keeps the music running through its whole
+    // length when the track is long enough: wrapping at an effect boundary made the bed
+    // end before the effect and restart after it.
+    if seconds <= maximumLoop, longest >= shortest {
+      let full = Int((seconds / step).rounded(.down))
+      if full == longest {
+        return CaptionExportMusicFit(
+          start: Double(starts[longest]) * step, length: Double(longest) * step,
+          similarity: similarities[longest])
       }
     }
     var chosen = 0
@@ -634,7 +651,7 @@ enum MusicLoopFit {
   static func mix(
     loop: AVURLAsset, total: CMTime, voice: AVMutableCompositionTrack,
     segments: [CaptionExportSegment], rate: Int, into composition: AVMutableComposition,
-    bed: [CaptionExportMusicSegment] = []
+    bed: [CaptionExportMusicSegment] = [], fadeOut: Double = 0
   ) async throws -> (tracks: [AVCompositionTrack], audioMix: AVAudioMix) {
     guard
       let source = try await loop.loadTracks(withMediaType: .audio).first,
@@ -650,7 +667,7 @@ enum MusicLoopFit {
     // The speech params carry both the cut fades and the ranges written silent, so the bed keeps
     // playing where the movie's own sound does not (user, 2026-12-03).
     audioMix.inputParameters = [
-      speechParameters(voice: voice, segments: segments, rate: rate), music,
+      speechParameters(voice: voice, segments: segments, rate: rate, fadeOut: fadeOut), music,
     ]
     return ([track], audioMix)
   }
@@ -658,7 +675,8 @@ enum MusicLoopFit {
   /// The movie's own sound as the mix plays it: silent through the ranges marked off, back on at
   /// the next one, and dipped under each cut so room noise cannot click (user, 2026-12-03).
   static func speechParameters(
-    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int
+    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int,
+    fadeOut: Double = 0
   ) -> AVMutableAudioMixInputParameters {
     let scale = Int32(CaptionExport.audioRate)
     func time(_ value: Double) -> CMTime { CMTime(seconds: value, preferredTimescale: scale) }
@@ -692,15 +710,27 @@ enum MusicLoopFit {
           timeRange: CMTimeRange(start: time(join - fade), duration: time(fade)))
       }
     }
+    if fadeOut > 0, let last = segments.last, !last.speakerMuted {
+      let total = Double(last.outputFrame + last.endFrame - last.startFrame) / Double(rate)
+      let length = min(fadeOut, total)
+      if length > 0 {
+        speech.setVolumeRamp(
+          fromStartVolume: 1, toEndVolume: 0,
+          timeRange: CMTimeRange(start: time(total - length), duration: time(length)))
+      }
+    }
     return speech
   }
 
   /// `speechParameters` as a mix of its own, for an export with no bed.
   static func speechMix(
-    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int
+    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int,
+    fadeOut: Double = 0
   ) -> AVAudioMix {
     let mix = AVMutableAudioMix()
-    mix.inputParameters = [speechParameters(voice: voice, segments: segments, rate: rate)]
+    mix.inputParameters = [
+      speechParameters(voice: voice, segments: segments, rate: rate, fadeOut: fadeOut)
+    ]
     return mix
   }
 

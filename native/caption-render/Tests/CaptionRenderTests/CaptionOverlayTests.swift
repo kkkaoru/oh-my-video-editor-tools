@@ -103,6 +103,33 @@ struct CaptionOverlayTests {
     #expect(drawn.text == "め切り時間は14時、\n抽選発表")
   }
 
+  @Test func aShrunkTitleKeepsTheChosenStylesLook() throws {
+    // 1:10:00.247 of youtube-75QiZUchPrs: the placement shrinks a tall title to fit above the
+    // face and stores the plan's style at that smaller face on the title. Drawn in a chosen
+    // preset it must keep the preset's colours and only take the smaller face (user, 2026-12-20).
+    let json = """
+      {"version": 1, "clock": "delivery", "movie": "a.mp4", "burned": false,
+       "width": 320, "height": 240, "rate": 30, "frames": 30, "style": \(CaptionPlanTests.style),
+       "titles": [{"text": "配信しか\\n見れてなかったけど", "startFrame": 0, "endFrame": 30,
+                   "x": 0, "y": 0,
+                   "graphemeFrames": [0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12],
+                   "style": {"fontName": "HiraginoSans-W6", "fontSize": 48, "faceGrow": 0.3,
+                             "keyline": 1.4, "whiteBorder": 6, "rim": 8,
+                             "shadowOpacity": 0.7, "shadowOffsetY": 6, "shadowSigma": 2,
+                             "gradientTop": "#97D8F7", "gradientBottom": "#2FB0EE",
+                             "topLocation": 0.27, "bottomLocation": 0.39, "outputGamma": 1.961}}],
+       "nameplate": null}
+      """
+    let plan = try CaptionPlan.decode(Data(json.utf8))
+    let preset = try plan.style.applying(
+      CaptionFill(top: "#FFD8F7", bottom: "#9099F3", gradient: true))
+    let drawn = try #require(CaptionOverlay(plan: plan, style: preset).titles.first)
+    #expect(drawn.style?.gradientTop == "#FFD8F7")
+    #expect(drawn.style?.gradientBottom == "#9099F3")
+    #expect(drawn.style?.fontSize == 48)
+    #expect(drawn.text == "配信しか\n見れてなかったけど")
+  }
+
   @Test func singleFillUsesTheTopColour() throws {
     let single = try Self.style.applying(
       CaptionFill(top: "#FF0000", bottom: "#0000FF", gradient: false))

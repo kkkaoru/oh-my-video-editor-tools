@@ -41,6 +41,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     + " [--shadow-colour #RRGGBB] [--shadow-offset-y PX] [--shadow-blur PX]"
     + " [--shadow-opacity 0...1] [--no-shadow]"
     + " [--speaker ID]... [--hide-speaker ID]... [--music FILE [--music-gain-db DB]]"
+    + " [--audio-correction]"
 
   public let movie: URL
   public let plan: URL
@@ -65,6 +66,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
   public let hiddenSpeakers: Set<String>
   public let music: CaptionExportMusic?
   public let maxShortEdge: Int?
+  public let audioCorrection: Bool
 
   /// Parses the arguments after the program name; relative paths are against `directory`.
   public init(arguments: [String], directory: URL) throws {
@@ -93,6 +95,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     var musicGain = 0.0
     var musicCompressor = true
     var maxShortEdge: Int?
+    var audioCorrection = false
     var rest = ArraySlice(arguments)
     func value() throws -> String {
       guard let next = rest.popFirst() else { throw CaptionRenderError.invalid(Self.usage) }
@@ -132,6 +135,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
       case "--music-gain-db": musicGain = try Self.number(try value())
       case "--no-bgm-compressor": musicCompressor = false
       case "--720p": maxShortEdge = 720
+      case "--audio-correction": audioCorrection = true
       case let path where !path.hasPrefix("--"):
         positional.append(Self.path(path, directory))
       default: throw CaptionRenderError.invalid(Self.usage)
@@ -170,6 +174,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
         file: $0, gain: Float(pow(10, musicGain / 20)), compressorEnabled: musicCompressor)
     }
     self.maxShortEdge = maxShortEdge
+    self.audioCorrection = audioCorrection
   }
 
   static func number(_ text: String) throws -> Double {
@@ -282,6 +287,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
         nameplate: bitmap, icons: logoOnly, width: plan.width, height: plan.height),
       spanIcons: spanIcons, standIn: standIn, output: output,
       codec: codec, allowBurned: overBurned, music: music, maxShortEdge: maxShortEdge,
+      audioCorrection: audioCorrection ? AudioCorrectionConfiguration() : nil,
       progress: progress)
   }
 

@@ -137,8 +137,15 @@ public struct CaptionOverlay {
     }
     let plan = placed ?? plan
     let drawn = style ?? plan.style
+    // A title the placement shrank carries its own style (the plan's, at its smaller face).
+    // Drawn in a chosen style (a preset) it must keep the preset's look and only its face size:
+    // the title's own style would draw it in style 20 (user, 2026-12-20, 75Qi 1:10:00.247).
+    let titles = Self.rewrapped(plan.titles, plan: plan, style: drawn).map { title in
+      guard style != nil, let own = title.style else { return title }
+      return title.styled(drawn.scaled(by: own.fontSize / plan.style.fontSize))
+    }
     try self.init(
-      titles: Self.rewrapped(plan.titles, plan: plan, style: drawn), style: drawn,
+      titles: titles, style: drawn,
       fill: fill, shadow: shadow,
       speakerFills: plan.speakerFills().merging(speakerFills) { $1 }, underlay: underlay,
       canvasWidth: plan.width,

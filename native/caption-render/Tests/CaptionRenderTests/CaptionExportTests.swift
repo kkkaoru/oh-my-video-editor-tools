@@ -934,6 +934,28 @@ struct CaptionExportRangeDecodingTests {
     #expect(silent > -60)
     #expect(heard - silent > 20)
   }
+
+  /// A per-frame crop track zooms each frame to the full output canvas (user, 2026-12-23): the
+  /// written movie keeps the source size and the requested frames, with captions still drawn.
+  @Test func aCropTrackWritesFullCanvasFrames() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: false)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    let output = directory.appendingPathComponent("cropped.mp4")
+    let track = (0..<15).map { index in
+      CaptionCropRect(x: index % 2 == 0 ? 0 : 80, y: 0, width: 160, height: 120)
+    }
+    let report = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 0.5)],
+      output: output, cropTrack: track)
+    #expect(report.frames == 15)
+    let asset = AVURLAsset(url: output)
+    let video = try #require(try await asset.loadTracks(withMediaType: .video).first)
+    let size = try await video.load(.naturalSize)
+    #expect(Int(size.width) == 320 && Int(size.height) == 240)
+    #expect(try await Synthetic.frames(output).count == 15)
+  }
 }
 
 /// Progress calls, recorded across the exporter's calls.

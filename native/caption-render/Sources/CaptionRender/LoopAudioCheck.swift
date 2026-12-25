@@ -223,7 +223,7 @@ public enum LoopBoundary {
       CaptionExportRange(
         start: Double(starts[index]) / Double(canvas.rate),
         end: Double(ends[index]) / Double(canvas.rate),
-        speakerMuted: segment.speakerMuted)
+        speakerMuted: segment.speakerMuted, showsCaptions: segment.showsCaptions)
     }
   }
 }

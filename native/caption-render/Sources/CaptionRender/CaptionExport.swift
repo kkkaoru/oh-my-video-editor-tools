@@ -12,11 +12,14 @@ public struct CaptionExportRange: Codable, Equatable, Sendable {
   public let end: Double
   /// This range is written without the movie's own sound (user, 2026-12-03).
   public let speakerMuted: Bool
+  /// Whether this range draws the movie's captions; off hides titles and speaker icons.
+  public let showsCaptions: Bool
 
-  public init(start: Double, end: Double, speakerMuted: Bool = false) {
+  public init(start: Double, end: Double, speakerMuted: Bool = false, showsCaptions: Bool = true) {
     self.start = start
     self.end = end
     self.speakerMuted = speakerMuted
+    self.showsCaptions = showsCaptions
   }
 
   /// A sidecar written before speaker mutes existed has no such key, and every saved group
@@ -26,6 +29,7 @@ public struct CaptionExportRange: Codable, Equatable, Sendable {
     start = try values.decode(Double.self, forKey: .start)
     end = try values.decode(Double.self, forKey: .end)
     speakerMuted = try values.decodeIfPresent(Bool.self, forKey: .speakerMuted) ?? false
+    showsCaptions = try values.decodeIfPresent(Bool.self, forKey: .showsCaptions) ?? true
   }
 }
 
@@ -40,10 +44,12 @@ public struct CaptionExportSegment: Codable, Equatable, Sendable {
   /// This range is written without the movie's own sound: its voices and room alike, while the
   /// bed and the placed effects still play (user, 2026-12-03).
   public var speakerMuted: Bool = false
+  /// Whether this range draws the movie's captions.
+  public var showsCaptions: Bool = true
 
   public init(
     start: Double, end: Double, startFrame: Int, endFrame: Int, outputFrame: Int,
-    speakerMuted: Bool = false
+    speakerMuted: Bool = false, showsCaptions: Bool = true
   ) {
     self.start = start
     self.end = end
@@ -51,6 +57,7 @@ public struct CaptionExportSegment: Codable, Equatable, Sendable {
     self.endFrame = endFrame
     self.outputFrame = outputFrame
     self.speakerMuted = speakerMuted
+    self.showsCaptions = showsCaptions
   }
 
   /// Reports written before speaker mutes existed carry no such key.
@@ -62,6 +69,7 @@ public struct CaptionExportSegment: Codable, Equatable, Sendable {
     endFrame = try values.decode(Int.self, forKey: .endFrame)
     outputFrame = try values.decode(Int.self, forKey: .outputFrame)
     speakerMuted = try values.decodeIfPresent(Bool.self, forKey: .speakerMuted) ?? false
+    showsCaptions = try values.decodeIfPresent(Bool.self, forKey: .showsCaptions) ?? true
   }
 }
 
@@ -267,6 +275,9 @@ public enum CaptionExport {
     output: URL,
     codec: CaptionVideoCodec = .h264, allowBurned: Bool = false, music: CaptionExportMusic? = nil,
     maxShortEdge: Int? = nil, crop: CaptionCropRect? = nil,
+    cropTrack: [CaptionCropRect]? = nil,
+    audioCorrection: AudioCorrectionConfiguration? = nil,
+    speakerFadeOut: Double = 0,
     progress: (@Sendable (Int, Int) -> Void)? = nil
   ) async throws -> CaptionExportReport {
     let staging = try staging(for: output)
@@ -277,18 +288,34 @@ public enum CaptionExport {
     if let crop, !crop.fits(width: canvas.width, height: canvas.height) {
       throw CaptionRenderError.invalid("The crop window is outside the movie's picture")
     }
-    // shortcut: a crop writes the picture alone; captions, nameplates, stand-ins and countdowns
-    // are laid out on the full frame, so combining them needs a portrait caption layout.
-    if crop != nil, plan != nil || nameplate != nil || iconless != nil || standIn != nil
-      || countdown != nil || !spanIcons.isEmpty
+    if crop != nil, cropTrack != nil {
+      throw CaptionRenderError.invalid("An export takes one crop or one crop track, not both")
+    }
+    if let cropTrack {
+      guard !cropTrack.isEmpty else {
+        throw CaptionRenderError.invalid("A crop track needs at least one frame")
+      }
+      for rect in cropTrack where !rect.fits(width: canvas.width, height: canvas.height) {
+        throw CaptionRenderError.invalid("A crop window is outside the movie's picture")
+      }
+    }
+    // shortcut: a static crop writes the picture alone; captions, nameplates, stand-ins and
+    // countdowns are laid out on the full frame, so combining them needs a portrait caption
+    // layout. A per-frame zoom crop keeps the full output canvas, so captions stay on it.
+    if crop != nil,
+      plan != nil || nameplate != nil || iconless != nil || standIn != nil
+        || countdown != nil || !spanIcons.isEmpty
     {
       throw CaptionRenderError.invalid(
         "A crop writes the picture alone; this export also draws captions")
     }
-    let framed =
-      crop.map {
-        Canvas(width: $0.width, height: $0.height, rate: canvas.rate, frames: canvas.frames)
-      } ?? canvas
+    let framed: Canvas
+    if let crop {
+      framed = Canvas(
+        width: crop.width, height: crop.height, rate: canvas.rate, frames: canvas.frames)
+    } else {
+      framed = canvas
+    }
     let outputCanvas = scaledCanvas(framed, maxShortEdge: maxShortEdge)
     // Supersample only when downscaling: the plan's own renderer already antialiases its outlines
     // at full size, and drawing a full-size export twice as large would only cost time.
@@ -305,9 +332,10 @@ public enum CaptionExport {
           throw CaptionRenderError.invalid("The nameplate is not on the plan's canvas")
         }
       }
-      let resolved = try layout.map {
-        try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
-      } ?? plan
+      let resolved =
+        try layout.map {
+          try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
+        } ?? plan
       let targetPlan =
         captionCanvas == canvas
         ? resolved
@@ -389,12 +417,12 @@ public enum CaptionExport {
       if let music, fit == nil { fit = try await MusicLoopFit.fit(music, seconds: seconds) }
       let frames = try await write(
         source, segments: segments, sourceCanvas: canvas, outputCanvas: outputCanvas,
-        captionCanvas: captionCanvas, crop: crop,
+        captionCanvas: captionCanvas, crop: crop, cropTrack: cropTrack,
         captions: &captions, standIn: scaledStandIn, standIns: scaledStandIns,
         countdown: scaledCountdown,
         to: staging,
         codec: codec, music: music.flatMap { chosen in fit.map { (chosen, $0) } },
-        progress: progress)
+        audioCorrection: audioCorrection, speakerFadeOut: speakerFadeOut, progress: progress)
       try await verify(staging, frames: frames, audio: source.audio != nil)
       let loopAudio = music == nil ? nil : try await LoopAudioCheck.measure(staging)
       guard renamex_np(staging.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
@@ -435,7 +463,8 @@ public enum CaptionExport {
       result.append(
         CaptionExportSegment(
           start: range.start, end: range.end, startFrame: start, endFrame: end,
-          outputFrame: output, speakerMuted: range.speakerMuted)
+          outputFrame: output, speakerMuted: range.speakerMuted,
+          showsCaptions: range.showsCaptions)
       )
       output += end - start
     }
@@ -590,6 +619,27 @@ public enum CaptionExport {
     return (Source(video: video, audio: audio), measured)
   }
 
+  /// Runs the shared voice correction over an interleaved Float32 PCM sample buffer in place.
+  static func applyAudioCorrection(
+    _ processor: AudioCorrectionProcessor, to sample: CMSampleBuffer
+  ) {
+    guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+    var lengthAtOffset = 0
+    var totalLength = 0
+    var dataPointer: UnsafeMutablePointer<Int8>?
+    guard
+      CMBlockBufferGetDataPointer(
+        block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset,
+        totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
+      let dataPointer
+    else { return }
+    let stride = MemoryLayout<Float>.size * audioChannels
+    let frames = totalLength / stride
+    guard frames > 0 else { return }
+    processor.process(
+      interleaved: UnsafeMutablePointer<Float>(OpaquePointer(dataPointer)), frameCount: frames)
+  }
+
   static func time(_ frame: Int, _ rate: Int) -> CMTime {
     CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(rate))
   }
@@ -601,11 +651,14 @@ public enum CaptionExport {
   static func write(
     _ source: Source, segments: [CaptionExportSegment], sourceCanvas plan: Canvas,
     outputCanvas: Canvas, captionCanvas: Canvas, crop: CaptionCropRect? = nil,
+    cropTrack: [CaptionCropRect]? = nil,
     captions: inout Captions?,
     standIn: CaptionExportStandIn?,
     standIns: [CaptionExportStandIn] = [],
     countdown: CaptionExportCountdown?, to staging: URL,
     codec: CaptionVideoCodec, music: (CaptionExportMusic, CaptionExportMusicFit)?,
+    audioCorrection: AudioCorrectionConfiguration? = nil,
+    speakerFadeOut: Double = 0,
     progress: (@Sendable (Int, Int) -> Void)?
   ) async throws -> Int {
     let composition = AVMutableComposition()
@@ -656,11 +709,12 @@ public enum CaptionExport {
         loop = asset
         mix = try await MusicLoopFit.mix(
           loop: asset, total: time(total, plan.rate), voice: audio, segments: segments,
-          rate: plan.rate, into: composition, bed: chosen.segments)
-      } else if segments.contains(where: \.speakerMuted) {
+          rate: plan.rate, into: composition, bed: chosen.segments, fadeOut: speakerFadeOut)
+      } else if segments.contains(where: \.speakerMuted) || speakerFadeOut > 0 {
         // With no bed the mix is the movie's own sound alone, silenced on the ranges marked off
         // (user, 2026-12-03).
-        mix = ([], MusicLoopFit.speechMix(voice: audio, segments: segments, rate: plan.rate))
+        mix = ([], MusicLoopFit.speechMix(
+          voice: audio, segments: segments, rate: plan.rate, fadeOut: speakerFadeOut))
       }
       let output = AVAssetReaderAudioMixOutput(
         audioTracks: [audio] + (mix?.tracks ?? []), audioSettings: pcmSettings)
@@ -711,6 +765,11 @@ public enum CaptionExport {
     var written = 0
     var videoDone = false
     var audioDone = voice == nil
+    let correction: AudioCorrectionProcessor? =
+      audioCorrection?.isEnabled == true && sound != nil
+      ? AudioCorrectionProcessor(
+        sampleRate: Double(audioRate), channels: audioChannels, configuration: audioCorrection!)
+      : nil
     var shown: [Int: Int]? = nil
     var shownIcons: Bool? = nil
     var shownSpans: [Int]? = nil
@@ -767,15 +826,18 @@ public enum CaptionExport {
               let delivery = deliveryFrame(frame, in: segments)
             else { throw CaptionRenderError.unavailable("The movie gave an unexpected frame") }
             if var current = captions {
+              // A section marked off draws no caption titles, icons or nameplate at all.
+              let captionsOff = !segments[segmentIndex(frame, in: segments)].showsCaptions
               let hidesTitles =
-                standIn?.hiddenCaptionWindows.contains {
+                captionsOff
+                || (standIn?.hiddenCaptionWindows.contains {
                   delivery >= $0.start && delivery < $0.end
-                } ?? false
+                } ?? false)
               let hidden = silent[segmentIndex(frame, in: segments)]
               let state =
                 hidesTitles
                 ? [:] : visible(current.titles, at: delivery).filter { !hidden.contains($0.key) }
-              let icons = current.iconsShown.showsIcons(at: delivery)
+              let icons = !captionsOff && current.iconsShown.showsIcons(at: delivery)
               let spans =
                 hidesTitles
                 ? []
@@ -786,7 +848,7 @@ public enum CaptionExport {
                 let bitmaps =
                   hidesTitles
                   ? [] : try current.overlay.layers(at: delivery, hiding: hidden).map(\.bitmap)
-                let under = icons ? current.nameplate : current.iconless
+                let under = captionsOff ? nil : (icons ? current.nameplate : current.iconless)
                 let layers = (under.map { [$0] } ?? []) + bitmaps
                 drawn =
                   layers.isEmpty
@@ -805,10 +867,16 @@ public enum CaptionExport {
                 captions = current
               }
             }
+            let frameCrop =
+              cropTrack.map { $0[min(written, $0.count - 1)] } ?? crop
+            let wholeFrame = CaptionCropRect(
+              x: 0, y: 0, width: CVPixelBufferGetWidth(buffer),
+              height: CVPixelBufferGetHeight(buffer))
             let outputBuffer: CVPixelBuffer =
-              outputCanvas == plan
+              outputCanvas == plan && (frameCrop == nil || frameCrop == wholeFrame)
               ? buffer
-              : try scale(buffer, crop: crop, to: outputCanvas, pool: adaptor.pixelBufferPool)
+              : try scale(
+                buffer, crop: frameCrop, to: outputCanvas, pool: adaptor.pixelBufferPool)
             // The stand-in is the caption column's backdrop: it stays for its whole window and
             // the captions are burned over it. Hiding it whenever a caption appeared made it
             // blink in and out through a talking stretch (user, 2026-11-18). A registered image
@@ -851,8 +919,9 @@ public enum CaptionExport {
                       window.map {
                         min(1, max(0, Double(delivery - $0.start) / Double(span)))
                       } ?? 1)
-                  picture = pictures[
-                    min(pictures.count - 1, Int(progress * Double(pictures.count - 1)))]
+                  picture =
+                    pictures[
+                      min(pictures.count - 1, Int(progress * Double(pictures.count - 1)))]
                 }
                 try burnOverlay(
                   picture, opacity: Float(standInOpacities[index] * exitProgress),
@@ -892,6 +961,7 @@ public enum CaptionExport {
         if !audioDone, let voice, let sound, voice.isReadyForMoreMediaData {
           moved = true
           if let sample = sound.copyNextSampleBuffer() {
+            if let correction { applyAudioCorrection(correction, to: sample) }
             guard voice.append(sample) else {
               throw failure("The encoder rejected audio", writer.error)
             }
@@ -1045,10 +1115,12 @@ public enum CaptionExport {
     let height: Int
     if plan.width <= plan.height {
       width = maxShortEdge & ~1
-      height = max(2, Int((Double(plan.height) * Double(width) / Double(plan.width) / 2).rounded()) * 2)
+      height = max(
+        2, Int((Double(plan.height) * Double(width) / Double(plan.width) / 2).rounded()) * 2)
     } else {
       height = maxShortEdge & ~1
-      width = max(2, Int((Double(plan.width) * Double(height) / Double(plan.height) / 2).rounded()) * 2)
+      width = max(
+        2, Int((Double(plan.width) * Double(height) / Double(plan.height) / 2).rounded()) * 2)
     }
     return Canvas(width: width, height: height, rate: plan.rate, frames: plan.frames)
   }
@@ -1167,9 +1239,13 @@ public enum CaptionExport {
         let top = (Float(alpha) / 255) * opacity
         let under = 1 - top
         let dst = y * rowBytes + x * 4
-        pixels[dst] = UInt8(min(max(Float(bitmap.rgba[src + 2]) * top + Float(pixels[dst]) * under, 0), 255) + 0.5)
-        pixels[dst + 1] = UInt8(min(max(Float(bitmap.rgba[src + 1]) * top + Float(pixels[dst + 1]) * under, 0), 255) + 0.5)
-        pixels[dst + 2] = UInt8(min(max(Float(bitmap.rgba[src]) * top + Float(pixels[dst + 2]) * under, 0), 255) + 0.5)
+        pixels[dst] = UInt8(
+          min(max(Float(bitmap.rgba[src + 2]) * top + Float(pixels[dst]) * under, 0), 255) + 0.5)
+        pixels[dst + 1] = UInt8(
+          min(max(Float(bitmap.rgba[src + 1]) * top + Float(pixels[dst + 1]) * under, 0), 255) + 0.5
+        )
+        pixels[dst + 2] = UInt8(
+          min(max(Float(bitmap.rgba[src]) * top + Float(pixels[dst + 2]) * under, 0), 255) + 0.5)
       }
     }
   }
@@ -1205,8 +1281,10 @@ public enum CaptionExport {
     else { throw CaptionRenderError.unavailable("Cannot address frames for scaling") }
     let srcRowBytes = CVPixelBufferGetBytesPerRow(source)
     // The window is read in place: its first pixel is the frame's, offset by the crop's origin.
-    let window = crop ?? CaptionCropRect(
-      x: 0, y: 0, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
+    let window =
+      crop
+      ?? CaptionCropRect(
+        x: 0, y: 0, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
     var srcImg = vImage_Buffer(
       data: srcBase.advanced(by: window.y * srcRowBytes + window.x * 4),
       height: vImagePixelCount(window.height),
@@ -1217,7 +1295,8 @@ public enum CaptionExport {
       height: vImagePixelCount(target.height),
       width: vImagePixelCount(target.width),
       rowBytes: CVPixelBufferGetBytesPerRow(dest))
-    let err = vImageScale_ARGB8888(&srcImg, &dstImg, nil, vImage_Flags(kvImageHighQualityResampling))
+    let err = vImageScale_ARGB8888(
+      &srcImg, &dstImg, nil, vImage_Flags(kvImageHighQualityResampling))
     guard err == kvImageNoError else {
       throw CaptionRenderError.unavailable("Frame scaling failed (\(err))")
     }
