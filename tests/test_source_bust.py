@@ -13,7 +13,6 @@ from replay import source_bust as busted
 from replay import source_bust_sr
 from replay.core import ReplayError
 from replay.source_lead_in import sha256, video_pts
-from replay.vertical_excerpt import even
 
 INSET = (1400, 540, 520, 520)
 WIDE = (1920, 1080)
@@ -67,9 +66,13 @@ print(json.dumps({{"rect": [0, 0, int(size[0]), int(size[1])]}}))
     return tool
 
 
-def fake_matte(root: Path) -> Path:
-    """A stand-in for the native tool: writes the stretch the request asks for, and says so."""
+def fake_matte(root: Path, box: tuple[int, int, int, int] | None = None) -> Path:
+    """A stand-in for the native tool: writes the stretch the request asks for, and says so.
+
+    ``box`` is the silhouette the matte reports inside the window, as ``x, y, width, height``;
+    by default the whole window is opaque."""
     tool = root / "foreground-matte"
+    reported = "[0, 0, crop['width'], crop['height']]" if box is None else f"list({list(box)})"
     tool.write_text(
         f"""#!{sys.executable}
 import json, subprocess, sys
@@ -82,13 +85,11 @@ subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
   "-i", f"color=c=white:s={{crop['width']}}x{{crop['height']}}:r={{rate}}",
   "-frames:v", str(count), "-start_number", str(start),
   f"{{directory}}/{{prefix}}-%05d.png"], check=True)
-bounds = {{"width": crop["width"], "height": crop["height"],
-  "bounds": [0, 0, crop["width"], crop["height"]]}}
+bounds = {{"width": crop["width"], "height": crop["height"], "bounds": {reported}}}
 json.dump(bounds, open(f"{{directory}}/{{request.get('bounds', 'masks-bounds.json')}}", "w"))
 print(json.dumps({{"masks": [{{"seconds": (start + index) / rate}} for index in range(count)],
   "width": crop["width"], "height": crop["height"], "frames": count,
-  "duration": rate / rate,
-  "bounds": [0, 0, crop["width"], crop["height"]]}}))
+  "duration": rate / rate, "bounds": {reported}}}))
 """,
         encoding="utf-8",
     )
@@ -300,16 +301,80 @@ def test_a_changed_window_makes_another_copy(tmp_path: Path) -> None:
     assert json.loads((other.parent / busted.RECORD).read_text())["window"] == [20, 0, 200, 180]
 
 
+def test_relaid_prepares_a_fresh_directory_and_replaces_an_older_version(tmp_path: Path) -> None:
+    """A fresh recording gets its base copy; a copy from older code moves aside to a new layout."""
+    source = source_movie(tmp_path)
+    native = tmp_path / "release" / "apple-pro-apps"
+    native.parent.mkdir(parents=True)
+    native.write_text("", encoding="utf-8")
+    fake_matte(native.parent)
+    fake_picture(native.parent)
+    directory = tmp_path / "bust"
+    fresh = busted.relaid(
+        (0, 0, 240, 180), source, directory, ffmpeg="ffmpeg", ffprobe="ffprobe",
+        native=str(native),
+    )  # fmt: skip
+    assert fresh.parent == directory
+    receipt = directory / busted.RECORD
+    stale = json.loads(receipt.read_text())
+    stale["codeVersion"] = "bust-v6"
+    receipt.write_text(json.dumps(stale), encoding="utf-8")
+    rebuilt = busted.relaid(
+        (0, 0, 240, 180), source, directory, ffmpeg="ffmpeg", ffprobe="ffprobe",
+        native=str(native),
+    )  # fmt: skip
+    assert rebuilt.parent.parent == directory
+    assert (
+        json.loads((rebuilt.parent / busted.RECORD).read_text())["codeVersion"]
+        == busted.CODE_VERSION
+    )
+
+
 def test_the_matte_reads_above_a_face_measured_window() -> None:
     """Hair, ears and a ribbon reach above the window, so the masks are read with headroom."""
     picture = (0, 0, 1920, 1080)
     assert busted.headroom(picture, (1400, 540, 520, 520)) == (1400, 410, 520, 650)
 
 
+def test_the_headroom_window_keeps_even_dimensions() -> None:
+    """The yuv420p mask movie needs even width and height (a 548x548 inset raised by 137)."""
+    picture = (0, 0, 1920, 1080)
+    assert busted.headroom(picture, (1372, 530, 548, 548)) == (1372, 392, 548, 686)
+    assert busted.headroom((0, 40, 1920, 1000), (1400, 47, 520, 520)) == (1400, 41, 520, 526)
+
+
 def test_the_headroom_stops_at_the_picture() -> None:
     """The picture's own top edge bounds the reading window: there is nothing above it to read."""
     picture = (0, 40, 1920, 1000)
     assert busted.headroom(picture, (1400, 50, 520, 520)) == (1400, 40, 520, 530)
+
+
+def test_the_reading_window_widens_left_to_measure_the_whole_silhouette() -> None:
+    """The corner character's hair reaches left of her face-measured window, so the matte reads
+    further left inside the picture: the top band is cut at that measured left edge."""
+    picture = (0, 68, 1916, 1012)
+    raised = busted.headroom(picture, (1370, 528, 550, 550))
+    window = busted.reading_window(picture, (1370, 528, 550, 550))
+    assert window[0] < raised[0]
+    assert window[1] == raised[1] and window[3] == raised[3]
+    assert window[2] % 2 == 0 and window[0] + window[2] == raised[0] + raised[2]
+    # It stops at the picture's left edge and keeps even dimensions.
+    left = busted.reading_window((0, 0, 1920, 1080), (100, 530, 548, 548))
+    assert left[0] == 0 and left[2] % 2 == 0
+
+
+def test_a_character_cut_by_the_reading_window_is_refused() -> None:
+    """A silhouette touching the window's left edge leaves part of her unmeasured, and the band
+    cut at that edge would still draw her: the layout stops instead of guessing."""
+    box = (0, 0, 550, 688)
+    with pytest.raises(busted.ReplayError, match="left edge"):
+        busted.placement(PICTURE, WIDE, (1370, 390, 550, 688), box=box, screen=True)
+    # With her whole silhouette inside the window the band is cut clear of her.
+    shape = busted.placement(
+        PICTURE, WIDE, (958, 390, 962, 688), box=(412, 0, 550, 688), screen=True
+    )
+    assert shape.crop[0] + shape.crop[2] <= 958 + 412
+    assert shape.crop[0] + shape.crop[2] <= shape.inset[0]
 
 
 def test_a_silhouette_that_fills_the_reading_window_is_cut() -> None:
@@ -579,54 +644,72 @@ def test_each_row_is_averaged_and_measured_across_its_width() -> None:
     assert busted.row_spread([row]) == [60.0]
 
 
+def test_a_flat_row_is_measured_apart_from_a_varied_one() -> None:
+    """The page is flat across its width; the game's picture is not."""
+    assert busted.row_flatness([flat(200.0, 10)]) == [0.0]
+    assert busted.row_flatness([band(0.0, 100.0, 10)]) == [100.0]
+
+
 def test_the_pages_own_rows_say_where_the_picture_stops() -> None:
-    """The last rows of the measured rectangle are the page the game is drawn on."""
-    rows = [band(0.0, 100.0) for _ in range(4)] + [flat(200.0) for _ in range(2)]
-    assert busted.page_rows(rows + [flat(200.0) for _ in range(2)], 6) == 2
+    """The rows of the measured rectangle that are the page are taken off both edges."""
+    rows = [flat(200.0)] * 3 + [band(0.0, 100.0)] * 8 + [flat(200.0)] * 3
+    assert busted.page_edges(rows, [flat(200.0)] * 4) == (3, 3)
 
 
-def test_a_picture_that_reaches_its_own_bottom_edge_keeps_every_row() -> None:
-    """The last row is the game's, not the page's: nothing is taken off the picture."""
-    rows = [band(0.0, 100.0) for _ in range(6)]
-    assert busted.page_rows(rows + [flat(200.0) for _ in range(2)], 6) == 0
-
-
-def test_rows_are_only_measured_with_the_pages_rows_below_the_picture() -> None:
-    """Without rows below it, or with too short a picture, there is nothing to measure."""
-    rows = [band(0.0, 100.0) for _ in range(6)]
-    assert busted.page_rows(rows, 6) == 0
-    assert busted.page_rows(rows + [flat(200.0) for _ in range(2)], 3) == 0
+def test_a_picture_that_reaches_both_edges_keeps_every_row() -> None:
+    """Every row is the game's: nothing is taken off the picture."""
+    rows = [band(0.0, 100.0)] * 14
+    assert busted.page_edges(rows, [flat(200.0)] * 4) == (0, 0)
 
 
 def test_a_page_the_same_colour_as_the_picture_marks_no_boundary() -> None:
-    assert busted.page_rows([flat(50.0) for _ in range(8)], 6) == 0
+    assert busted.page_edges([flat(50.0)] * 14, [flat(50.0)] * 4) == (0, 0)
 
 
-def test_a_bright_row_as_varied_as_the_picture_is_not_the_page() -> None:
-    """Closer to the page's colour is not enough: the page is flatter than the picture too."""
-    rows = [band(0.0, 100.0) for _ in range(5)] + [band(150.0, 250.0)]
-    assert busted.page_rows(rows + [flat(200.0) for _ in range(2)], 6) == 0
+def test_a_band_more_than_half_the_rectangle_is_not_a_picture() -> None:
+    """A clip that is mostly the page (c0000) is left as measured."""
+    rows = [flat(200.0)] * 8 + [band(0.0, 100.0)] * 5
+    assert busted.page_edges(rows, [flat(200.0)] * 4) == (0, 0)
 
 
-def test_the_pictures_last_rows_are_taken_off_it(
+def test_a_short_band_inside_the_picture_is_not_trimmed() -> None:
+    """A band of fewer than three rows is left: it is not a boundary worth cutting."""
+    rows = [flat(200.0)] * 2 + [band(0.0, 100.0)] * 12
+    assert busted.page_edges(rows, [flat(200.0)] * 4) == (0, 0)
+
+
+def test_the_pictures_edges_are_taken_off_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Raw:
-        stdout = bytes(busted.ROW_SAMPLES * 3 * 32)
+    calls: list[tuple[int, int, int]] = []
 
-    def run(*args: object, **kwargs: object) -> Raw:
-        return Raw()
+    def probe(
+        source: Path, x: int, y: int, width: int, count: int, **kwargs: object
+    ) -> list[list[busted.Colour]]:
+        calls.append((y, count, width))
+        if y == 10:
+            return [flat(200.0)] * 4 + [band(0.0, 100.0)] * 130 + [flat(200.0)] * 6
+        return [flat(200.0)] * count
 
-    monkeypatch.setattr(subprocess, "run", run)
-    source = tmp_path / "movie.mp4"
-    picture = (0, 0, 240, 140)
-    assert busted.picture_bottom(source, picture, ffmpeg="ffmpeg", frame_height=180) == 140
+    monkeypatch.setattr(busted, "probe_rows", probe)
+    picture = (0, 10, 240, 140)
+    assert busted.trimmed_picture(
+        tmp_path / "movie.mp4", picture, ffmpeg="ffmpeg", frame_height=180
+    ) == (0, 14, 240, 130)
+    assert calls == [(10, 140, 240), (0, 10, 240), (150, 30, 240)]
 
 
-def test_a_picture_with_no_rows_below_it_is_left_whole(tmp_path: Path) -> None:
-    source = tmp_path / "movie.mp4"
+def test_a_picture_with_no_page_rows_beside_it_is_left_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def probe(*args: object, **kwargs: object) -> list[list[busted.Colour]]:
+        raise AssertionError("nothing to probe")
+
+    monkeypatch.setattr(busted, "probe_rows", probe)
     picture = (0, 0, 240, 180)
-    assert busted.picture_bottom(source, picture, ffmpeg="ffmpeg", frame_height=180) == 180
+    assert busted.trimmed_picture(
+        tmp_path / "movie.mp4", picture, ffmpeg="ffmpeg", frame_height=180
+    ) == picture
 
 
 def test_a_band_too_narrow_to_measure_is_no_line(tmp_path: Path) -> None:
@@ -780,34 +863,52 @@ def test_the_copy_carries_the_sources_colour_and_its_own_audio_codec() -> None:
     assert other[other.index("-c:a") + 1] == "alac"
 
 
-def test_a_fitted_picture_keeps_the_whole_screen_between_two_bars() -> None:
-    """``picture: "screen"`` keeps the whole game screen placed above the half-screen bust."""
+def test_a_fitted_picture_keeps_the_short_screen_below_the_safe_zone() -> None:
+    """``picture: "screen"`` cuts the screen short to drop the corner character and puts it
+    between the upper safe zone and the enlarged character."""
     shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
-    assert shape.crop == PICTURE
-    assert shape.picture[2] == 1080
+    # The screen is cut at the character's left edge, never drawing her corner twice.
+    assert shape.crop == (0, 0, 1400, 1080)
+    assert shape.picture[2] <= 1080
     assert shape.picture[3] % 2 == 0
-    # Positioned directly above the character (with top title margin preserved)
-    assert shape.picture[1] >= int(1920 * busted.SCREEN_TOP_MARGIN) - 2
-    assert shape.picture[1] + shape.picture[3] <= shape.placed[1] + 2
+    assert shape.picture[1] == busted.screen_band_top() == 192  # top of the upper safe zone
+    assert shape.picture[1] + shape.picture[3] <= shape.placed[1]  # clear of the character
     assert shape.bars == (shape.picture[1], 1920 - shape.picture[1] - shape.picture[3])
-    assert shape.bars[0] > 0 and shape.bars[1] > 0
-    # Tall 4:3 screen still respects the top title margin
+    assert shape.bars[0] == 192 and shape.bars[1] > 0
+    # A tall 4:3 screen placed above the character starts at the safe zone too.
     tall = busted.fitted_picture((0, 0, 1440, 1080), above_y=960)
-    assert tall[1] == even(1920 * busted.SCREEN_TOP_MARGIN)
+    assert tall[1] == 192 and tall[1] + tall[3] <= 960
     # Without above_y, fitted_picture centres vertically
     centred = busted.fitted_picture(PICTURE)
     assert centred[1] == (1920 - centred[3]) // 2
+
+
+def test_the_short_screen_excludes_the_corner_character() -> None:
+    """The screen band never carries the bottom-right character the panel already draws."""
+    # Her left edge cuts the picture's right side when that keeps more of the screen.
+    assert busted.shortened((0, 0, 1920, 1080), (1700, 540, 220, 540)) == (0, 0, 1700, 1080)
+    # Her top edge cuts the bottom when that keeps more.
+    assert busted.shortened((0, 0, 1920, 1080), (200, 300, 120, 780)) == (0, 0, 1920, 300)
+    # A character outside the picture leaves it whole.
+    assert busted.shortened((0, 0, 1920, 1080), (1920, 540, 0, 540)) == (0, 0, 1920, 1080)
+    assert busted.shortened((0, 0, 1200, 800), (1300, 540, 200, 540)) == (0, 0, 1200, 800)
+    # A character at the picture's own corner still leaves the widest part of the screen.
+    cut = busted.shortened((0, 0, 1200, 800), (20, 20, 400, 400))
+    assert cut[2] * cut[3] > 0 and (cut[2] < 1200 or cut[3] < 800)
+    # An odd left edge is rounded down: the cut never keeps one column of her.
+    assert busted.shortened((0, 0, 1920, 1080), (1701, 540, 220, 540)) == (0, 0, 1700, 1080)
 
 
 def test_a_fitted_picture_leaves_the_character_framed_by_the_canvas() -> None:
     """In the default game-screen layout the bust fills the bottom half of the portrait canvas."""
     fitted = busted.placement(PICTURE, WIDE, INSET, screen=True)
     cropped = busted.placement(PICTURE, WIDE, INSET)
-    overhang = round(fitted.placed[3] * busted.OVERHANG)
-    visible_h = fitted.placed[3] - overhang
-    assert abs(visible_h - 1920 // 2) <= 2
-    assert fitted.placed[1] == 1920 - visible_h
-    assert fitted.placed[2] <= 1080
+    # The panel fills the bottom half: scaled by whichever of width or height fills it more.
+    assert fitted.placed[2] >= 1080 or fitted.placed[3] >= 1060
+    assert fitted.placed[1] <= 1920 // 2
+    assert (
+        fitted.placed[1] + fitted.placed[3] - round(fitted.placed[3] * busted.OVERHANG) >= 1920 // 2
+    )
     # Half-screen bust is larger than the 9:16 centre-crop overlay panel
     assert fitted.placed[3] > cropped.placed[3]
 
@@ -816,7 +917,8 @@ def test_a_fitted_picture_fills_the_canvas_with_a_blurred_copy() -> None:
     shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
     graph = busted.graph(shape, "30/1")
     placed_x, _, placed_w, placed_h = shape.picture
-    assert f"crop={PICTURE[2]}:{PICTURE[3]}:{PICTURE[0]}:{PICTURE[1]}" in graph
+    crop_x, crop_y, crop_w, crop_h = shape.crop
+    assert f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y}" in graph
     assert f"scale={placed_w}:{placed_h}" in graph
     # the room above and below is the picture itself, blurred, never a flat bar
     assert f"gblur=sigma={busted.BLUR_SIGMA}" in graph
@@ -1380,7 +1482,8 @@ def test_fitted_prepared_enhances_character_before_compositing_and_retires_inter
     native = tmp_path / "release" / "apple-pro-apps"
     native.parent.mkdir(parents=True)
     native.write_text("", encoding="utf-8")
-    fake_matte(native.parent)
+    # Her silhouette sits inside the window: touching its left edge would be refused.
+    fake_matte(native.parent, box=(60, 30, 120, 120))
     fake_picture(native.parent)
     directory = tmp_path / "bust"
 
@@ -1437,7 +1540,7 @@ def test_fitted_prepared_enhances_character_before_compositing_and_retires_inter
     assert size_of(copy) == "1080,1920,1:1"
     assert video_pts(copy, "ffprobe") == video_pts(source, "ffprobe")
     assert len(seen) == 1
-    assert seen[0][0] == (0, 0, 240, 180)
+    assert seen[0][0] == (60, 30, 120, 120)
     assert not (directory / "character-sr.mp4").exists()
     assert not (directory / "character-sr.json").exists()
     recorded = json.loads((directory / busted.RECORD).read_text(encoding="utf-8"))
@@ -1449,3 +1552,34 @@ def test_fitted_prepared_enhances_character_before_compositing_and_retires_inter
     # Chosen SR runtime helper delegates to source_bust_sr.available
     monkeypatch.setattr(busted, "checkout_root", lambda: tmp_path)
     assert busted.chosen_sr_runtime() is None
+
+
+def test_her_silhouette_centre_not_her_clipped_box_centres_the_panel() -> None:
+    """A corner character is cut at the frame's right edge: centring her box leaves her right."""
+    window = (958, 390, 962, 688)
+    box = (412, 0, 550, 688)  # reaches the window's right edge
+    boxed = busted.placement(PICTURE, WIDE, window, box=box, screen=True)
+    centred = busted.placement(PICTURE, WIDE, window, box=box, screen=True, center_x=590)
+    assert boxed.placed[1] == 960  # height-framed: she always starts at the middle line
+    assert boxed.placed[0] == busted.even((1080 - boxed.placed[2]) / 2)  # box centred, her right
+    placed_x, _, placed_w, _ = centred.placed
+    assert placed_x + (590 - box[0]) * placed_w / box[2] == pytest.approx(540, abs=1.0)
+
+
+def test_a_narrow_silhouette_never_starts_above_the_middle_line() -> None:
+    """A narrower box is framed by height too, not stretched past y=960 (c0005 regression)."""
+    narrow = busted.placement(
+        PICTURE, WIDE, (974, 396, 946, 676), box=(437, 145, 509, 531), screen=True
+    )
+    wide = busted.placement(
+        PICTURE, WIDE, (960, 394, 960, 686), box=(385, 147, 575, 539), screen=True
+    )
+    assert narrow.placed[1] == wide.placed[1] == 960
+    assert narrow.placed[3] == wide.placed[3]
+
+
+def test_a_silhouette_centre_outside_her_window_is_refused() -> None:
+    with pytest.raises(ReplayError, match="centre"):
+        busted.placement(
+            PICTURE, WIDE, (958, 390, 962, 688), box=(412, 0, 550, 688), screen=True, center_x=2000
+        )

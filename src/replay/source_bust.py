@@ -38,6 +38,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from replay import (
+    caption_safe_zone,
     face_columns_sr,
     source_bust_sr,
     source_matte_local,
@@ -55,7 +56,7 @@ DIRECTORY = "source-bust"
 RECORD = "bust.json"
 # The copy's own pixels: a version bump here says an existing copy must be remade. Adding the
 # separated layers beside it does not change the copy, so they are versioned apart.
-CODE_VERSION = "bust-v6"
+CODE_VERSION = "bust-v14"
 LAYERS_VERSION = "layers-v1"
 # The layers kept apart beside the copy: the picture behind her, her cut-out without the picture,
 # the mask that cuts her out, and the record that says where each one goes.
@@ -75,9 +76,13 @@ PANEL_HEIGHT_SHARE = 0.46
 # Default game-screen layout (``picture: "screen"``, user 2026-12-14): the bust character fills
 # the bottom half of the portrait canvas (visible height 50%), enhanced to high quality before
 # compositing, with the full-width game screen placed above her below the top title margin.
-SCREEN_PANEL_SHARE = 1.0
 SCREEN_PANEL_HEIGHT_SHARE = 0.50
-SCREEN_TOP_MARGIN = 0.14
+# The screen band starts at the top of the caption safe zone and ends at the middle of the canvas,
+# clear of the enlarged character below it (user, 2026-12-19).
+SCREEN_TOP_MARGIN = caption_safe_zone.VERTICAL
+# The screen band is cut short so the bottom-right character is never drawn twice: the cut keeps
+# the largest of these parts of the measured picture (user, 2026-12-19).
+MIN_SHORT_SHARE = 0.25
 # Share of the panel that hangs past the canvas's bottom edge. A bust window is measured from her
 # face, so its last tenth is the page she stands on — a decorated page's border, or the table under
 # her — and a panel flush with the edge would draw that band across the whole canvas.
@@ -89,6 +94,9 @@ MATTE_RATE = 5
 # How much of a bust window's height the matte reads above it, so a silhouette that crosses the
 # window's top edge is not cut flat.
 HEADROOM_SHARE = 0.25
+# How much of a bust window's width the matte reads to its left, so the corner character's hair
+# is measured whole: the top screen band is cut at the silhouette's left edge (user, 2026-12-19).
+SIDE_SHARE = 0.75
 # The page's rows the picture measurement may report at its bottom edge, and how close to the
 # page's colour a row has to be to be one of them.
 PAGE_ROWS = 8
@@ -176,10 +184,39 @@ def headroom(
     window inside the picture bounds how far it can be raised.
     """
     x, y, width, height = inset
-    raise_by = min(round(height * HEADROOM_SHARE), y - picture[1])
+    room = y - picture[1]
+    raise_by = min(round(height * HEADROOM_SHARE), room)
+    # The mask movie encodes yuv420p, which needs even dimensions; one pixel more or less of
+    # headroom keeps the raised window even without moving its bottom edge.
+    if (height + raise_by) % 2 and raise_by < room:
+        raise_by += 1
+    if (height + raise_by) % 2:
+        raise_by -= 1
     if raise_by < 2:
-        return inset
-    return (x, y - raise_by, width, height + raise_by)
+        return (x, y, even(width), even(height))
+    return (x, y - raise_by, even(width), height + raise_by)
+
+
+def reading_window(
+    picture: tuple[int, int, int, int], inset: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """The window the matte reads: ``inset`` raised for headroom and widened to the left.
+
+    The top screen band is cut at the measured silhouette's left edge so the corner character is
+    never drawn twice. A window measured from her face can start inside her hair, which would put
+    that edge inside her and leave part of her in the band; reading to the left inside the picture
+    measures her whole silhouette. Her right side sits at the frame edge in the corner layout, so
+    the window is not widened there."""
+    x, y, width, height = headroom(picture, inset)
+    room = x - picture[0]
+    extra = min(round(inset[2] * SIDE_SHARE), room)
+    if (width + extra) % 2 and extra < room:
+        extra += 1
+    if (width + extra) % 2:
+        extra -= 1
+    if extra < 2:
+        return (x, y, width, height)
+    return (x - extra, y, width + extra, height)
 
 
 def inside(
@@ -210,6 +247,7 @@ def placement(
     box: tuple[int, int, int, int] | None = None,
     *,
     screen: bool = False,
+    center_x: int | None = None,
 ) -> Placement:
     """The picture's 9:16 crop and the character's place on the canvas, from the source's size.
 
@@ -231,8 +269,11 @@ def placement(
         raise ReplayError("The bust window is not inside the source frame")
     if x + inset_width > width or y + inset_height > height:
         raise ReplayError("The bust window lies outside the source frame")
+    box_left: int | None = None
+    silhouette_center: int | None = None
     if box is not None:
         box_x, box_y, box_width, box_height = box
+        box_left = box_x
         if (
             box_width < 2
             or box_height < 2
@@ -242,6 +283,10 @@ def placement(
             or box_y + box_height > inset_height
         ):
             raise ReplayError("The measured character does not fit her window")
+        if center_x is not None:
+            if not 0 <= center_x <= inset_width:
+                raise ReplayError("The measured character's centre is outside her window")
+            silhouette_center = center_x - box_x
         x, y, inset_width, inset_height = (
             x + box_x,
             y + box_y,
@@ -263,14 +308,29 @@ def placement(
         else inside(picture, ASPECT)
     )
     if screen:
-        # Game-screen default layout (user, 2026-12-14): the visible bust character fills the
-        # bottom half of the canvas (up to full canvas width), with the full-width game screen
-        # placed above her over the blurred background.
+        if box_left == 0:
+            raise ReplayError(
+                "The measured character reaches the reading window's left edge, so the top screen"
+                " band cannot be cut clear of her: the window needs more room to her left"
+            )
+        # Game-screen default layout (user, 2026-12-19): the bottom-right character's own corner
+        # is enlarged to fill the bottom half of the canvas, and the game screen — cut short to
+        # exclude her corner — sits at the top over the blurred background.
+        crop = shortened(crop, (x, y, inset_width, inset_height))
+        if (
+            crop[0] < x + inset_width
+            and x < crop[0] + crop[2]
+            and crop[1] < y + inset_height
+            and y < crop[1] + crop[3]
+        ):
+            raise ReplayError(
+                "The top screen band still overlaps the bottom-right character: the cut has to"
+                " exclude her corner"
+            )
         target_height = (SCREEN_PANEL_HEIGHT_SHARE * CANVAS[1]) / (1.0 - OVERHANG)
-        scale = min(
-            SCREEN_PANEL_SHARE * CANVAS[0] / inset_width,
-            target_height / inset_height,
-        )
+        # Framed by height alone: a narrower silhouette never scales past the middle line, so she
+        # always starts at y=960 as in the approved preview (user, 2026-12-19).
+        scale = target_height / inset_height
     else:
         # The excerpt's scale, held to the panel's largest share of the canvas.
         scale = min(
@@ -284,42 +344,101 @@ def placement(
     # window's last rows are the page she stands on, so the panel starts a little below the edge:
     # what hangs past the canvas is that page, not her.
     overhang = round(placed_height * OVERHANG)
-    if (not screen and placed_height > CANVAS[1] // 2) or (
-        screen and placed_height - overhang > CANVAS[1] // 2 + 2
-    ):
+    if placed_height > CANVAS[1]:
+        raise ReplayError("The bust window is too large for the bottom of the portrait canvas")
+    if not screen and placed_height > CANVAS[1] // 2:
         raise ReplayError("The bust window is too large for the bottom of the portrait canvas")
     placed_y = CANVAS[1] - placed_height + overhang
+    if screen:
+        placed_y = max(0, min(placed_y, CANVAS[1] // 2))
+    # Centre her measured silhouette, not her clipped box: the corner layout cuts her at the
+    # source's right edge, so centring the box leaves her visibly right of the canvas centre.
+    placed_x = even((CANVAS[0] - placed_width) / 2)
+    if silhouette_center is not None:
+        placed_x = even(CANVAS[0] / 2 - silhouette_center * placed_width / max(inset_width, 1))
+    placed_rect = (placed_x, placed_y, placed_width, placed_height)
     fitted = fitted_picture(crop, above_y=placed_y) if screen else (0, 0, CANVAS[0], CANVAS[1])
+    if screen:
+        band_top = screen_band_top()
+        if fitted[1] < band_top:
+            raise ReplayError(
+                f"The top screen band starts at {fitted[1]}, inside the upper safe zone"
+                f" ({band_top})"
+            )
+        if (
+            fitted[0] < placed_rect[0] + placed_rect[2]
+            and placed_rect[0] < fitted[0] + fitted[2]
+            and fitted[1] < placed_y + placed_height
+            and placed_y < fitted[1] + fitted[3]
+        ):
+            raise ReplayError("The top screen band overlaps the bottom-right character")
     return Placement(
         crop=crop,
         inset=(x, y, inset_width, inset_height),
-        placed=(
-            even((CANVAS[0] - placed_width) / 2),
-            placed_y,
-            placed_width,
-            placed_height,
-        ),
+        placed=placed_rect,
         window=(window_x, window_y, window_width, window_height),
         picture=fitted,
         bars=(fitted[1], CANVAS[1] - fitted[1] - fitted[3]) if screen else (0, 0),
     )  # fmt: skip
 
 
+def shortened(
+    picture: tuple[int, int, int, int], character: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """The picture cut short so the bottom-right ``character`` box is not drawn inside it.
+
+    A recording lays the character over the game screen's bottom-right corner. The canvas carries
+    her in its own bottom half, so the screen band must not show her again: the picture is cut
+    on its right at her left edge, or on its bottom at her top edge, or both, whichever part is
+    largest; when every cut is small the cut still excludes her corner (user, 2026-12-19)."""
+    px, py, pw, ph = picture
+    cx, cy, cw, ch = character
+    if cw < 2 or ch < 2 or cx >= px + pw or cy >= py + ph:
+        return picture
+    # Rounded down to the even pixel: a cut rounded up would keep one column or row of her.
+    right = 2 * (min(pw, max(0, cx - px)) // 2)
+    bottom = 2 * (min(ph, max(0, cy - py)) // 2)
+    candidates = [
+        rect
+        for rect in (
+            (px, py, right, ph) if right >= 2 else None,
+            (px, py, pw, bottom) if bottom >= 2 else None,
+            (px, py, right, bottom) if right >= 2 and bottom >= 2 else None,
+        )
+        if rect is not None
+    ]
+    if not candidates:
+        return picture
+    best = max(candidates, key=lambda rect: rect[2] * rect[3])
+    if best[2] * best[3] < MIN_SHORT_SHARE * pw * ph:
+        # The corner cannot be cut off without losing the screen: keep the widest part that does.
+        best = max(candidates, key=lambda rect: rect[2] * rect[3])
+    return best
+
+
+def screen_band_top() -> int:
+    """The top of the upper caption safe zone, where the top screen band begins."""
+    return round(CANVAS[1] * SCREEN_TOP_MARGIN)
+
+
 def fitted_picture(
     crop: tuple[int, int, int, int], *, above_y: int | None = None
 ) -> tuple[int, int, int, int]:
-    """The canvas rectangle a whole measured picture fills: full canvas width, placed directly
-    above ``above_y`` (keeping ``SCREEN_TOP_MARGIN`` clear for the title) when given, or centred
-    vertically otherwise."""
+    """The canvas rectangle a whole measured picture fills: full canvas width, placed at the top
+    of the upper safe zone when ``above_y`` is given (the character's top), so it stays below
+    the safe zone and above her, or centred vertically otherwise."""
     _, _, crop_width, crop_height = crop
-    scale = min(CANVAS[0] / crop_width, CANVAS[1] / crop_height)
-    placed_width, placed_height = even(crop_width * scale), even(crop_height * scale)
     if above_y is None:
+        scale = min(CANVAS[0] / crop_width, CANVAS[1] / crop_height)
+        placed_width, placed_height = even(crop_width * scale), even(crop_height * scale)
         placed_y = even((CANVAS[1] - placed_height) / 2)
     else:
-        top_margin = even(CANVAS[1] * SCREEN_TOP_MARGIN)
-        placed_y = max(top_margin, even(above_y - placed_height))
-        placed_y = min(placed_y, max(0, CANVAS[1] - placed_height))
+        top_margin = screen_band_top()
+        scale = min(CANVAS[0] / crop_width, max(0, above_y - top_margin) / crop_height)
+        # Rounded down to the even pixel: a band rounded up would cross into the character's top.
+        placed_width = 2 * int(crop_width * scale / 2)
+        placed_height = 2 * int(crop_height * scale / 2)
+        placed_y = top_margin
     return (
         even((CANVAS[0] - placed_width) / 2),
         placed_y,
@@ -393,7 +512,7 @@ def graph(
     return (
         f"{prefix}"
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
-        f"scale={placed_w}:{placed_h}:flags=bicubic,"
+        f"scale={placed_w}:{placed_h}:flags=bicubic,lut=y='if(gte(val,128),255,0)',"
         f"fps={fps},{ending(frames)}setpts=PTS-STARTPTS[mask];"
         f"[window][mask]alphamerge[cut];"
         f"[bg][cut]overlay={placed_x}:{placed_y}:eof_action=repeat,format=yuv420p[v]"
@@ -432,7 +551,7 @@ def layers_graph(
         )
     mask = (
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
-        f"scale={placed_w}:{placed_h}:flags=bicubic,"
+        f"scale={placed_w}:{placed_h}:flags=bicubic,lut=y='if(gte(val,128),255,0)',"
         f"fps={fps},{ending(frames)}setpts=PTS-STARTPTS,format=gray[mask];"
     )
     if not composite:
@@ -724,74 +843,91 @@ def row_spread(rows: list[list[Colour]]) -> list[float]:
     ]
 
 
-def page_rows(rows: list[list[Colour]], picture_rows: int) -> int:
-    """How many of the picture's last rows are the page rather than the picture.
+def row_flatness(rows: list[list[Colour]]) -> list[float]:
+    """Each row's brightness range between its 10th and 90th percentile: a page is flat."""
+    flat: list[float] = []
+    for row in rows:
+        values = sorted(sum(pixel) / 3 for pixel in row)
+        count = len(values)
+        flat.append(values[int(count * 0.9)] - values[int(count * 0.1)])
+    return flat
 
-    A decorated page is the frame the game is drawn on, and it reaches a row or two into the
-    rectangle a change measurement reports; scaled to the portrait canvas, that sliver becomes a
-    pale line across the bottom of the frame. The page's own rows below the picture say what it
-    looks like, so the boundary is measured instead of assumed: a row belongs to the page when it
-    is closer to the page's colour than to the picture's, and flatter than the picture is.
-    """
-    page = rows[picture_rows:]
-    if not page or picture_rows < 4:
-        return 0
+
+def row_stats(rows: list[list[Colour]]) -> tuple[Colour, float]:
+    """The mean colour and flatness of a block of rows."""
     means = row_means(rows)
-    spread = row_spread(rows)
-    page_mean = (
-        sum(row[0] for row in means[picture_rows:]) / len(page),
-        sum(row[1] for row in means[picture_rows:]) / len(page),
-        sum(row[2] for row in means[picture_rows:]) / len(page),
+    count = max(1, len(means))
+    mean: Colour = (
+        sum(row[0] for row in means) / count,
+        sum(row[1] for row in means) / count,
+        sum(row[2] for row in means) / count,
     )
-    page_spread = sum(spread[picture_rows:]) / len(page)
-    picture_mean = (
-        sum(row[0] for row in means[:picture_rows]) / picture_rows,
-        sum(row[1] for row in means[:picture_rows]) / picture_rows,
-        sum(row[2] for row in means[:picture_rows]) / picture_rows,
-    )
-    picture_spread = sum(spread[:picture_rows]) / picture_rows
+    return mean, sum(row_flatness(rows)) / count
+
+
+def page_edges(rows: list[list[Colour]], outer: list[list[Colour]]) -> tuple[int, int]:
+    """The page's rows at the picture's top and bottom edges: ``(top, bottom)``.
+
+    The page is the frame the game is drawn on, and the rectangle a change measurement reports
+    reaches rows into it — at the top as well as the bottom (c0004, 2026-12-19). The page's own
+    rows beside the picture say what it looks like: a row is page when its colour is closer to
+    the page's than to the picture's middle and it is as flat as the page is. The picture is
+    the longest run of rows that are not page, read against its own middle because its edge
+    rows can be page throughout.
+    """
+    height = len(rows)
+    if height < 8 or not outer:
+        return 0, 0
+    picture_mean, picture_flat = row_stats(rows[height // 4 : height // 4 + max(8, height // 2)])
+    page_mean, page_flat = row_stats(outer)
     axis = [page_mean[channel] - picture_mean[channel] for channel in range(3)]
     length = sum(value * value for value in axis)
-    if length <= 0:
-        return 0
-    count = 0
-    for index in range(picture_rows - 1, -1, -1):
+    if length < 400:
+        return 0, 0
+    limit = page_flat + 0.35 * (picture_flat - page_flat)
+    means = row_means(rows)
+    flat = row_flatness(rows)
+    start = stop = 0
+    run = 0
+    for index in range(height):
         offset = [means[index][channel] - picture_mean[channel] for channel in range(3)]
         share = sum(offset[channel] * axis[channel] for channel in range(3)) / length
-        flatter = abs(spread[index] - page_spread) < abs(spread[index] - picture_spread)
-        if share < PAGE_SHARE or not flatter:
-            break
-        count += 1
-    return count
+        page_like = share >= PAGE_SHARE and flat[index] <= limit
+        run = 0 if page_like else run + 1
+        if run > stop - start:
+            start, stop = index + 1 - run, index + 1
+    if stop - start < height // 2:
+        return 0, 0
+    top = start if start >= 3 else 0
+    bottom = height - stop if height - stop >= 3 else 0
+    if top + bottom > height // 2:
+        return 0, 0
+    return top, bottom
 
 
-def picture_bottom(
+def probe_rows(
     source: Path,
-    picture: tuple[int, int, int, int],
+    x: int,
+    y: int,
+    width: int,
+    count: int,
     *,
     ffmpeg: str,
-    frame_height: int,
-    seconds: float = 1.0,
-    probe: int = 24,
-) -> int:
-    """The picture's height without the page's rows at its bottom edge."""
-    x, y, width, height = picture
-    rows = min(probe, height)
-    below = min(PAGE_ROWS, frame_height - y - height)
-    if rows < 4 or below < 1:
-        return height
+    seconds: float,
+) -> list[list[Colour]]:
+    """``count`` rows of ``source`` from (x, y), each sampled at ``ROW_SAMPLES`` columns."""
     result = subprocess.run(
         [
             ffmpeg, "-v", "error", "-nostdin", "-ss", str(seconds), "-i", str(source),
-            "-vf", f"crop={even(width)}:{rows + below}:{even(x)}:{y + height - rows},"
-            f"scale={ROW_SAMPLES}:{rows + below}:flags=area",
+            "-vf", f"crop={even(width)}:{count}:{even(x)}:{even(y)},"
+            f"scale={ROW_SAMPLES}:{count}:flags=area",
             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ],
         capture_output=True,
         check=True,
     )  # fmt: skip
     data = result.stdout
-    sampled: list[list[Colour]] = [
+    return [
         [
             (
                 float(data[offset + column * 3]),
@@ -802,12 +938,29 @@ def picture_bottom(
         ]
         for offset in range(0, len(data), ROW_SAMPLES * 3)
     ]
-    if len(sampled) != rows + below:
-        return height
-    trimmed = height - page_rows(sampled, rows)
-    if trimmed < height // 2:
-        return height
-    return even(trimmed)
+
+
+def trimmed_picture(
+    source: Path,
+    picture: tuple[int, int, int, int],
+    *,
+    ffmpeg: str,
+    frame_height: int,
+    seconds: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """The picture without the page rows above and below it."""
+    x, y, width, height = picture
+    if y < 1 or frame_height <= y + height:
+        return picture
+    rows = probe_rows(source, x, y, width, height, ffmpeg=ffmpeg, seconds=seconds)
+    outer = probe_rows(source, x, 0, width, y, ffmpeg=ffmpeg, seconds=seconds)
+    outer += probe_rows(
+        source, x, y + height, width, frame_height - y - height, ffmpeg=ffmpeg, seconds=seconds
+    )
+    if len(rows) != height or not outer:
+        return picture
+    top, bottom = page_edges(rows, outer)
+    return (x, even(y + top), width, even(height - top - bottom))
 
 
 def bottom_line(
@@ -907,6 +1060,7 @@ class Masks:
     rate: int = MATTE_RATE  # masks per second; anime-segmentation reads them denser
     count: int | None = None  # recorded mask count (avoids globbing when masks is a single movie)
     tool: str = MATTE
+    center_x: int | None = None  # silhouette median centre in window pixels
 
     @property
     def cut(self) -> bool:
@@ -1225,13 +1379,31 @@ def masks_for(
             box = [int(str(value)) for value in bounds]
             backend = recorded.get("backend")
             tool = str(backend) if isinstance(backend, str) and backend else MATTE
-            return Masks(
-                directory / movie_name,
-                (box[0], box[1], box[2], box[3]),
-                rate,
-                count=int(str(recorded["count"])),
-                tool=tool,
-            )
+            local_backend = tool.startswith("local-anime-seg-mps")
+            if (
+                local_backend
+                and tool != source_matte_local.BACKEND
+                and not isinstance(recorded.get("centerX"), int)
+            ):
+                # A receipt from older matte code: the saved masks themselves are stale (they can
+                # still carry a screen blob inside the window), so they are read again. One that
+                # records her measured centre was already re-measured from a reused movie.
+                tool = ""
+            if tool:
+                held_center = recorded.get("centerX")
+                center_x = (
+                    int(str(held_center))
+                    if isinstance(held_center, int) and not isinstance(held_center, bool)
+                    else None
+                )
+                return Masks(
+                    directory / movie_name,
+                    (box[0], box[1], box[2], box[3]),
+                    rate,
+                    count=int(str(recorded["count"])),
+                    tool=tool,
+                    center_x=center_x,
+                )
     if masks.is_dir() and receipt.is_file():
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         made = len(list(masks.glob("mask-*.png")))
@@ -1270,6 +1442,22 @@ def masks_for(
         )
         return Masks(read.directory, read.bounds, read.rate, count=read.count)
     if local_model is not None:
+        cached = source_matte_local.reuse(
+            directory,
+            source,
+            inset,
+            seconds=seconds_of(source, ffprobe),
+            ffmpeg=ffmpeg,
+        )
+        if cached is not None:
+            return Masks(
+                cached.path,
+                cached.bounds,
+                cached.rate,
+                count=cached.count,
+                tool=source_matte_local.BACKEND,
+                center_x=cached.center_x,
+            )
         local = source_matte_local.read(
             source,
             directory,
@@ -1285,6 +1473,7 @@ def masks_for(
             local.rate,
             count=local.count,
             tool=source_matte_local.BACKEND,
+            center_x=local.center_x,
         )
     masks.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A sequence read at another density is not this one: the copy would play it at the wrong
@@ -1409,22 +1598,20 @@ def prepared(
     else:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         measured = picture_for(source, directory, tool=picture_tool(native))
-        # The page's rows reach into the measurement's bottom edge only once the stream has
+        # The page's rows reach into the measurement's edges only once the stream has
         # started; one sample near the beginning can miss them, so three are read and the
-        # shortest picture is kept.
+        # smallest picture is kept.
         length = seconds_of(source, ffprobe)
         frame_height = frame_size(source, ffprobe)[1]
-        picture = [
-            measured[0],
-            measured[1],
-            measured[2],
-            min(
-                picture_bottom(
-                    source, measured, ffmpeg=ffmpeg, frame_height=frame_height, seconds=at
-                )
-                for at in (length * 0.25, length * 0.5, length * 0.75)
-            ),
+        samples = [
+            trimmed_picture(
+                source, measured, ffmpeg=ffmpeg, frame_height=frame_height, seconds=at
+            )
+            for at in (length * 0.25, length * 0.5, length * 0.75)
         ]
+        top = max(item[1] for item in samples)
+        bottom = min(item[1] + item[3] for item in samples)
+        picture = [measured[0], top, measured[2], bottom - top]
     expected = {
         "source": str(source),
         "sourceSize": source.stat().st_size,
@@ -1458,7 +1645,7 @@ def prepared(
         int(str(picture[2])),
         int(str(picture[3])),
     )
-    reading = headroom(measured, inset)
+    reading = reading_window(measured, inset)
     masks = masks_for(
         source,
         directory,
@@ -1469,10 +1656,19 @@ def prepared(
         remote=remote,
         local_model=local_model,
     )
+    edge_band = None
+    if (directory / MASKS_RECORD).is_file():
+        held_band = record(json.loads((directory / MASKS_RECORD).read_text(encoding="utf-8"))).get(
+            "edgeBand"
+        )
+        if isinstance(held_band, dict):
+            edge_band = held_band
     # Her silhouette, not the window, frames the panel: a window is measured from her face and
     # carries margin on every side, which would leave her small in the middle of the canvas. The
     # reading window is the one the masks were measured in, so her box is inside it.
-    shape = placement(measured, found, reading, box=masks.bounds, screen=fitted)
+    shape = placement(
+        measured, found, reading, box=masks.bounds, screen=fitted, center_x=masks.center_x
+    )
     character_sr_path: Path | None = None
     character_sr_meta: dict[str, object] | None = None
     if fitted and sr_runtime is not None:
@@ -1548,8 +1744,10 @@ def prepared(
     receipt.write_text(
         json.dumps({**expected,
                     "matte": {"rate": masks.rate, "tool": masks.tool},
+                    "edgeBand": edge_band,
                     "crop": list(shape.crop), "placed": list(shape.placed),
                     "screenRect": list(shape.picture),
+                    "screenCharacter": False,
                     "box": list(masks.bounds),
                     "reading": list(reading),
                     "characterSR": character_sr_meta,
@@ -1591,6 +1789,20 @@ def relaid(
 ) -> Path:
     """The picture to compose the recording from: ``source``, or a copy carrying ``inset``'s
     window when it changed after ``directory``'s copy was prepared."""
+    if not (directory / RECORD).is_file():
+        return prepared(
+            source,
+            directory,
+            inset,
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            native=native,
+            fitted=fitted,
+            remote=remote,
+            layers=layers,
+            local_model=local_model,
+            sr_runtime=sr_runtime,
+        )
     original = record(json.loads((directory / RECORD).read_text(encoding="utf-8")))
     if (
         original.get("window") == list(inset)

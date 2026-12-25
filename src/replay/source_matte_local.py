@@ -29,13 +29,14 @@ import hashlib
 import importlib.util
 import json
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -49,8 +50,9 @@ MODEL_DIR = Path("edits/models/anime-seg")
 RECORD = "ACQUISITION-RECORD.json"
 RATE = 15
 IMG_SIZE = 1024
-BLACK = 0.30
-WHITE = 0.65
+BLACK = 0.44
+WHITE = 0.56
+EDGE_BAND_LIMIT = 1.8
 BATCH = 4
 MASK_LEVEL = 128
 DIFF_SIZE = 64
@@ -69,10 +71,15 @@ BG_DIFF_LOW = 14.0
 BG_DIFF_HIGH = 28.0
 COMPONENT_MASK_LEVEL = 25
 COMPONENT_KEEP_SHARE = 0.15
+# A region must reach within this share of the window's height of the lowest opaque row to be her.
+BOTTOM_REACH = 0.10
+# A mask filling this share of the window is an irregular full-window frame (a promo card or a
+# mid-screen scene), not the corner character: it must not widen her silhouette box.
+FULL_WINDOW_SHARE = 0.6
 MASKS_MOVIE = "masks.mp4"
 MASKS_RECORD = "masks.json"
-BACKEND = "local-anime-seg-mps-v3"
-MASK_CRF = "10"
+BACKEND = "local-anime-seg-mps-v7"
+MASK_CRF = "0"
 MASK_PRESET = "veryfast"
 
 Predict = Callable[[NDArray[np.float32]], NDArray[np.float32]]
@@ -88,6 +95,12 @@ class LocalMatte:
     count: int = 0
     inferred: int = 0
     reused: int = 0
+    # Seconds where the silhouette touches the window's left or top edge, so a band cut at that
+    # edge can hide the frames where the character reaches past it.
+    touches: dict[str, list[list[float]]] = field(default_factory=dict)
+    # The silhouette's median horizontal centre in window pixels: her box is clipped at the
+    # source frame's right edge, so centring the box leaves her right of the canvas centre.
+    center_x: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +325,20 @@ def suppress_background(
     return np.asarray(np.where(apply_mask, prob * factor, prob), dtype=np.float32)
 
 
+def edge_band(mask: NDArray[np.uint8]) -> float | None:
+    """Mean width in pixels of the semi-transparent boundary band around the silhouette.
+
+    A loose matte shows as a grey fringe between background and foreground; a crisp one has
+    almost no pixels between the two levels. Returns None when the mask has no silhouette."""
+    soft = ((mask > 32) & (mask < 223)).sum()
+    solid = (mask >= MASK_LEVEL).astype(np.uint8)
+    contours, _ = cv2.findContours(solid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    perimeter = sum(cv2.arcLength(contour, True) for contour in contours)
+    if perimeter < 20:
+        return None
+    return float(soft) / float(perimeter)
+
+
 def fill_interior_holes(mask: NDArray[np.uint8], *, level: int = MASK_LEVEL) -> NDArray[np.uint8]:
     """Fill enclosed dark holes inside a solid foreground silhouette (never alters exterior)."""
     h, w = mask.shape
@@ -355,7 +382,12 @@ def keep_main_silhouette(
     level: int = COMPONENT_MASK_LEVEL,
     keep_share: float = COMPONENT_KEEP_SHARE,
 ) -> NDArray[np.uint8]:
-    """Keep the character's main connected region(s), dropping tiny detached background islands."""
+    """Keep the character's main connected region(s), dropping tiny detached background islands.
+
+    A window that reaches into the game screen can hold a second large blob (the screen's own
+    artwork) above her. She stands on the window's bottom row, so only regions that reach down to
+    the deepest opaque row are hers: the screen blob is dropped however large it is.
+    """
     binary = (mask > level).astype(np.uint8)
     # Light 3x3 dilation keeps 1px strands (ahoge/hair tips) attached without bridging wide gaps.
     dilated = cv2.dilate(binary, np.ones((3, 3), dtype=np.uint8))
@@ -363,8 +395,14 @@ def keep_main_silhouette(
     if count <= 2:
         return mask
     areas = stats[1:, cv2.CC_STAT_AREA]
+    bottoms = stats[1:, cv2.CC_STAT_TOP] + stats[1:, cv2.CC_STAT_HEIGHT]
     cutoff = float(areas.max()) * keep_share
-    keep_ids = [idx + 1 for idx, area in enumerate(areas) if float(area) >= cutoff]
+    floor = int(bottoms.max()) - max(1, round(mask.shape[0] * BOTTOM_REACH))
+    keep_ids = [
+        idx + 1
+        for idx, area in enumerate(areas)
+        if float(area) >= cutoff and int(bottoms[idx]) >= floor
+    ]
     if len(keep_ids) == count - 1:
         return mask
     keep_lut = np.zeros(count, dtype=np.uint8)
@@ -535,10 +573,25 @@ def frame_bounds(
     return (int(x_indices[0]), int(y_indices[0]), int(x_indices[-1]) + 1, int(y_indices[-1]) + 1)
 
 
+def touch_spans(touches: Sequence[bool], rate: int) -> list[list[float]]:
+    """Merge consecutive masks touching an edge into ``[start, end]`` seconds."""
+    spans: list[list[float]] = []
+    start: int | None = None
+    for index, hit in enumerate(touches):
+        if hit and start is None:
+            start = index
+        elif not hit and start is not None:
+            spans.append([round(start / rate, 3), round(index / rate, 3)])
+            start = None
+    if start is not None:
+        spans.append([round(start / rate, 3), round(len(touches) / rate, 3)])
+    return spans
+
+
 def robust_bounds(
     samples: Sequence[tuple[int, int, int, int]],
     *,
-    percentile: float = 2.0,
+    percentile: float = 10.0,
     top_margin: int = 4,
     min_samples: int = 30,
 ) -> tuple[int, int, int, int] | None:
@@ -548,7 +601,9 @@ def robust_bounds(
     window lights up; taking a raw min/max union expands ``top`` to 0 and leaves a large empty band
     above the character for the entire recording. For streams with at least ``min_samples`` opaque
     frames, taking the ``percentile`` / ``100 - percentile`` envelope with ``top_margin`` keeps
-    normal head motion inside the box while ignoring transient full-window frames.
+    normal head motion inside the box while ignoring transient full-window frames. The tenth
+    percentile also keeps a wide, off-centre gesture in a tenth of the frames from widening the box
+    to the window edge (found 2026-12-19: c0002's box was the whole window, shifting her right).
     """
     if not samples:
         return None
@@ -568,6 +623,17 @@ def robust_bounds(
     return (left, top, right - left, bottom - top)
 
 
+def character_bounds(
+    mask: NDArray[np.uint8], found: tuple[int, int, int, int] | None
+) -> tuple[int, int, int, int] | None:
+    """The frame's silhouette box, or None when the mask fills the window (an irregular frame)."""
+    if found is None:
+        return None
+    if float(np.count_nonzero(mask >= MASK_LEVEL)) / mask.size >= FULL_WINDOW_SHARE:
+        return None
+    return found
+
+
 def update_bounds(
     bounds: list[int] | None, mask: NDArray[np.uint8], *, level: int = MASK_LEVEL
 ) -> list[int] | None:
@@ -584,6 +650,118 @@ def update_bounds(
         max(bounds[2], right),
         max(bounds[3], bottom),
     ]
+
+
+def reuse(
+    directory: Path,
+    source: Path,
+    window: tuple[int, int, int, int],
+    *,
+    seconds: float,
+    ffmpeg: str = "ffmpeg",
+) -> LocalMatte | None:
+    """A local matte movie already read for this source, linked into ``directory``.
+
+    A layout change makes a new directory for the copy; the masks themselves only depend on the
+    source and the reading window, so the movie is hard-linked rather than read again. Her bounds
+    and centre are measured from the movie under the current rules."""
+    receipt = directory / MASKS_RECORD
+    if receipt.is_file():
+        return None
+    for held in sorted(directory.parent.glob("layout-*/" + MASKS_RECORD)):
+        if held.parent == directory:
+            continue
+        try:
+            recorded = record(json.loads(held.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        movie_name = recorded.get("movie")
+        movie = held.parent / str(movie_name)
+        backend = recorded.get("backend")
+        if (
+            not isinstance(movie_name, str)
+            or not movie.is_file()
+            or not isinstance(backend, str)
+            or not backend.startswith("local-anime-seg-mps")
+            or recorded.get("window") != list(window)
+            or recorded.get("sourceSize") != source.stat().st_size
+            or not isinstance(recorded.get("seconds"), (int, float))
+            or abs(float(str(recorded["seconds"])) - seconds) > 1.0
+            or not isinstance(recorded.get("count"), int)
+        ):
+            continue
+        target = directory / MASKS_MOVIE
+        target.unlink(missing_ok=True)
+        try:
+            target.hardlink_to(movie)
+        except OSError:
+            # Another volume (the deliverables live on the external SSD): copy the ~40 MB movie.
+            shutil.copyfile(movie, target)
+        box, center_x = measure_movie(target, (window[2], window[3]), ffmpeg=ffmpeg)
+        band = recorded.get("edgeBand")
+        if isinstance(band, dict) and float(str(band.get("mean", 0.0))) > EDGE_BAND_LIMIT:
+            target.unlink(missing_ok=True)
+            raise ReplayError(
+                f"Local matte edge is too loose: mean soft band {band.get('mean')}px exceeds"
+                f" {EDGE_BAND_LIMIT}px"
+            )
+        written = {
+            **recorded,
+            "bounds": list(box),
+            "centerX": center_x,
+            "movie": MASKS_MOVIE,
+        }
+        receipt.write_text(json.dumps(written, indent=1) + "\n", encoding="utf-8")
+        touches = recorded.get("touches")
+        return LocalMatte(
+            path=target,
+            bounds=box,
+            rate=int(str(recorded.get("rate") or RATE)),
+            count=int(str(recorded["count"])),
+            touches=touches if isinstance(touches, dict) else {},
+            center_x=center_x,
+        )
+    return None
+
+
+def measure_movie(
+    movie: Path, window_size: tuple[int, int], *, ffmpeg: str = "ffmpeg"
+) -> tuple[tuple[int, int, int, int], int]:
+    """Her robust bounds and median centre measured from an existing mask movie."""
+    width, height = window_size
+    command = [
+        ffmpeg,
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(movie),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    samples: list[tuple[int, int, int, int]] = []
+    try:
+        while True:
+            buf = proc.stdout.read(width * height)
+            if len(buf) < width * height:
+                break
+            mask = np.frombuffer(buf, dtype=np.uint8).reshape(height, width)
+            sample = character_bounds(mask, frame_bounds(mask))
+            if sample is not None:
+                samples.append(sample)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    box = robust_bounds(samples)
+    if box is None:
+        raise ReplayError("The cached local matte has no character silhouette in the window")
+    center_x = round(float(np.median([(left + right) / 2 for left, _, right, _ in samples])))
+    return box, center_x
 
 
 def load_mps_predictor(model_dir: Path) -> Predict:  # pragma: no cover - requires real checkpoint
@@ -780,7 +958,7 @@ def open_mask_writer(
         "-preset",
         MASK_PRESET,
         "-pix_fmt",
-        "yuv420p",
+        "gray",
         "-movflags",
         "+faststart",
         str(output),
@@ -864,6 +1042,10 @@ def read(
     last_mask: NDArray[np.uint8] | None = None
     reused_streak = 0
     per_frame_bounds: list[tuple[int, int, int, int]] = []
+    edge_bands: list[float] = []
+    touch_left: list[bool] = []
+    touch_top: list[bool] = []
+    irregular = 0
     written = 0
     inferred_count = 0
     reused_count = 0
@@ -875,11 +1057,19 @@ def read(
     post_errors: list[BaseException] = []
 
     def emit_prob(frame: NDArray[np.uint8], prob: NDArray[np.float32]) -> None:
-        nonlocal last_mask, written
+        nonlocal last_mask, irregular, written
         mask = finalize_mask(prob, window_size, rgb=frame if stabilize else None)
         found = frame_bounds(mask)
-        if found is not None:
-            per_frame_bounds.append(found)
+        sample = character_bounds(mask, found)
+        if sample is None:
+            irregular += 1
+        else:
+            per_frame_bounds.append(sample)
+        touch_left.append(sample is not None and sample[0] <= 1)
+        touch_top.append(sample is not None and sample[1] <= 1)
+        band = edge_band(mask)
+        if band is not None:
+            edge_bands.append(band)
         last_mask = mask
         assert writer.stdin is not None
         writer.stdin.write(mask.tobytes())
@@ -987,6 +1177,12 @@ def read(
         code = writer.wait(timeout=120)
         if failed:
             partial.unlink(missing_ok=True)
+            if code != 0:
+                print(
+                    f"[local-matte] mask encoder exit {code}: {stderr.strip()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         elif code != 0:
             partial.unlink(missing_ok=True)
             raise ReplayError(f"Local matte encode failed ({code}): {stderr.strip()}")
@@ -1000,20 +1196,40 @@ def read(
     if box is None:
         partial.unlink(missing_ok=True)
         raise ReplayError("Local matte found no character silhouette in the window")
+    center_x = round(
+        float(np.median([(left + right) / 2 for left, _, right, _ in per_frame_bounds]))
+    )
+    band_mean = float(np.mean(edge_bands)) if edge_bands else 0.0
+    band_p90 = float(np.percentile(edge_bands, 90)) if edge_bands else 0.0
+    if band_mean > EDGE_BAND_LIMIT:
+        partial.unlink(missing_ok=True)
+        raise ReplayError(
+            f"Local matte edge is too loose: mean soft band {band_mean:.2f}px exceeds"
+            f" {EDGE_BAND_LIMIT}px"
+        )
+    touches = {"left": touch_spans(touch_left, rate), "top": touch_spans(touch_top, rate)}
     partial.replace(target)
     (directory / MASKS_RECORD).write_text(
         json.dumps(
             {
                 "window": list(clamped_window),
+                "touches": touches,
                 "rate": rate,
                 "sourceSize": source.stat().st_size,
                 "seconds": seconds,
                 "count": written,
                 "bounds": list(box),
+                "centerX": center_x,
                 "movie": MASKS_MOVIE,
                 "backend": BACKEND,
+                "edgeBand": {
+                    "mean": round(band_mean, 3),
+                    "p90": round(band_p90, 3),
+                    "limit": EDGE_BAND_LIMIT,
+                },
                 "inferred": inferred_count,
                 "reused": reused_count,
+                "irregular": irregular,
             },
             indent=1,
         )
@@ -1027,4 +1243,6 @@ def read(
         count=written,
         inferred=inferred_count,
         reused=reused_count,
+        touches=touches,
+        center_x=center_x,
     )

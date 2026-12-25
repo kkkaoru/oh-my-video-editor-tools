@@ -681,12 +681,37 @@ def placement(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     failed = planned.get("failedRuns")
     if not isinstance(failed, list):
         raise ReplayError("The placement candidate records no failed-runs list")
+    overlap = planned.get("overlapPixels")
+    if silhouette_top(pipeline) is not None and (overlap is None or float(str(overlap)) > 0):
+        raise ReplayError(
+            "The placement candidate was not checked against the character silhouette; "
+            "rerun placement"
+        )
     return {
         "candidate": pin(output),
         "placedCues": planned.get("placedCues"),
         "failedRuns": len(failed),
+        "overlapPixels": overlap,
+        "silhouetteTop": planned.get("silhouetteTop"),
         "calibration": {**pin(captions.reference("calibration")), "status": CALIBRATION_STATUS},
     }
+
+
+def silhouette_top(pipeline: Pipeline) -> float | None:
+    """The character silhouette's canvas top from the bust layout receipt serving this source.
+
+    The YOLO face top sits well below a screen layout's enlarged character (hair and crown are
+    not a face box), so captions anchored to it drew over her (user, 2026-12-19).
+    """
+    source = pipeline.path_of("source").resolve()
+    for receipt in sorted(source.parent.parent.glob("layout-*/bust.json")):
+        data = record(json.loads(receipt.read_text(encoding="utf-8")))
+        placed = data.get("placed")
+        if Path(str(data.get("output", ""))).resolve() == source and (
+            isinstance(placed, list) and len(placed) == 4
+        ):
+            return float(placed[1])
+    return None
 
 
 def placement_region(
@@ -695,6 +720,16 @@ def placement_region(
     """``caption_fixed_y_job`` arguments of the region: above the tracked person by default, or
     the recording's layout (its canvas, left-aligned origin, bottom anchor, no person)."""
     if "layout" not in captions.data:
+        top = silhouette_top(pipeline)
+        if top is not None:
+            # User 2026-12-19: above-character captions sit at the top of the upper safe zone
+            # and never over the enlarged bust silhouette (the YOLO face top is far below it).
+            safe_top = caption_safe_zone.safe_vertical(1920)[0]
+            return ["--region-top", str(safe_top),
+                    "--region-bottom", str(settings["regionBottom"]),
+                    "--clearance", str(settings["clearance"]),
+                    "--yolo-track", str(pipeline.work / "yolo-track-v2.json"),
+                    "--silhouette-top", str(top), "--anchor-top"]  # fmt: skip
         return ["--region-top", str(settings["regionTop"]),
                 "--region-bottom", str(settings["regionBottom"]),
                 "--clearance", str(settings["clearance"]),

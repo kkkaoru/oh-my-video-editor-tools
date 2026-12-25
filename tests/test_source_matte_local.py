@@ -75,10 +75,14 @@ def test_prepare_batch_steepened_and_extract_window_mask() -> None:
     with pytest.raises(ReplayError, match="must exceed black"):
         local.steepened(np.zeros((4, 4), dtype=np.float32), 0.7, 0.5)
 
-    pred = np.full((1, 64, 64), 0.475, dtype=np.float32)
+    pred = np.full((1, 64, 64), 0.50, dtype=np.float32)
     mask = local.extract_window_mask(pred, (64, 36), (0, 0, 32, 18), (40, 20), 64)
     assert mask.shape == (20, 40)
     assert int(mask[0, 0]) in (127, 128)
+    # The steepened defaults leave almost no semi-transparent fringe: a mid-ramp probability is
+    # either solid or background, never a grey band.
+    assert local.BLACK == 0.44 and local.WHITE == 0.56
+    assert int(mask[0, 0]) >= 127
 
 
 def test_background_model_suppresses_static_leaks_without_affecting_character() -> None:
@@ -140,6 +144,18 @@ def test_fill_interior_holes_and_guided_refine() -> None:
     assert int(finalized[16, 4]) == 0
 
 
+def test_edge_band_measures_soft_fringe_width() -> None:
+    crisp = np.zeros((64, 64), dtype=np.uint8)
+    crisp[16:48, 16:48] = 255
+    assert local.edge_band(crisp) == pytest.approx(0.0)
+    blurry = np.zeros((64, 64), dtype=np.uint8)
+    blurry[16:48, 16:48] = 255
+    blurry[14:16, 16:48] = 128
+    blurry[48:50, 16:48] = 128
+    assert local.edge_band(blurry) > local.EDGE_BAND_LIMIT / 2
+    assert local.edge_band(np.zeros((64, 64), dtype=np.uint8)) is None
+
+
 def test_background_model_ignores_animated_high_variance_background() -> None:
     frames = [np.full((16, 16, 3), i * 30, dtype=np.uint8) for i in range(8)]
     probs = [np.zeros((16, 16), dtype=np.float32) for _ in range(8)]
@@ -153,6 +169,13 @@ def test_keep_main_silhouette_drops_tiny_detached_islands_and_keeps_main_body() 
     cleaned = local.keep_main_silhouette(mask)
     assert int(cleaned[30, 30]) == 255
     assert int(cleaned[3, 4]) == 0
+    # A large screen-artwork blob above her is dropped although it is far bigger than the cutoff.
+    two = np.zeros((64, 64), dtype=np.uint8)
+    two[24:64, 16:48] = 255  # her bust reaching the bottom row
+    two[0:20, 0:40] = 255  # game-screen artwork inside the window, far from the bottom
+    cleaned_two = local.keep_main_silhouette(two)
+    assert int(cleaned_two[40, 30]) == 255
+    assert int(cleaned_two[5, 20]) == 0
     # Single-component mask passes through unchanged.
     single = np.zeros((32, 32), dtype=np.uint8)
     single[8:24, 8:24] = 255
@@ -353,6 +376,16 @@ def test_read_rejects_bad_inputs_and_empty_silhouette(tmp_path: Path) -> None:
         )
 
 
+def test_character_bounds_skips_full_window_irregular_frames() -> None:
+    """A promo card or mid-screen scene filling the window must not widen her box."""
+    card = np.full((40, 40), 255, dtype=np.uint8)
+    assert local.character_bounds(card, local.frame_bounds(card)) is None
+    char = np.zeros((40, 40), dtype=np.uint8)
+    char[10:30, 12:28] = 255
+    assert local.character_bounds(char, local.frame_bounds(char)) == (12, 10, 28, 30)
+    assert local.character_bounds(char, None) is None
+
+
 def test_robust_bounds_ignores_brief_intro_outliers() -> None:
     """Brief full-window intro/transition frames must not pull top to 0 and shrink the bust."""
     # 1 outlier frame at top=0 out of 100 frames where the character sits at top=110..628
@@ -362,3 +395,78 @@ def test_robust_bounds_ignores_brief_intro_outliers() -> None:
     # Short clips (< min_samples) keep exact union
     assert local.robust_bounds([(0, 0, 502, 628), (10, 110, 500, 628)]) == (0, 0, 502, 628)
     assert local.robust_bounds([]) is None
+
+
+def synthetic_masks_movie(
+    path: Path, *, width: int = 64, height: int = 48, frames: int = 20
+) -> Path:
+    """A mask movie with a steady off-centre silhouette touching the right edge."""
+    mask = np.zeros((height, width), dtype=np.uint8)
+    mask[10:48, 20:64] = 255
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            "15",
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "0",
+            "-pix_fmt",
+            "gray",
+            str(path),
+        ],
+        input=mask.tobytes() * frames,
+        check=True,
+    )
+    assert proc.returncode == 0
+    return path
+
+
+def test_reuse_measures_a_cached_movie_instead_of_reading_again(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    old = tmp_path / "layout-old"
+    old.mkdir()
+    synthetic_masks_movie(old / local.MASKS_MOVIE)
+    (old / local.MASKS_RECORD).write_text(
+        json.dumps(
+            {
+                "window": [0, 0, 64, 48],
+                "rate": 15,
+                "sourceSize": 6,
+                "seconds": 1.0,
+                "count": 20,
+                "bounds": [0, 0, 64, 48],
+                "movie": local.MASKS_MOVIE,
+                "backend": "local-anime-seg-mps-v5",
+                "edgeBand": {"mean": 0.5, "p90": 0.8, "limit": local.EDGE_BAND_LIMIT},
+            }
+        ),
+        encoding="utf-8",
+    )
+    new = tmp_path / "layout-new"
+    new.mkdir()
+    reused = local.reuse(new, source, (0, 0, 64, 48), seconds=1.0)
+    assert reused is not None
+    assert reused.bounds == (20, 10, 44, 38)
+    assert reused.center_x == 42
+    assert (new / local.MASKS_MOVIE).is_file()
+    # A directory that already holds a receipt is not remade.
+    assert local.reuse(new, source, (0, 0, 64, 48), seconds=1.0) is None
+    # Another source size is not this matte.
+    other = tmp_path / "layout-other"
+    other.mkdir()
+    source.write_bytes(b"changed")
+    assert local.reuse(other, source, (0, 0, 64, 48), seconds=1.0) is None

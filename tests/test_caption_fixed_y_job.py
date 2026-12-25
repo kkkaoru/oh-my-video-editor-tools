@@ -412,7 +412,45 @@ def test_a_whole_range_is_planned_written_and_bound_to_its_inputs(tmp_path: Path
         str(tmp_path / "index.json"),
         str(tmp_path / "cuts.json"),
     }
-    assert document["plannedRuns"] == {"placedCues": 3, "failedRuns": [], "regionTopRuns": []}
+    assert document["plannedRuns"] == {
+        "placedCues": 3,
+        "failedRuns": [],
+        "regionTopRuns": [],
+        "overlapPixels": 0.0,
+        "silhouetteTop": None,
+        "anchorTop": False,
+    }
+
+
+def test_a_silhouette_places_runs_whose_face_track_has_an_unobserved_gap(
+    tmp_path: Path,
+) -> None:
+    arguments = build_inputs(tmp_path)
+    arguments += ["--silhouette-top", "900", "--anchor-top", "--unknown-person", "region-top"]
+    series = [
+        TrackingPosition(Fraction(n, 30), 540.0, 1000.0 if n < 80 else 700.0)
+        for n in range(0, 300, 10)
+        if n < 80 or n > 120
+    ]
+    summary = job.run_plan(job.parse(arguments), series)
+    assert summary == {"placedCues": 3, "failedRuns": 0}
+    document = json.loads((tmp_path / "out.json").read_text())
+    assert [c["y"] for c in document["candidates"]] == [220.0, 220.0, 220.0]
+    assert document["plannedRuns"]["regionTopRuns"] == []
+    assert document["plannedRuns"]["silhouetteTop"] == 900.0
+    assert document["plannedRuns"]["anchorTop"] is True
+
+
+def test_a_face_above_the_silhouette_does_not_bound_the_captions(tmp_path: Path) -> None:
+    # The face track sees faces in the top screen band; they sit above the enlarged character
+    # silhouette (900) and must not push her captions down or drop them.
+    arguments = build_inputs(tmp_path)
+    arguments += ["--silhouette-top", "900", "--anchor-top", "--unknown-person", "region-top"]
+    series = [TrackingPosition(Fraction(n, 30), 540.0, 150.0) for n in range(0, 300, 10)]
+    summary = job.run_plan(job.parse(arguments), series)
+    assert summary == {"placedCues": 3, "failedRuns": 0}
+    document = json.loads((tmp_path / "out.json").read_text())
+    assert [c["y"] for c in document["candidates"]] == [220.0, 220.0, 220.0]
 
 
 def test_a_second_plan_into_the_same_output_is_refused(tmp_path: Path) -> None:

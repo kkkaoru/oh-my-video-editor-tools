@@ -154,6 +154,7 @@ def plan_runs(
     envelope: fixed.Envelope,
     person_top: fixed.PersonTop,
     unknown_person: str = "fail",
+    anchor_top: bool = False,
 ) -> tuple[list[fixed.FixedCue], list[dict[str, object]], list[dict[str, object]]]:
     """Fixed origins for every run that fits; the others are returned as recorded failures.
 
@@ -170,6 +171,21 @@ def plan_runs(
     topped: list[dict[str, object]] = []
     for number, run in enumerate(fixed.split_runs(cues, rate=rate)):
         members = [cues[i] for i in run]
+        if anchor_top:
+            # User 2026-12-19: captions above the character sit at the top of the safe zone,
+            # as far above the character as the region allows, and never over her silhouette.
+            try:
+                top = top_origins(members, number, region=region, center_x=center_x,
+                                  envelope=envelope)  # fmt: skip
+                for cue in members:
+                    box = envelope(cue.text)
+                    limit = person_top(cue.start, cue.end) - clearance
+                    if top[0].y + box.bottom > limit:
+                        raise ReplayError("Caption at the region top overlaps the character")
+                placed.extend(top)
+            except (fixed.UnknownPerson, ReplayError) as error:
+                failures.append(failure(number, members, error))
+            continue
         try:
             placed.extend(
                 fixed.fixed_origins(
@@ -398,6 +414,16 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         help="anchor each run at the region bottom; no person track is read",
     )
     parser.add_argument("--yolo-gap-seconds", type=Fraction, default=Fraction(1, 2))
+    parser.add_argument(
+        "--silhouette-top",
+        type=float,
+        help="the character silhouette's top on the canvas; captions may not overlap it",
+    )
+    parser.add_argument(
+        "--anchor-top",
+        action="store_true",
+        help="anchor each run at the top of the region instead of the lowest fit above her",
+    )
     return parser.parse_args(argv)
 
 
@@ -419,28 +445,46 @@ def run_plan(args: argparse.Namespace, observed: Sequence[TrackingPosition]) -> 
         max_lines=args.max_lines,
     )
     mapping = cut_map(json.loads(args.cuts.read_text(encoding="utf-8"))["cuts"])
+    envelope = top_envelope(
+        line_sizes(args.paging),
+        padding=float(calibration["padding"]),
+        ascent=float(calibration["nativeFont"]["renderedAscent"]),
+        line_advance=float(calibration["style"]["motion_line_advance"]),
+        align=args.align,
+    )
+    base_top = (
+        (lambda _start, _end: float(height))
+        if args.ignore_person
+        else person_top_from(observed, mapping, rate=args.rate, maximum_drift=args.maximum_drift)
+    )
+    if args.silhouette_top is not None:
+        # The bust silhouette is the character's top on the canvas: the face track also sees
+        # faces inside the top screen band (above her), which must not bound her captions
+        # (found 2026-12-19 on c0003, a screen-band face at y=400 dropped a cue at the top).
+        silhouette = args.silhouette_top
+
+        def person_top(_start: Fraction, _end: Fraction) -> float:
+            return silhouette
+    else:
+        person_top = base_top
     placed, failures, topped = plan_runs(
         cues,
         rate=args.rate,
         region=Box(0.0, args.region_top, right, args.region_bottom),
         center_x=center_x,
         clearance=args.clearance,
-        envelope=top_envelope(
-            line_sizes(args.paging),
-            padding=float(calibration["padding"]),
-            ascent=float(calibration["nativeFont"]["renderedAscent"]),
-            line_advance=float(calibration["style"]["motion_line_advance"]),
-            align=args.align,
-        ),
-        person_top=(
-            (lambda _start, _end: float(height))
-            if args.ignore_person
-            else person_top_from(
-                observed, mapping, rate=args.rate, maximum_drift=args.maximum_drift
-            )
-        ),
+        envelope=envelope,
+        person_top=person_top,
         unknown_person=args.unknown_person,
+        anchor_top=args.anchor_top,
     )
+    overlap = 0.0
+    if args.silhouette_top is not None:
+        for item in placed:
+            box = envelope(item.cue.text)
+            overlap = max(overlap, item.y + box.bottom - (args.silhouette_top - args.clearance))
+        if overlap > 0:
+            raise ReplayError("A caption overlaps the character silhouette")
     chosen = rebased(placed, offset=args.start_seconds) if args.rebase else placed
     document = candidate_for(
         chosen,
@@ -458,6 +502,9 @@ def run_plan(args: argparse.Namespace, observed: Sequence[TrackingPosition]) -> 
         "placedCues": len(placed),
         "failedRuns": failures,
         "regionTopRuns": topped,
+        "overlapPixels": round(overlap, 3),
+        "silhouetteTop": args.silhouette_top,
+        "anchorTop": bool(args.anchor_top),
     }
     args.output.write_text(json.dumps(document, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"placedCues": len(placed), "failedRuns": len(failures)}
