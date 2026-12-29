@@ -770,10 +770,14 @@ def ane_process(job: Job) -> Iterator[Engine]:
 
 
 def tensors_of(torch: ModuleType, job: Job) -> dict[str, npt.NDArray[np.float32]]:
-    """The weights and both resize matrices."""
+    """The weights and both resize matrices, with identity-resize flags for ROCm."""
     tensors = weights(torch, job)
     tensors["rows"] = resize_matrix(torch, SCALE * job.height, job.panel_height)
     tensors["cols"] = resize_matrix(torch, SCALE * job.column, job.panel_width)
+    tensors["rows_identity"] = np.array(
+        [1.0 if job.panel_height == SCALE * job.height else 0.0], np.float32)
+    tensors["cols_identity"] = np.array(
+        [1.0 if job.panel_width == SCALE * job.column else 0.0], np.float32)
     return tensors
 
 
@@ -781,12 +785,16 @@ def rocm_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]],
                 device: str = "cuda") -> Engine:  # fmt: skip
     """The whole upscale in PyTorch on ROCm (a Radeon through ``REPLAY_REMOTE_SSH``; DirectML is
     never used, user 2026-11-14): the network in half precision as on the GPU; the shuffle, the
-    residual, the clamps, both resizes (columns, then rows) and the rounding in single."""
+    residual, the clamps, both resizes (columns, then rows) and the rounding in single. An
+    identity row or column resize is skipped instead of multiplying a multi-thousand matrix
+    (the export geometry keeps the panel's height, so its row matrix is the identity)."""
     where = torch.device(device)  # ROCm builds of PyTorch name the HIP device ``cuda``
     functional, placed = torch.nn.functional, torch.from_numpy
     params = {key: placed(tensors[key]).to(where).half() for key in TENSORS}
-    cols = placed(np.ascontiguousarray(tensors["cols"].T)).to(where)
-    rows = placed(tensors["rows"]).to(where)
+    cols_identity = float(np.asarray(tensors.get("cols_identity", [0.0])).ravel()[0]) > 0.5
+    rows_identity = float(np.asarray(tensors.get("rows_identity", [0.0])).ravel()[0]) > 0.5
+    cols = None if cols_identity else placed(np.ascontiguousarray(tensors["cols"].T)).to(where)
+    rows = None if rows_identity else placed(tensors["rows"]).to(where)
 
     def run(windows: Pixels) -> Pixels:
         with torch.inference_mode():
@@ -799,7 +807,10 @@ def rocm_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]],
                     out = functional.prelu(out, params[f"body.{layer + 1}.weight"])
             base = functional.interpolate(x, scale_factor=SCALE, mode="nearest")
             big = (functional.pixel_shuffle(out.float(), SCALE) + base).clamp(0, 1)
-            small = (rows @ (big @ cols)).clamp(0, 1)
+            small = big if cols is None else big @ cols
+            if rows is not None:
+                small = rows @ small
+            small = small.clamp(0, 1)
             pixels = torch.floor(small * 255 + 0.5).to(torch.uint8).permute(0, 2, 3, 1)
             return np.asarray(pixels.cpu().numpy(), np.uint8)
 

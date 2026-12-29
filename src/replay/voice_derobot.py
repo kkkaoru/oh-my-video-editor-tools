@@ -394,11 +394,13 @@ def deroboted(
                 excite_taps=excite_taps,
                 air_taps=air_taps,
             )[keep - low : stop - low]
-            values = np.clip(np.round(corrected * FULL_SCALE), -FULL_SCALE, FULL_SCALE - 1)
+            # Only the active rows need rounding; the rest of the block stays byte-identical.
             original = np.asarray(data[keep:stop])
             block_out = original.copy()
-            block_out[active] = values[active].astype(np.int16)
-            changed += int(np.count_nonzero((block_out != original).any(axis=1)))
+            block_out[active] = np.clip(
+                np.round(corrected[active] * FULL_SCALE), -FULL_SCALE, FULL_SCALE - 1
+            ).astype(np.int16)
+            changed += int(np.count_nonzero((block_out[active] != original[active]).any(axis=1)))
             processed_samples += int(np.count_nonzero(active))
             target[keep:stop] = block_out
         target.flush()

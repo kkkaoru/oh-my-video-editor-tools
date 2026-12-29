@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from replay.caption_io import native_ocr_frames, ocr_frames
@@ -14,6 +15,10 @@ from replay.head_observations import head_frames
 from replay.stages import file_digest
 
 BATCH_SIZE = 8
+# Independent OCR batches run side by side: four batches of eight frames took 3.1 s against
+# 7.9 s one after another on this Mac, and eight batches took 9.3 s with eight workers
+# against 15.8 s with four under load (2026-12-25).
+BATCH_WORKERS = 8
 MAX_RESULT_BYTES = 131072
 
 
@@ -115,21 +120,35 @@ def collect_observations(
         complete = output / "complete.json"
         if complete.is_symlink():
             raise ValueError("Linked OCR completion receipt")
+        batches = [
+            (times[start : start + BATCH_SIZE], output / f"{start // BATCH_SIZE:04d}.result.json")
+            for start in range(0, len(times), BATCH_SIZE)
+        ]
+        missing = [
+            (chunk, result)
+            for chunk, result in batches
+            if not result.exists() and not result.is_symlink()
+        ]
+        if missing and complete.exists():
+            raise ValueError("Completed OCR result is missing; refusing recollection")
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(BATCH_WORKERS, len(missing))) as pool:
+                futures = [
+                    pool.submit(
+                        _collect_batch,
+                        source,
+                        chunk,
+                        output,
+                        result,
+                        native_executable=native_executable,
+                        head_tracking=head_tracking,
+                    )
+                    for chunk, result in missing
+                ]
+                for future in futures:
+                    future.result()
         hashes: dict[str, str] = {}
-        for start in range(0, len(times), BATCH_SIZE):
-            chunk = times[start : start + BATCH_SIZE]
-            result = output / f"{start // BATCH_SIZE:04d}.result.json"
-            if not result.exists() and not result.is_symlink():
-                if complete.exists():
-                    raise ValueError("Completed OCR result is missing; refusing recollection")
-                _collect_batch(
-                    source,
-                    chunk,
-                    output,
-                    result,
-                    native_executable=native_executable,
-                    head_tracking=head_tracking,
-                )
+        for chunk, result in batches:
             _validate_result(
                 result, chunk, native=native_executable is not None, head_tracking=head_tracking
             )

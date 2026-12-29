@@ -160,12 +160,17 @@ def forced_align(
     score = np.full(states, NEGATIVE)
     score[:2] = log_probabilities[0, labels[:2]]
     back = np.zeros((frames, states), dtype=np.int8)
+    stacked = np.empty((3, states))
+    positions = np.arange(states)
     for frame in range(1, frames):
-        step = np.concatenate(([NEGATIVE], score[:-1]))
-        skip = np.where(skippable, np.concatenate(([NEGATIVE, NEGATIVE], score[:-2])), NEGATIVE)
-        stacked = np.stack((score, step, skip))
+        # In-place rows: stay, advance, skip (only skippable states can skip).
+        stacked[0] = score
+        stacked[1, 0] = NEGATIVE
+        stacked[1, 1:] = score[:-1]
+        stacked[2, :2] = NEGATIVE
+        np.copyto(stacked[2, 2:], np.where(skippable[2:], score[:-2], NEGATIVE))
         back[frame] = np.argmax(stacked, axis=0)
-        score = stacked[back[frame], np.arange(states)] + log_probabilities[frame, labels]
+        score = stacked[back[frame], positions] + log_probabilities[frame, labels]
     state = states - 1 if score[-1] >= score[-2] else states - 2
     if score[state] <= NEGATIVE / 2:
         raise ValueError("No CTC path covers the text")
@@ -421,7 +426,7 @@ def load_emissions(directory: Path, device: str) -> Emissions:
     if device == "mps" and not torch.backends.mps.is_available():
         raise ReplayError("The MPS device is unavailable; no automatic fallback is allowed")
     model = transformers.Wav2Vec2ForCTC.from_pretrained(
-        str(directory), local_files_only=True, use_safetensors=True
+        str(directory), local_files_only=True, use_safetensors=True, low_cpu_mem_usage=True
     )
     model = model.to(device).eval()
 

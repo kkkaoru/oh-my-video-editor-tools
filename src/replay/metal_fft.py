@@ -29,13 +29,13 @@ def convolve(channels: Floats, taps: Floats) -> Floats:
     return np.asarray(full[half : half + len(channels)], dtype=np.float64)
 
 
-def frame_power(frames: Floats, window: Window, size: int) -> Floats:
+def frame_power(frames: Floats | npt.NDArray[np.float32], window: Window, size: int) -> Floats:
     """Power spectrum of each windowed frame: ``|rfft(frames * window, n=size)| ** 2``."""
     windowed = mx.array(np.asarray(frames, np.float32)) * mx.array(np.asarray(window, np.float32))
     return np.asarray(mx.abs(mx.fft.rfft(windowed, n=size, axis=1)) ** 2, dtype=np.float64)
 
 
-def autocorrelation(frames: Floats, window: Window, size: int) -> Floats:
+def autocorrelation(frames: Floats | npt.NDArray[np.float32], window: Window, size: int) -> Floats:
     """Each windowed frame's autocorrelation over its first ``size`` lags (``irfft`` of the
     zero-padded power spectrum at ``2 * size``)."""
     windowed = mx.array(np.asarray(frames, np.float32)) * mx.array(np.asarray(window, np.float32))

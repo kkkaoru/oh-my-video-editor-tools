@@ -127,7 +127,17 @@ def row_from(frame: int, boxes: Any, *, scale: float) -> Row:
     """One frame's row from an Ultralytics `Boxes` (or None); boxes are scaled to source pixels."""
     if boxes is None:
         return Row(frame, None, 0, 0)
-    labels, scores, corners = boxes.cls.tolist(), boxes.conf.tolist(), boxes.xyxy.tolist()
+    data = getattr(boxes, "data", None)
+    if data is not None:
+        # One read of the whole box tensor instead of three field reads: on MPS each read is a
+        # device sync, and the rows are [x1, y1, x2, y2, conf, cls] (cls and conf are the last
+        # two columns even for tracked boxes, whose id sits before them).
+        rows = data.tolist()
+        labels = [row[-1] for row in rows]
+        scores = [row[-2] for row in rows]
+        corners = [row[:4] for row in rows]
+    else:
+        labels, scores, corners = boxes.cls.tolist(), boxes.conf.tolist(), boxes.xyxy.tolist()
     faces = [
         (float(score), [float(value) * scale for value in corner])
         for label, score, corner in zip(labels, scores, corners, strict=True)

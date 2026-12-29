@@ -492,14 +492,21 @@ def unchanged_since_render(root: Path, parts: list[dict[str, object]]) -> None:
             raise ReplayError(f"{part['name']}: its .moti changed after the caption render")
 
 
+# Independent native readers of the parts' .moti files run side by side; the order is kept.
+INSPECT_WORKERS = 4
+
+
 def inspected(parts: list[dict[str, object]], binary: Path, run: Run) -> list[dict[str, object]]:
-    documents = []
-    for part in parts:
+    def inspect_part(part: dict[str, object]) -> dict[str, object]:
         document = record(json.loads(run([str(binary), "--inspect", str(part["moti"])])))
         if document["frames"] != part["frames"]:
             raise ReplayError(f"{part['name']}: its .moti is not the part's length")
-        documents.append(document)
-    return documents
+        return document
+
+    if len(parts) <= 1:
+        return [inspect_part(part) for part in parts]
+    with ThreadPoolExecutor(max_workers=min(INSPECT_WORKERS, len(parts))) as pool:
+        return list(pool.map(inspect_part, parts))
 
 
 def burned_layers(work: Path, root: Path, parts: list[dict[str, object]], rate: int) -> bool:

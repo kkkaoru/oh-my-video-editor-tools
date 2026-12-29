@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 from replay import metal_fft
 
@@ -93,7 +94,7 @@ def _pcm(ffmpeg: str, movie: Path) -> np.ndarray:
         return np.zeros(0, dtype=np.float32)
     if completed.returncode != 0 or not completed.stdout:
         return np.zeros(0, dtype=np.float32)
-    return np.frombuffer(completed.stdout, dtype="<f4").astype(np.float64)
+    return np.frombuffer(completed.stdout, dtype="<f4")
 
 
 def _band_edges() -> np.ndarray:
@@ -121,21 +122,26 @@ def measure(samples: np.ndarray, duration: float) -> Spectrum:
     # same way, so a full-scale sine reads about 0 dB in both.
     offset = 20 * math.log10(SIZE / 4)
     window = np.hanning(SIZE).astype(np.float32)
-    offsets = np.arange(SIZE)
     edges = _band_edges()
+    lower = edges[:-1]
+    same = edges[1:] == lower
+    stop = int(edges[-1])
+    starts = np.unique(lower[lower < stop])
+    mapping = np.searchsorted(starts, lower)
     levels = np.full((columns, BANDS), FLOOR_DB, dtype=np.float32)
+    windows = sliding_window_view(samples, SIZE)
     for first in range(0, columns, BLOCK_COLUMNS):
         last = min(first + BLOCK_COLUMNS, columns)
-        starts = np.arange(first, last, dtype=np.int64) * hop
-        frames = samples[starts[:, None] + offsets[None, :]].astype(np.float32)
+        frames = windows[first * hop : last * hop : hop].astype(np.float32)
         power = metal_fft.frame_power(frames, window, SIZE)
-        for band in range(BANDS):
-            lower = int(edges[band])
-            upper = max(lower + 1, int(edges[band + 1]))
-            peak = np.max(power[:, lower : min(upper, power.shape[1])], axis=1)
-            with np.errstate(divide="ignore"):
-                decibels = 10 * np.log10(np.maximum(peak, 1e-30)) - offset
-            levels[first:last, band] = np.clip(decibels, FLOOR_DB, 0.0)
+        # One reduceat per block gives every non-degenerate band's maximum; bands whose next
+        # edge repeats theirs cover one bin, the column at their lower edge (exact).
+        peaks = np.empty((power.shape[0], BANDS))
+        peaks[:, ~same] = np.maximum.reduceat(power[:, :stop], starts, axis=1)[:, mapping[~same]]
+        peaks[:, same] = power[:, lower[same]]
+        with np.errstate(divide="ignore"):
+            decibels = 10 * np.log10(np.maximum(peaks, 1e-30)) - offset
+        levels[first:last] = np.clip(decibels, FLOOR_DB, 0.0)
     return Spectrum(np.rint(levels).astype(np.int8), duration)
 
 

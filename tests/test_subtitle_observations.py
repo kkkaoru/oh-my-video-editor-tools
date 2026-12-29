@@ -86,6 +86,26 @@ def test_collect_resume_and_cli(
     )
 
 
+def test_batches_are_collected_together_and_validated_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, plan, output = tmp_path / "source.mp4", tmp_path / "times.json", tmp_path / "evidence"
+    source.write_bytes(b"synthetic source")
+    plan.write_text(json.dumps([i * 0.25 for i in range(20)]), encoding="utf-8")
+    run = Mock(side_effect=fake_ocr)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert observations.collect_observations(source, plan, output) == 20
+    assert run.call_count == 3  # 8 + 8 + 4 frames
+    receipt = json.loads((output / "complete.json").read_text(encoding="utf-8"))
+    assert sorted(receipt["results"]) == [
+        "0000.result.json",
+        "0001.result.json",
+        "0002.result.json",
+    ]
+    assert observations.collect_observations(source, plan, output) == 20
+    assert run.call_count == 3
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_head_collection_binds_its_mode_and_reuses_batches(
     collection: tuple[Path, Path, Path, Mock],
@@ -190,11 +210,11 @@ def test_command_failure_preserved_and_can_resume(
     run.return_value = subprocess.CompletedProcess([], 1)
     with pytest.raises(ValueError, match="attempt evidence retained"):
         observations.collect_observations(source, plan, output)
-    assert len(list(output.glob("attempt-*"))) == 1
+    assert len(list(output.glob("attempt-*"))) == 2  # both batches ran side by side
     assert not (output / "0000.result.json").exists()
     run.side_effect = fake_ocr
     assert observations.collect_observations(source, plan, output) == 9
-    assert len(list(output.glob("attempt-*"))) == 3
+    assert len(list(output.glob("attempt-*"))) == 4
 
 
 def test_empty_response_not_published(collection: tuple[Path, Path, Path, Mock]) -> None:
@@ -241,7 +261,7 @@ def test_native_failure_never_falls_back(collection: tuple[Path, Path, Path, Moc
     run.return_value = subprocess.CompletedProcess([], 1)
     with pytest.raises(ValueError, match="attempt evidence retained"):
         observations.collect_observations(source, plan, output, native_executable=native)
-    assert run.call_count == 1
+    assert run.call_count == 2
     assert not (output / "complete.json").exists()
     assert not (output / "0000.result.json").exists()
 

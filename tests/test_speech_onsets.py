@@ -373,7 +373,8 @@ def test_the_model_emits_frame_log_probabilities_from_local_files(
     assert values.shape == (2, 3)
     assert values[0, 0] == pytest.approx(math.log(1 / 3))
     assert loaded == {"path": str(tmp_path),
-                      "options": {"local_files_only": True, "use_safetensors": True}}  # fmt: skip
+                      "options": {"local_files_only": True, "use_safetensors": True,
+                                  "low_cpu_mem_usage": True}}  # fmt: skip
 
 
 def test_an_unavailable_mps_device_is_refused(

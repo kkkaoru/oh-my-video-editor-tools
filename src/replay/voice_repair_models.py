@@ -63,7 +63,9 @@ def load_embedding(directory: Path) -> Embedding:
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
     signal = importlib.import_module("scipy.signal")
-    model = transformers.WavLMForXVector.from_pretrained(str(directory), local_files_only=True)
+    model = transformers.WavLMForXVector.from_pretrained(
+        str(directory), local_files_only=True, low_cpu_mem_usage=True
+    )
     model = model.to(DEVICE).eval()
 
     def embedding(samples: Samples, rate: int) -> npt.NDArray[np.float64]:

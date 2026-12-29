@@ -41,7 +41,7 @@ def resample_poly(values: npt.NDArray[np.float32], up: int, down: int) -> npt.ND
 def fake_libraries(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     seen: dict[str, object] = {}
 
-    def xvector(path: str, local_files_only: bool) -> object:
+    def xvector(path: str, local_files_only: bool, **_options: object) -> object:
         seen["speaker"] = (Path(path).name, local_files_only)
 
         def embed(audio: FakeTensor) -> object:
