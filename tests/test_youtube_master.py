@@ -141,6 +141,22 @@ def test_a_movie_without_one_video_stream_or_psnr_is_refused(
         master.sampled_psnr(sound, sound, FFMPEG)
 
 
+def test_sampled_psnr_matches_frames_across_different_timebases(tmp_path: Path) -> None:
+    delivery = movie(tmp_path / "delivery.mp4", seconds=2)
+    encode = tmp_path / "encode.mov"
+    subprocess.run(
+        [FFMPEG, "-v", "error", "-i", str(delivery), "-c:v", "libx264", "-crf", "10",
+         "-video_track_timescale", "600", "-c:a", "copy", str(encode)],
+        check=True,
+    )
+    subprocess.run(
+        [FFMPEG, "-v", "error", "-i", str(delivery), "-c", "copy",
+         "-video_track_timescale", "15360", str(delivery.with_name("delivery-15360.mp4"))],
+        check=True,
+    )
+    assert master.sampled_psnr(delivery.with_name("delivery-15360.mp4"), encode, FFMPEG) >= 35
+
+
 def test_a_pipeline_delivery_is_published_again_and_must_pass_its_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

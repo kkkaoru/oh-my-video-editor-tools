@@ -95,7 +95,9 @@ def probe(movie: Path, ffprobe: str) -> Probe:
 
 def sampled_psnr(delivery: Path, encode: Path, ffmpeg: str) -> float:
     """The mean PSNR of every SAMPLE_FRAMES-th frame, matched by frame index."""
-    pick = f"select='not(mod(n\\,{SAMPLE_FRAMES}))',setpts=N"
+    # Both inputs must share one timebase after setpts; otherwise ffmpeg framesync pairs
+    # the sampled frames by their original timebases (Compressor 1/15360 vs Swift 1/600).
+    pick = f"select='not(mod(n\\,{SAMPLE_FRAMES}))',settb=1/30,setpts=N"
     result = subprocess.run(
         [ffmpeg, "-v", "info", "-nostdin", "-i", str(encode), "-i", str(delivery),
          "-filter_complex", f"[0:v]{pick}[a];[1:v]{pick}[b];[a][b]psnr", "-f", "null", "-"],
