@@ -62,7 +62,8 @@ struct ExportJoinTests {
             })
         #expect(pieces.map(\.movie) == [open, open, other])
         #expect(pieces.map(\.transition) == [nil, .fade, .fade])
-        #expect(pieces.map(\.seconds) == [5, 2, 6])
+        // Each fade adds its animation section before/after the original ranges.
+        #expect(pieces.map(\.seconds) == [5.5, 3.0, 6.5])
         // An empty group adds nothing, and a link that is gone is skipped, not guessed.
         let sparse = [
             group("1", []),
@@ -133,6 +134,29 @@ struct ExportJoinTests {
         #expect(arguments.last == "/w/out.mp4")
         #expect(ExportJoin.crossfade(.cut) == nil)
         #expect(ExportJoin.crossfade(.jingle) == "fade")
+    }
+
+    @Test func aTransitionUsesExtraSourceAndMutesItsAnimationSection() {
+        let pieces = [
+            group("1", [(0, 2)]),
+            group("2", [(5, 7)], transition: .fade, fade: 0.5),
+        ]
+        let joined = ExportJoin.pieces(groups: pieces, movie: open)
+        #expect(joined[0].ranges.last?.end == 2.5)
+        #expect(joined[1].ranges.first?.start == 4.5)
+        #expect(joined[0].paddedTail)
+        let files = joined.indices.map { URL(fileURLWithPath: "/w/piece-\($0).mp4") }
+        let arguments = ExportJoin.arguments(
+            pieces: joined, rendered: files, durations: joined.map(\.seconds),
+            canvas: (1920, 1080), rate: 30, jingle: nil,
+            output: URL(fileURLWithPath: "/w/out.mp4"))
+        let filters = arguments[arguments.firstIndex(of: "-filter_complex")! + 1]
+        // The transition sits in the extra 0.5 s between the original ranges: the outgoing tail
+        // is muted, the incoming head is trimmed, and the crossfade starts at 2 s.
+        #expect(filters.contains("[a0]volume=volume=0:enable='gte(t,2.000)'[at0]"))
+        #expect(filters.contains("[a1]atrim=start=0.500,asetpts=PTS-STARTPTS[at1]"))
+        #expect(filters.contains("xfade=transition=fade:duration=0.500:offset=2.000"))
+        #expect(ExportJoin.bedStarts(joined) == [0, 2.0])
     }
 
     @Test func aJingleIsMixedUnderItsOwnBoundaryOnly() throws {

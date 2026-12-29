@@ -537,6 +537,41 @@ struct CropWaveformView: View {
         span < 60 ? PlaybackClock.label(seconds) : PlaybackClock.shortLabel(seconds)
     }
 
+    /// The source sections a switching animation affects in the export: the incoming range's
+    /// opening fade and, when the previous item is a range of this movie, its closing fade.
+    private func animationSections(
+        for range: ExportRange
+    ) -> [(start: Double, end: Double, transition: GroupTransition, incoming: Bool)] {
+        guard let group = model.groups.indices.contains(model.selectedGroupIndex)
+                ? model.groups[model.selectedGroupIndex] : nil,
+            let itemIndex = model.items.firstIndex(where: { $0.range?.id == range.id }),
+            itemIndex > 0
+        else { return [] }
+        let transition = range.transition(group: group.transition)
+        guard transition.fades else { return [] }
+        let previous = model.items[itemIndex - 1].range
+        let seconds = min(
+            max(range.fadeSeconds(group: group.fadeSeconds), 0.1),
+            min(range.duration, previous?.duration ?? range.duration))
+        guard seconds > 0 else { return [] }
+        // A transition's animation section is extra source before this range and after the
+        // previous range, so neither original range's sound is affected (user, 2026-12-29).
+        if let previous, range.start >= seconds {
+            return [
+                (range.start - seconds, range.start, transition, true),
+                (previous.end, previous.end + seconds, transition, false),
+            ]
+        }
+        var result: [(start: Double, end: Double, transition: GroupTransition, incoming: Bool)] = [
+            (range.start, min(range.end, range.start + seconds), transition, true)
+        ]
+        if let previous, previous.duration > 0 {
+            result.append(
+                (max(previous.start, previous.end - seconds), previous.end, transition, false))
+        }
+        return result
+    }
+
     @ViewBuilder
     private func rangeOverlay(_ range: ExportRange, width: CGFloat, height: CGFloat) -> some View {
         if duration > 0 {
@@ -552,6 +587,27 @@ struct CropWaveformView: View {
                         .fill(Color.accentColor.opacity(0.25))
                         .frame(width: barWidth, height: height)
                         .offset(x: x0)
+                    // The switching animation uses extra source just before this range and just
+                    // after the previous range; show both sections on the waveform.
+                    ForEach(Array(animationSections(for: range).enumerated()), id: \.offset) {
+                        _, animation in
+                        let a0 = max(0, xForFraction(animation.start / duration, width: width))
+                        let a1 = min(width, xForFraction(animation.end / duration, width: width))
+                        if a1 > a0 {
+                            Rectangle()
+                                .fill(Color.orange.opacity(animation.incoming ? 0.32 : 0.20))
+                                .overlay(
+                                    Rectangle().stroke(
+                                        Color.orange.opacity(animation.incoming ? 0.95 : 0.65),
+                                        lineWidth: 1))
+                                .frame(width: max(1, a1 - a0), height: height)
+                                .offset(x: a0)
+                                .help(
+                                    "切り替えアニメーション: \(animation.transition.label)"
+                                        + " \(String(format: "%.2f", animation.end - animation.start))秒"
+                                        + (animation.incoming ? "（入り）" : "（抜け）"))
+                        }
+                    }
                     // Start trim handle
                     if f0 >= model.waveformWindowStart && f0 <= visEnd {
                         Rectangle()

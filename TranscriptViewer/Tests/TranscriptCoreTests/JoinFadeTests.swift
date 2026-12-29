@@ -45,6 +45,23 @@ struct JoinFadeTests {
                 .throughBlack == true)
     }
 
+    @Test func anAnimationAdjustedPieceKeepsItsOriginalRangeInPlayback() {
+        let adjusted = [
+            ExportJoin.Piece(
+                movie: URL(fileURLWithPath: "/movies/a.mp4"),
+                ranges: [ExportRange(start: 0, end: 2.5)], transition: nil, fadeSeconds: 0.5),
+            ExportJoin.Piece(
+                movie: URL(fileURLWithPath: "/movies/b.mp4"),
+                ranges: [ExportRange(start: 4.5, end: 7)], transition: .fade, fadeSeconds: 0.5),
+        ]
+        let shown = PlaybackSession.fade(seconds: 2.2, pieces: adjusted, index: 0)
+        #expect(abs((shown?.progress ?? 0) - 0.4) < 0.001)
+        #expect(shown?.start == 4.5)
+        let ranges = PlaybackSession.joinRanges(adjusted[1], index: 1, pieces: adjusted)
+        #expect(ranges.skip == 0.5)
+        #expect(ranges.ranges.first?.start == 5)
+    }
+
     /// A piece shorter than the fade length cannot crossfade for longer than it plays: playback
     /// shortens it exactly as the export does.
     @Test func aShortPieceShortensTheFadeLikeTheExport() {

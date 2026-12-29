@@ -6,9 +6,15 @@ import TranscriptCore
 /// between two groups of one movie, fade into another movie's group and bring in a jingle
 /// between the next pair.
 enum ExportJoin {
+    /// The joined movie's clock: each piece's start second and its own length.
+    struct Timeline: Equatable {
+        let starts: [Double]
+        let durations: [Double]
+    }
+
     struct Piece: Equatable {
         let movie: URL
-        let ranges: [ExportRange]
+        var ranges: [ExportRange]
         /// How this piece meets the piece before it; nil for the first piece.
         let transition: GroupTransition?
         let fadeSeconds: Double
@@ -29,6 +35,10 @@ enum ExportJoin {
         var linked: Bool = false
         /// The effect this piece draws (rendered during join from the previous rendered frame).
         var effect: ClipEffect? = nil
+        /// Whether there is source after this piece's last range to carry a transition tail.
+        var canExtendTail: Bool = true
+        /// The transition tail was prepended/appended as extra source, so its audio is muted.
+        var paddedTail: Bool = false
 
         var seconds: Double { ranges.reduce(0) { $0 + $1.duration } }
     }
@@ -64,7 +74,7 @@ enum ExportJoin {
             _ pieceMovie: URL, _ ranges: [ExportRange], _ transition: GroupTransition?,
             _ fade: Double, _ anchor: ImageAnchor, _ bgm: GroupBGM, _ bgmFade: Double,
             _ sounds: [GroupSound], cropZoom: Double = 1.0, verticalCropEnabled: Bool = true,
-            linked: Bool = false
+            linked: Bool = false, canExtendTail: Bool = true
         ) {
             guard !ranges.isEmpty else { return }
             let covered = sounds.filter { sound in
@@ -76,7 +86,7 @@ enum ExportJoin {
                     transition: result.isEmpty ? nil : transition, fadeSeconds: fade,
                     imageAnchor: anchor, bgm: bgm, bgmFade: bgmFade, sounds: covered,
                     cropZoom: cropZoom, verticalCropEnabled: verticalCropEnabled,
-                    linked: linked))
+                    linked: linked, canExtendTail: canExtendTail))
         }
         for group in groups {
             for item in group.items {
@@ -106,16 +116,41 @@ enum ExportJoin {
                     add(
                         inserted.url, [ExportRange(start: 0, end: inserted.duration)],
                         group.transition, group.fadeSeconds, group.imageAnchor, group.bgm,
-                        group.bgmFadeSeconds, [])
+                        group.bgmFadeSeconds, [], canExtendTail: false)
                 case .effect(let effect):
                     guard let clip = effectClip(effect), clip.seconds > 0 else { continue }
                     add(
                         clip.url, [ExportRange(start: 0, end: clip.seconds)],
                         group.transition, group.fadeSeconds, group.imageAnchor, group.bgm,
-                        group.bgmFadeSeconds, [], verticalCropEnabled: false)
+                        group.bgmFadeSeconds, [], verticalCropEnabled: false,
+                        canExtendTail: false)
                     if !result.isEmpty { result[result.count - 1].effect = effect }
                 }
             }
+        }
+        return animationAdjusted(result)
+    }
+
+    /// Puts a transition's animation section on extra source footage: the outgoing piece gains
+    /// a tail after its last range and the incoming piece gains a head before its first range,
+    /// so the original ranges keep their sound while the animation section itself is silent.
+    static func animationAdjusted(_ pieces: [Piece]) -> [Piece] {
+        guard pieces.count > 1 else { return pieces }
+        let durations = pieces.map(\.seconds)
+        var result = pieces
+        for index in 1..<pieces.count {
+            guard crossfade(pieces[index].transition ?? .cut) != nil else { continue }
+            let fade = fade(index, pieces: pieces, durations: durations)
+            guard fade > 0,
+                let first = result[index].ranges.first,
+                first.start >= fade,
+                result[index - 1].canExtendTail,
+                let last = result[index - 1].ranges.last
+            else { continue }
+            result[index].ranges[0].start = first.start - fade
+            let previous = result[index - 1].ranges.count - 1
+            result[index - 1].ranges[previous].end = last.end + fade
+            result[index - 1].paddedTail = true
         }
         return result
     }
@@ -189,8 +224,41 @@ enum ExportJoin {
                     + ",setsar=1,fps=\(rate),settb=1/\(rate),format=yuv420p[v\(index)]")
             filters.append("[\(index):a]aresample=48000,asetpts=PTS-STARTPTS[a\(index)]")
         }
+        // A crossfade's animation section takes the outgoing tail and incoming head as extra
+        // source: the outgoing tail is muted and the incoming head is trimmed, so the transition
+        // itself is silent and both original ranges keep their sound.
+        var audioLabels: [String] = []
+        for index in rendered.indices {
+            let piece = pieces[index]
+            let head =
+                index > 0 && crossfade(piece.transition ?? .cut) != nil
+                ? min(
+                    fade(index, pieces: pieces, durations: durations),
+                    max(0, durations[index] - 0.001)) : 0
+            let next = index + 1
+            let tail =
+                piece.paddedTail && pieces.indices.contains(next)
+                    && crossfade(pieces[next].transition ?? .cut) != nil
+                ? fade(next, pieces: pieces, durations: durations) : 0
+            if head > 0 || tail > 0 {
+                var chain = "[a\(index)]"
+                if head > 0 {
+                    chain += "atrim=start=\(number(head)),asetpts=PTS-STARTPTS"
+                }
+                if tail > 0 {
+                    let remaining = max(0, durations[index] - head)
+                    let muteFrom = max(0, remaining - tail)
+                    if head > 0 { chain += "," }
+                    chain += "volume=volume=0:enable='gte(t,\(number(muteFrom)))'"
+                }
+                filters.append(chain + "[at\(index)]")
+                audioLabels.append("at\(index)")
+            } else {
+                audioLabels.append("a\(index)")
+            }
+        }
         var video = "v0"
-        var audio = "a0"
+        var audio = audioLabels[0]
         let begins = Self.starts(pieces: pieces, durations: durations)
         var jingles = 0
         for index in rendered.indices.dropFirst() {
@@ -204,14 +272,8 @@ enum ExportJoin {
                     "[\(video)][v\(index)]xfade=transition=\(name)"
                         + ":duration=\(number(fade)):offset=\(number(offset))"
                         + ",settb=1/\(rate)[vx\(index)]")
-                // The picture crossfades; the sound does not fade the section being left, because
-                // that took the last word of it with it (user, 2026-12-03). The outgoing section
-                // keeps its level to its last sample and the next one's sound starts where its
-                // picture is fully in, so the joined sound is still `fade` shorter.
-                let trimmed = min(fade, max(0, durations[index] - 0.001))
                 filters.append(
-                    "[a\(index)]atrim=start=\(number(trimmed)),asetpts=PTS-STARTPTS[at\(index)]")
-                filters.append("[\(audio)][at\(index)]concat=n=2:v=0:a=1[ax\(index)]")
+                    "[\(audio)][\(audioLabels[index])]concat=n=2:v=0:a=1[ax\(index)]")
                 video = "vx\(index)"
                 audio = "ax\(index)"
                 if piece.transition == .jingle, jingle != nil {
@@ -226,7 +288,7 @@ enum ExportJoin {
                 }
             } else {
                 filters.append(
-                    "[\(video)][\(audio)][v\(index)][a\(index)]concat=n=2:v=1:a=1"
+                    "[\(video)][\(audio)][v\(index)][\(audioLabels[index])]concat=n=2:v=1:a=1"
                         + "[vxt\(index)][ax\(index)]")
                 filters.append("[vxt\(index)]settb=1/\(rate)[vx\(index)]")
                 video = "vx\(index)"

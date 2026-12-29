@@ -45,8 +45,20 @@ final class JoinFadeView: NSView {
             return
         }
         alphaValue = 1
-        incoming.opacity = fade.throughBlack ? 0 : Float(fade.progress)
-        black.alphaValue = fade.throughBlack ? 1 - abs(2 * fade.progress - 1) : 0
+        if fade.throughBlack {
+            // ffmpeg's fadeblack dips the outgoing picture to black in the first half and then
+            // brings the incoming picture out of black in the second, matching the export.
+            if fade.progress < 0.5 {
+                incoming.opacity = 0
+                black.alphaValue = CGFloat(fade.progress * 2)
+            } else {
+                incoming.opacity = 1
+                black.alphaValue = CGFloat((1 - fade.progress) * 2)
+            }
+        } else {
+            incoming.opacity = Float(fade.progress)
+            black.alphaValue = 0
+        }
     }
 }
 

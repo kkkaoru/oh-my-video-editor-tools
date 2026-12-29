@@ -156,6 +156,9 @@ final class PlaybackSession {
     /// The incoming piece's own picture, muted and running under the outgoing one during a fade.
     let fadePlayer = AVPlayer()
     private var fadeKey: String?
+    /// The jingle a jingle transition mixes under its boundary, like the exported join.
+    private let jinglePlayer = AVPlayer()
+    private var jingleKey: String?
     let narrativeSummary: NarrativeSummaryModel
     let videoBGM: VideoBGMModel
     let clips: ClipsModel
@@ -1439,7 +1442,7 @@ final class PlaybackSession {
         seekCore(to: seconds)
     }
 
-    private func seekCore(to seconds: Double) {
+    private func seekCore(to seconds: Double, keepSequence: Bool = false) {
         let clamped = min(max(0, seconds), sliderUpperBound)
         // A seek the user asked for is not a stale report.
         staleAfterJump = 0
@@ -1448,8 +1451,9 @@ final class PlaybackSession {
         exactSeek(to: clamped)
         player.play()
         player.rate = transportRate
-        // A plain seek is not a clip sequence: the BGM follows the movie's time again.
-        videoBGM.endSequence()
+        // A plain seek is not a clip sequence: the BGM follows the movie's time again. A join's
+        // next piece keeps the order's one BGM running instead (user, 2026-12-27).
+        if !keepSequence { videoBGM.endSequence() }
         updateCue(at: clamped)
         recordPosition(at: clamped)
     }
@@ -1486,6 +1490,7 @@ final class PlaybackSession {
             player.pause()
             endJoin(restoreSelected: false)
         }
+        stopJingle()
         joinRestartsBGM = restartBGM
         joinRepeatsEffect = repeatEffect
         playingEffectID = nil
@@ -1554,6 +1559,7 @@ final class PlaybackSession {
         pendingJoinPlay = false
         player.actionAtItemEnd = .pause
         clearFade()
+        stopJingle()
         videoBGM.endSequence()
         videoBGM.pausePlayback()
         // The panels stay on the selected movie, and so must the player: left on the last piece's
@@ -1586,15 +1592,18 @@ final class PlaybackSession {
         }
         let piece = joinPieces[joinIndex]
         playingEffectID = nil
-        let ranges = piece.ranges.map { ClipRange(start: $0.start, end: $0.end) }
+        // The export's crossfade consumes the incoming piece's opening fade seconds (video and
+        // audio), so playback starts at the trimmed ranges and keeps the same order clock.
+        let transition = Self.joinRanges(piece, index: joinIndex, pieces: joinPieces)
+        let ranges = transition.ranges
         guard let first = ranges.first else {
             joinIndex += 1
             startJoinPiece()
             return
         }
         let clip = ClipPoint(
-            id: "join", kind: "join", duration: piece.seconds, ranges: ranges, title: "連結",
-            summary: "")
+            id: "join", kind: "join", duration: max(0, piece.seconds - transition.skip),
+            ranges: ranges, title: "連結", summary: "")
         // The transition ended with the piece before this one: the piece now plays on its own.
         clearFade()
         joinPlaying = (piece.movie, ranges, joinIndex)
@@ -1607,7 +1616,9 @@ final class PlaybackSession {
             if ProcessInfo.processInfo.environment["TV_JOIN_SELECT"] != nil {
                 selectedVideoID = video.id
             }
-            // Opens the other movie and seeks to the piece's first range.
+            // Opens the other movie and seeks to the piece's first range. Replacing the item
+            // pauses the player for a tick; the order's BGM must keep playing through it.
+            videoBGM.holdThroughSwitch()
             if ProcessInfo.processInfo.environment["TV_JOIN_BREAK"] == nil {
                 openSelection(startingAt: first.start, playing: video)
             }
@@ -1630,7 +1641,8 @@ final class PlaybackSession {
             player.actionAtItemEnd = joinRepeatsEffect ? .none : .pause
             player.isMuted = false
             clips.stop()
-            seekCore(to: first.start)
+            videoBGM.holdThroughSwitch()
+            seekCore(to: first.start, keepSequence: true)
             joinCursor = ClipCursor(
                 clip: clip, repeatMode: joinRepeatsEffect ? .range : .next)
             syncJoinMarshmallow()
@@ -1645,7 +1657,8 @@ final class PlaybackSession {
             return
         }
         clips.stop()
-        seekCore(to: first.start)
+        videoBGM.holdThroughSwitch()
+        seekCore(to: first.start, keepSequence: true)
         joinCursor = ClipCursor(clip: clip)
         syncJoinMarshmallow()
         player.play()
@@ -1698,6 +1711,34 @@ final class PlaybackSession {
     /// transition that piece asks for; `nil` for a cut, and outside the transition's frames.
     /// The written movie's crossfade is the same length, from the same two pieces
     /// (user, 2026-11-23).
+    /// The ranges a join piece plays after the export's crossfade consumes its opening fade.
+    nonisolated static func joinRanges(
+        _ piece: ExportJoin.Piece, index: Int, pieces: [ExportJoin.Piece]
+    ) -> (ranges: [ClipRange], skip: Double) {
+        let skip =
+            index > 0 && ExportJoin.crossfade(piece.transition ?? .cut) != nil
+            ? ExportJoin.fade(index, pieces: pieces, durations: pieces.map(\.seconds)) : 0
+        return (trimmedRanges(piece.ranges, skipping: skip), skip)
+    }
+
+    /// Removes the given seconds from the start of a piece's ranges, as the export crossfade does.
+    nonisolated static func trimmedRanges(
+        _ ranges: [ExportRange], skipping seconds: Double
+    ) -> [ClipRange] {
+        var remaining = max(0, seconds)
+        var result: [ClipRange] = []
+        for range in ranges {
+            let length = range.duration
+            if remaining >= length {
+                remaining -= length
+                continue
+            }
+            result.append(ClipRange(start: range.start + remaining, end: range.end))
+            remaining = 0
+        }
+        return result
+    }
+
     nonisolated static func fade(
         seconds: Double, pieces: [ExportJoin.Piece], index: Int
     ) -> JoinFade? {
@@ -1731,6 +1772,32 @@ final class PlaybackSession {
             to: CMTime(seconds: fade.start, preferredTimescale: 600), toleranceBefore: .zero,
             toleranceAfter: .zero)
         fadePlayer.play()
+        startJingle(for: fade)
+    }
+
+    /// Starts the jingle at the boundary's start, matching the jingle audio mixed by export.
+    private func startJingle(for fade: JoinFade) {
+        guard joinPieces.indices.contains(joinIndex + 1),
+            joinPieces[joinIndex + 1].transition == .jingle,
+            let jingle = JingleLibrary.firstMovieURL()
+        else { return }
+        let key =
+            "\(jingle.path(percentEncoded: false))#\(fade.movie.path(percentEncoded: false))"
+            + "#\(fade.start)"
+        guard jingleKey != key else { return }
+        jingleKey = key
+        jinglePlayer.pause()
+        jinglePlayer.replaceCurrentItem(with: AVPlayerItem(url: jingle))
+        jinglePlayer.seek(
+            to: CMTime(seconds: max(0, fade.progress * fade.seconds), preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero)
+        jinglePlayer.play()
+    }
+
+    private func stopJingle() {
+        jinglePlayer.pause()
+        jinglePlayer.replaceCurrentItem(with: nil)
+        jingleKey = nil
     }
 
     private func clearFade() {
@@ -1798,10 +1865,10 @@ final class PlaybackSession {
         }
         currentSeconds = seconds
         displaySeconds = seconds
-        videoBGM.segmentGain = bgmFactor(at: seconds)
-        videoBGM.update(at: seconds)
         let speakerOff = speakerMuted(at: seconds)
-        if player.isMuted != speakerOff { player.isMuted = speakerOff }
+        videoBGM.segmentGain = bgmFactor(at: seconds)
+        videoBGM.speakerMuted = speakerOff
+        videoBGM.update(at: seconds)
         let captionsOn = sectionShowsCaptions(at: seconds)
         if captions.sectionShowsCaptions != captionsOn {
             captions.sectionShowsCaptions = captionsOn
@@ -1818,6 +1885,10 @@ final class PlaybackSession {
             case .keep, .leave: break
             }
         }
+        // The switching animation section is silent in playback too: the outgoing tail's sound
+        // is muted while the transition runs, and the incoming piece starts after its own head.
+        let muted = speakerOff || joinFade != nil
+        if player.isMuted != muted { player.isMuted = muted }
         // A cue that has not changed must not be reassigned: the whole transcript list re-reads
         // the selection, and doing that 10 times a second is what made playback crawl (user,
         // 2026-12-02).

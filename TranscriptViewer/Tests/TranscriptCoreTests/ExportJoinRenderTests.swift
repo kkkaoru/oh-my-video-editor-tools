@@ -217,6 +217,37 @@ struct ExportJoinRenderTests {
         #expect(incoming < tail - 15, "incoming \(incoming) dB vs tail \(tail) dB")
     }
 
+    /// A transition's animation section is silent and leaves both original ranges' sound intact.
+    @Test(.timeLimit(.minutes(2)))
+    func aTransitionUsesExtraSourceAndSilencesItsAnimationSection() async throws {
+        let folder = try transcriptTestWorkRoot().appending(path: "join-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: folder) } }
+        let first = folder.appending(path: "first.mp4")
+        let second = folder.appending(path: "second.mp4")
+        try await writeMovie(first, seconds: 4, hertz: 440)
+        try await writeMovie(second, seconds: 4, hertz: 1200)
+        let group = ExportGroup(
+            name: "1",
+            items: [
+                .range(ExportRange(start: 0, end: 2)),
+                .range(ExportRange(start: 1, end: 3, transition: .fade, fadeSeconds: 0.5)),
+            ])
+        let pieces = ExportJoin.pieces(groups: [group], movie: first)
+        let output = folder.appending(path: "joined.mp4")
+        let job = ExportJob(
+            movie: first, plan: nil, ranges: [], fill: nil, shadow: nil, speakerFills: [:],
+            nameplate: nil, allowBurned: false, output: output)
+        try await ExportModel.join(
+            pieces, job: job, output: output, jingle: nil, progress: { _, _ in }, finish: {})
+        #expect(abs(try await AVURLAsset(url: output).load(.duration).seconds - 4.5) < 0.25)
+        let firstSound = try await Self.band(output, hertz: 440, from: 1.0, seconds: 0.25)
+        let silent = try await Self.band(output, hertz: 440, from: 2.1, seconds: 0.25)
+        let secondSound = try await Self.band(output, hertz: 1200, from: 3.2, seconds: 0.25)
+        #expect(silent < firstSound - 15, "transition \(silent) dB vs first \(firstSound) dB")
+        #expect(secondSound > silent + 15, "second \(secondSound) dB vs transition \(silent) dB")
+    }
+
     /// A 320×240 movie with a steady tone, so the join has both a picture and a sound to cut.
     private func writeMovie(_ url: URL, seconds: Int, hertz: Int = 440) async throws {
         let process = Process()
