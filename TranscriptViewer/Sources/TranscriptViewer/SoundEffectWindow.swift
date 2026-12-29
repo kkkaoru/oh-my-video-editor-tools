@@ -154,10 +154,17 @@ struct SoundEffectWindowView: View {
     @State private var previewFailed = false
     @State private var needsSelection = false
     @State private var typed = ""
+    @State private var refreshedSounds: [SETrack]?
+    @State private var newURL = ""
+    @State private var isAdding = false
+    @State private var addMessage = ""
 
-    private var categories: [String] { SELibrary.categories(sounds) }
+    private var librarySounds: [SETrack] { refreshedSounds ?? sounds }
+    private var categories: [String] { SELibrary.categories(librarySounds) }
     private var matches: [SETrack] {
-        var pool = category.map { chosen in sounds.filter { $0.category == chosen } } ?? sounds
+        var pool =
+            category.map { chosen in librarySounds.filter { $0.category == chosen } }
+            ?? librarySounds
         if let seGroup { pool = pool.filter { $0.group == seGroup } }
         return Array(SELibrary.search(pool, query: query).prefix(40))
     }
@@ -177,7 +184,7 @@ struct SoundEffectWindowView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("手順: " + SEPlacement.steps.joined(separator: "、"))
             SoundEffectTimelineView(
-                model: model, sounds: sounds, duration: duration,
+                model: model, sounds: librarySounds, duration: duration,
                 place: { track, seconds in place(track, seconds) },
                 needsSelection: { needsSelection = true })
             if needsSelection {
@@ -189,6 +196,7 @@ struct SoundEffectWindowView: View {
             typedPlacement
             placedList
             Divider()
+            youtubeRegister
             libraryHeader
             libraryList
         }
@@ -267,7 +275,7 @@ struct SoundEffectWindowView: View {
                     )
                     .frame(width: 90)
                     .accessibilityLabel("\(title(sound.track))の音量")
-                    if let file = sounds.first(where: { $0.id == sound.track })?.audioURL {
+                    if let file = librarySounds.first(where: { $0.id == sound.track })?.audioURL {
                         Button("再生") { previewFailed = !SEPreview.play(file) }
                             .font(.caption)
                             .accessibilityLabel("\(title(sound.track))を再生")
@@ -300,7 +308,7 @@ struct SoundEffectWindowView: View {
             .accessibilityLabel("効果音のカテゴリ")
             Picker("SEグループ", selection: $seGroup) {
                 Text("グループ無し").tag(String?.none)
-                ForEach(SELibrary.groups(sounds), id: \.self) { name in
+                ForEach(SELibrary.groups(librarySounds), id: \.self) { name in
                     Text(name).tag(String?.some(name))
                 }
             }
@@ -310,6 +318,59 @@ struct SoundEffectWindowView: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("効果音を検索")
         }
+    }
+
+    private var youtubeRegister: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                TextField("YouTube URL（効果音として登録）", text: $newURL)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(startAdding)
+                    .accessibilityLabel("YouTube URL")
+                Button("YouTubeから登録", action: startAdding)
+                    .disabled(
+                        isAdding || SELibrary.root(near: Bundle.main.bundleURL) == nil)
+                    .accessibilityLabel("YouTubeから効果音を登録")
+            }
+            if !addMessage.isEmpty {
+                Text(addMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func startAdding() {
+        Task { await addYouTube() }
+    }
+
+    @MainActor private func addYouTube() async {
+        let url = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let root = SELibrary.root(near: Bundle.main.bundleURL), !url.isEmpty, !isAdding
+        else { return }
+        isAdding = true
+        addMessage = "登録中: \(url)"
+        let result = await Self.runCheckoutRegister(url, root)
+        isAdding = false
+        if result.status == 0 {
+            newURL = ""
+            refreshedSounds = SELibrary.load(in: root).sounds
+            addMessage = "登録しました"
+        } else {
+            addMessage = "登録できませんでした: \(result.output)"
+        }
+    }
+
+    /// Runs the checkout's locked Python, so the Viewer registers through the same module as the CLI.
+    nonisolated static func runCheckoutRegister(_ url: String, _ root: URL) async
+        -> (status: Int32, output: String)
+    {
+        guard let checkout = BGMLibraryModel.checkout else { return (-1, "checkout not found") }
+        return await BGMLibraryModel.run(
+            checkout.appending(path: ".venv/bin/python"),
+            [
+                "-B", "-m", "replay.se_library", "register-youtube", url, "--root", root.path,
+            ],
+            in: checkout,
+            environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
     }
 
     private var libraryList: some View {
@@ -384,7 +445,7 @@ struct SoundEffectWindowView: View {
     }
 
     private func play(_ id: String?) {
-        guard let file = sounds.first(where: { $0.id == id })?.audioURL else {
+        guard let file = librarySounds.first(where: { $0.id == id })?.audioURL else {
             needsSelection = true
             return
         }
@@ -402,7 +463,7 @@ struct SoundEffectWindowView: View {
     }
 
     private func title(_ id: String) -> String {
-        sounds.first { $0.id == id }?.title ?? id
+        librarySounds.first { $0.id == id }?.title ?? id
     }
 }
 

@@ -385,6 +385,9 @@ struct ExportPanel: View {
     /// Opens the sound-effects window for the open video, in front of it (user, 2026-11-30,
     /// 2026-12-01: one window per video, retargeted when another video opens).
     func openSoundWindow() {
+        if let root = SELibrary.root(near: Bundle.main.bundleURL) {
+            seSounds = SELibrary.load(in: root).sounds
+        }
         SoundEffectWindow.open(
             model: model, sounds: seSounds, duration: session.sliderUpperBound,
             movie: session.selectedVideo?.movieURL,

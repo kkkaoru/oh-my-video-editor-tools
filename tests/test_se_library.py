@@ -312,6 +312,61 @@ def test_theListCommandCanNameOneCategory(
     assert capsys.readouterr().out == ""
 
 
+def test_aYouTubeVideoIsRegisteredAsOneSoundAndKeepsGroups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = se_library.Sound(
+        "kaminnuki-1", "かみぬき 1", "かみぬき", "かみぬき", "", "kaminnuki-1.wav", "かみぬき"
+    )
+    (tmp_path / "kaminnuki-1.wav").write_bytes(b"wav")
+    se_library.write_index(tmp_path, [existing])
+    calls: list[tuple[str, str]] = []
+
+    def download(url: str, staging: Path, ffmpeg: str) -> tuple[object, Path]:
+        source = staging / ".source.webm"
+        source.write_bytes(b"audio")
+        return (
+            {"id": "OfMpUl-VXW4", "title": "効果音タイトル", "channel": "Channel"},
+            source,
+        )
+
+    def encode(
+        audio: Path, target: Path, *, title: str, artist: str, comment: str, ffmpeg: str
+    ) -> None:
+        calls.append((title, artist))
+        assert comment == "SE of https://www.youtube.com/watch?v=OfMpUl-VXW4"
+        target.write_bytes(b"encoded")
+
+    monkeypatch.setattr(se_library, "_encode_youtube_audio", encode)
+    monkeypatch.setattr(se_library.bgm_library, "decodes", lambda audio, ffmpeg: True)
+    url = "https://www.youtube.com/watch?v=OfMpUl-VXW4"
+    sound_id, state = se_library.register_youtube(url, tmp_path, download=download)
+    assert (sound_id, state) == ("youtube-OfMpUl-VXW4", "added")
+    assert calls == [("効果音タイトル", "Channel")]
+    assert (tmp_path / "youtube-OfMpUl-VXW4.m4a").read_bytes() == b"encoded"
+    index = json.loads((tmp_path / se_library.INDEX_NAME).read_text(encoding="utf-8"))
+    assert [entry["id"] for entry in index["sounds"]] == [
+        "kaminnuki-1",
+        "youtube-OfMpUl-VXW4",
+    ]
+    assert index["sounds"][0]["group"] == "かみぬき"
+    added = index["sounds"][1]
+    assert added == {
+        "id": "youtube-OfMpUl-VXW4",
+        "title": "効果音タイトル",
+        "description": "Channel",
+        "category": "YouTube",
+        "page": url,
+        "file": "youtube-OfMpUl-VXW4.m4a",
+    }
+    assert se_library.register_youtube(url, tmp_path, download=download) == (
+        sound_id,
+        "present",
+    )
+    with pytest.raises(ReplayError):
+        se_library.register_youtube("https://example.com/watch?v=OfMpUl-VXW4", tmp_path)
+
+
 def test_theModuleRunsItsCommandWhenExecuted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
