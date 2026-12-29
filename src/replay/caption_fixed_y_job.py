@@ -358,8 +358,6 @@ def line_sizes(paging: Path) -> dict[str, tuple[float, float]]:
     for response in sorted(paging.glob("metrics-*/batch-*.response.json")):
         for item in json.loads(response.read_text(encoding="utf-8"))["bounds"]:
             sizes[item["text"]] = (float(item["width"]), float(item["height"]))
-    if not sizes:
-        raise ReplayError("The paging directory holds no cached line measurements")
     store = paging.parents[2] / "measurement-store"
     reflow = paging / "reflow.json"
     if store.is_dir() and reflow.is_file():
@@ -374,6 +372,8 @@ def line_sizes(paging: Path) -> dict[str, tuple[float, float]]:
                 item = json.loads(entry.read_text(encoding="utf-8"))
                 sizes[str(item["text"])] = (float(item["width"]), float(item["height"]))
                 break
+    if not sizes:
+        raise ReplayError("The paging directory holds no cached line measurements")
     return sizes
 
 

@@ -30,6 +30,7 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -79,7 +80,7 @@ MINIMUM_FLASH_GRAPHEMES = 5
 MINIMUM_FLASH_COLLISION = 3
 SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
-REVISION_KEY, REVISION = "captionRevision", 42
+REVISION_KEY, REVISION = "captionRevision", 45
 # The user's ground truth for pages the pipeline misheard, as ``restated`` recorded it.
 RESTATEMENTS_KEY = "restatements"
 RESTATEMENT_KEYS = frozenset({"asr", "text", "startFrame"})
@@ -768,6 +769,39 @@ def without_full_stops(plan: dict[str, object]) -> dict[str, object]:
                 **({} if not dropped else {"droppedMark": dropped}),
                 **({"startFrame": kept[0][1]} if kept[0][0] != pairs[0][0] else {}),
             })  # fmt: skip
+    # An opening quote belongs with the words it opens, never alone at a page end during a
+    # pause. Move trailing opening marks to the next page.
+    opening = frozenset("「『（([｛")
+    for index in range(len(titles) - 1):
+        item = titles[index]
+        pairs = list(
+            zip(regex.findall(r"\X", str(item["text"])), rows_of(item["graphemeFrames"]), strict=True)
+        )
+        moved: list[tuple[str, object]] = []
+        while pairs and (pairs[-1][0] in opening or not pairs[-1][0].strip()):
+            moved.insert(0, pairs.pop())
+        if not moved or not pairs:
+            continue
+        following = titles[index + 1]
+        next_pairs = list(
+            zip(
+                regex.findall(r"\X", str(following["text"])),
+                rows_of(following["graphemeFrames"]),
+                strict=True,
+            )
+        )
+        start_next = int(str(following["startFrame"]))
+        titles[index] = {
+            **item,
+            "text": "".join(cluster for cluster, _ in pairs),
+            "graphemeFrames": [at for _, at in pairs],
+        }
+        titles[index + 1] = {
+            **following,
+            "text": "".join(cluster for cluster, _ in moved) + str(following["text"]),
+            "graphemeFrames": [start_next] * len(moved)
+            + [int(str(at)) for _, at in next_pairs],
+        }
     return validate({**plan, "titles": titles})
 
 
@@ -1318,7 +1352,8 @@ def started_with_first_grapheme(plan: dict[str, object]) -> dict[str, object]:
 
 
 # Bracket marks frame the words they enclose rather than being said themselves, so they appear
-# on the onset of the grapheme before them instead of getting a frame of their own (user, 2026-12-20).
+# on the onset of the grapheme before them instead of getting a frame of their own
+# (user, 2026-12-20).
 BRACKETS = frozenset("()（）[]［］{}｛｝「」『』【】〔〕〈〉《》")
 
 
@@ -1446,7 +1481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from replay import caption_revision  # noqa: PLC0415 - caption_revision imports this module
 
         movie = args.movie or args.plan.parent / str(validate(plan)["movie"])
-        silences = caption_revision.silent_spans("ffmpeg", movie) if movie.is_file() else []
+        silences = (
+            caption_revision.silent_spans("ffmpeg", movie, caption_revision.VOICE_NOISE)
+            if movie.is_file()
+            else []
+        )
         held = held_pages(plan, silences) if movie.is_file() else []
         rate = integer(plan["rate"], "rate")
         silence = (
@@ -1457,6 +1496,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "detail": detail,
                 }
                 for frame, _, detail in caption_revision.silence_findings(plan, silences)
+            ]
+            if movie.is_file()
+            else []
+        )
+        end_silences = (
+            caption_revision.silent_spans(
+                "ffmpeg", movie, caption_revision.VOICE_NOISE, shortest=0.05
+            )
+            if movie.is_file()
+            else []
+        )
+        silent_ends = (
+            [
+                {"frame": frame, "seconds": round(frame / rate, 3), "detail": detail}
+                for frame, _, detail in caption_revision.trailing_silence_findings(
+                    plan, end_silences
+                )
             ]
             if movie.is_file()
             else []
@@ -1474,6 +1530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "fast": fast,
             "silence": silence,
             "silenceCount": len(silence),
+            "silentEnds": silent_ends,
+            "silentEndsCount": len(silent_ends),
             "held": held,
         }
         print(json.dumps(report, ensure_ascii=False, indent=1))
@@ -1487,6 +1545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             and not short
             and not fast
             and not silence
+            and not silent_ends
             and not held
             else 1
         )

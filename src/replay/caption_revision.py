@@ -72,6 +72,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -188,7 +189,7 @@ LONG_KANA = regex.compile(r"\p{Hiragana}ー$")
 # line tiers avoiding a one-or-two-mora line, voice alignment that keeps MIN_GAP_FRAMES,
 # held_page_ends computed from the last onset, and split_at_silences clamping trailing unspoken
 # marks before a pause (on top of the hole segmentation that keeps a pause from splitting a word).
-REPAGED_REVISION = 42
+REPAGED_REVISION = 45
 # Below a video's speech loudness: above its breaths (-27 dB under -18.3 LUFS), below its words.
 WORD_GAP_BELOW_SPEECH_DB = 8.0
 LOUDNESS = re.compile(r"\bI:\s+(-?[\d.]+) LUFS")
@@ -203,7 +204,7 @@ SILENCE_EDGE_SECONDS = 0.1  # an onset this near a silence's edge is timing erro
 VOICE_ONSET_REACH_SECONDS = 0.6
 # A page never reads across a silence this long: the next voice starts another utterance, so the
 # page ends when the voice stops and the next one opens after it.
-SILENCE_BREAK_SECONDS = VOICE_ONSET_REACH_SECONDS
+SILENCE_BREAK_SECONDS = BREATH_PAUSE_SECONDS
 # A grapheme within this of its measured voice onset is on the clock; frame rounding and a
 # collision spread can move it a few frames without moving the word off the speech.
 ONSET_SLACK_SECONDS = 0.25
@@ -589,16 +590,33 @@ def speech_loudness(ffmpeg: str, movie: Path) -> float:
     return float(found[-1])
 
 
+def voice_silences(
+    voice: VoiceMap, *, shortest: float = BREATH_PAUSE_SECONDS
+) -> list[tuple[float, float]]:
+    """Measured quiet plus voice gaps long enough to end a page, merged in order."""
+    spans = sorted([*voice.quiet, *(gap for gap in voice.gaps if gap[1] - gap[0] >= shortest)])
+    merged: list[tuple[float, float]] = []
+    for start, stop in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+        else:
+            merged.append((start, stop))
+    return merged
+
+
 def voice_map(ffmpeg: str, movie: Path) -> VoiceMap:
     # shortcut: a movie keeping its BGM hides the silences and its sounds pass for voice, so nothing
     # is measured; pass the voice-only audio (``caption_plan_step``'s) if such a plan needs it.
     if movie.with_suffix(".bgm.json").is_file():
         return VoiceMap()
-    noise = f"{speech_loudness(ffmpeg, movie) - WORD_GAP_BELOW_SPEECH_DB:.1f}dB"
-    return VoiceMap(
-        silent_spans(ffmpeg, movie, VOICE_NOISE),
-        silent_spans(ffmpeg, movie, noise, SHORTEST_WORD_GAP_SECONDS),
-    )
+    # The first silence scan needs only the file, so it decodes in its own ffmpeg while the
+    # loudness is measured; the word-gap scan waits for the loudness it is thresholded by.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(silent_spans, ffmpeg, movie, VOICE_NOISE)
+        loudness = speech_loudness(ffmpeg, movie)
+        quiet = first.result()
+    noise = f"{loudness - WORD_GAP_BELOW_SPEECH_DB:.1f}dB"
+    return VoiceMap(quiet, silent_spans(ffmpeg, movie, noise, SHORTEST_WORD_GAP_SECONDS))
 
 
 def voice_after_silence(
@@ -861,9 +879,7 @@ def voice_aligned(
                     floor = max(last + 1, int(str(previous["startFrame"])) + 1)
                     result[-1] = {
                         **previous,
-                        "endFrame": max(
-                            floor, begin - caption_display_hold.MIN_GAP_FRAMES
-                        ),
+                        "endFrame": max(floor, begin - caption_display_hold.MIN_GAP_FRAMES),
                     }
         result.append({**title, "startFrame": begin, "graphemeFrames": frames})
     return result
@@ -1276,11 +1292,7 @@ def speech_run(
     # ``stray_lines`` read a page's morae in O(1) instead of starting mecari per candidate page.
     beats = np.array(
         [
-            1
-            if mark == "ー"
-            else 0
-            if not spoken(mark) or not mark.strip()
-            else spoken_beats(mark)
+            1 if mark == "ー" else 0 if not spoken(mark) or not mark.strip() else spoken_beats(mark)
             for mark in marks
         ],
         dtype=np.int32,
@@ -1471,9 +1483,7 @@ def line_tier(
     ("長い/んだよ" only when nothing else does)."""
     if run.costs[point] >= LEANING_COST:
         return LINE_TIERS[2]
-    stray = min(counts) <= STRAY_GRAPHEMES or (
-        morae is not None and min(morae) <= STRAY_MORAE
-    )
+    stray = min(counts) <= STRAY_GRAPHEMES or (morae is not None and min(morae) <= STRAY_MORAE)
     return LINE_TIERS[1] if stray else LINE_TIERS[0]
 
 
@@ -1776,6 +1786,10 @@ def _silence_parts(
         if stop - start < SILENCE_BREAK_SECONDS:
             continue
         quiet, voice = math.ceil(start * rate), math.ceil(stop * rate)
+        if begin < quiet < end and voice > end:
+            if not any(spoken(marks[index]) and frames[index] >= quiet for index in range(len(marks))):
+                return [{**title, "endFrame": max(begin + 1, quiet)}]
+            continue
         if not (begin <= quiet and voice <= end):
             continue
         first = next(
@@ -1789,7 +1803,9 @@ def _silence_parts(
         if first is None:
             # Only unspoken marks ("?") sit after the silence: they belong to the words before it,
             # so show them before the pause instead of holding a grapheme across it.
-            if not any(spoken(marks[index]) and frames[index] <= quiet for index in range(len(marks))):
+            if not any(
+                spoken(marks[index]) and frames[index] <= quiet for index in range(len(marks))
+            ):
                 continue
             clamped = in_span([min(frame, quiet) for frame in frames], begin, quiet)
             if clamped == frames and end <= quiet:
@@ -2607,9 +2623,7 @@ def natural_pages(
     return closed_holes(pin_silences(result, quiet, rate), quiet, rate) if quiet else result
 
 
-def held_page_ends(
-    titles: Sequence[dict[str, object]], rate: int
-) -> list[dict[str, object]]:
+def held_page_ends(titles: Sequence[dict[str, object]], rate: int) -> list[dict[str, object]]:
     """Pages held to their reading time from their last measured onset (``held_end``), bounded by
     the next page. A short page is held into the gap before the next voice ('待って' 0.23 s before
     0.63 s of silence became 0.8 s), and a stale end left by an earlier onset fit is trimmed to
@@ -2814,6 +2828,32 @@ def silence_findings(
                 )
             )
             break
+    return found
+
+
+def trailing_silence_findings(
+    plan: dict[str, object], silences: Sequence[tuple[float, float]]
+) -> list[tuple[int, str, str]]:
+    """Pages still displayed after their last spoken grapheme into a measured silence."""
+    rate = caption_plan.integer(plan["rate"], "rate")
+    found: list[tuple[int, str, str]] = []
+    for title in caption_plan.rows(plan["titles"], "titles"):
+        onsets = [int(str(frame)) for mark, frame in page_onsets(title) if spoken(mark)]
+        if not onsets:
+            continue
+        last, end = max(onsets), int(str(title["endFrame"]))
+        if end <= last + 1:
+            continue
+        for start, stop in silences:
+            if last < start * rate < end:
+                found.append(
+                    (
+                        int(str(title["startFrame"])),
+                        "silence after speech",
+                        f"{stop - start:.2f}s {unspaced(str(title['text']))}",
+                    )
+                )
+                break
     return found
 
 
@@ -3149,12 +3189,15 @@ def upgraded(
         )
         width = float(caption_plan.integer(plan["width"], "width") - margins)
         titles = caption_plan.rows(result["titles"], "titles")
+        if voice is not None:
+            paging_silences = voice_silences(voice)
+            titles = [within_voice(title, paging_silences, rate) for title in titles]
         titles = natural_breaks(
             titles,
             record(plan["style"]),
             width,
             rate,
-            voice.quiet if voice is not None else silences,
+            voice_silences(voice) if voice is not None else silences,
             terms,
             pauses=voice.gaps if voice is not None else (),
             frames=int(str(plan["frames"])),
@@ -3425,7 +3468,7 @@ def audit(
         if voice:
             movie = path.with_name(str(plan["movie"]))
             voiced = voice_map("ffmpeg", movie)
-            quiet = silent_spans("ffmpeg", movie, VOICE_NOISE)
+            quiet = voice_silences(voiced)
             found = sorted(
                 break_findings(plan, terms, voice=voiced)
                 + crowded_findings(plan)
@@ -3457,10 +3500,15 @@ def compare_plans(
     if silences:
         first = sorted(first + silence_findings(before, silences))
         second = sorted(second + silence_findings(after, silences))
-    count = lambda found: dict(sorted(Counter(kind for _, kind, _ in found).items()))  # noqa: E731
     return {
-        "before": {"total": len(first), "kinds": count(first)},
-        "after": {"total": len(second), "kinds": count(second)},
+        "before": {
+            "total": len(first),
+            "kinds": dict(sorted(Counter(k for _, k, _ in first).items())),
+        },
+        "after": {
+            "total": len(second),
+            "kinds": dict(sorted(Counter(k for _, k, _ in second).items())),
+        },
         "reduced": len(first) - len(second),
     }
 
