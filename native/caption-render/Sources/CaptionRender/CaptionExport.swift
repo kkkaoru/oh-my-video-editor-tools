@@ -1268,6 +1268,13 @@ public enum CaptionExport {
     guard status == kCVReturnSuccess, let dest = outBuffer else {
       throw CaptionRenderError.unavailable("Cannot allocate scaled video frame")
     }
+    // Metal Lanczos runs on the GPU and keeps the frame on the pixel-buffer pool; fall back
+    // to the vImage SIMD path when Metal is unavailable or the source is cropped.
+    if crop == nil, let scaler = MetalFrameScaler.shared,
+      scaler.scale(source: source, to: dest)
+    {
+      return dest
+    }
     guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else {
       throw CaptionRenderError.unavailable("Cannot lock source frame for scaling")
     }

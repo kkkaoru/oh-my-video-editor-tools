@@ -1,6 +1,7 @@
 """YouTube encodes: one Compressor setting, each orientation at its own size, in order."""
 
 import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -131,12 +132,16 @@ def test_a_delivery_replaced_by_its_master_is_skipped(tmp_path: Path) -> None:
     assert youtube.encode([gone], tmp_path / "s", python="py", ffprobe=FFPROBE) == []
 
 
-def test_a_sandbox_refusal_encodes_with_ffmpeg_instead(
+def test_a_sandbox_refusal_uses_the_swift_encoder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = movie(tmp_path / "r/delivery/A_JST_a-review.mp4", "1080x1920")
     state = tmp_path / "s"
+    encoder = tmp_path / "video-encode"
+    encoder.write_text("#!/bin/sh\n", encoding="utf-8")
+    encoder.chmod(0o755)
     real_run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+    calls: list[tuple[Path, Path, Path]] = []
 
     def run(command: Sequence[str], **options: object) -> object:
         if "replay.compressor_batch" not in command:
@@ -145,7 +150,38 @@ def test_a_sandbox_refusal_encodes_with_ffmpeg_instead(
             command, 1, "", f"COMPRESSOR_BATCH_ERROR {youtube.SANDBOX_REFUSAL} {state}\n"
         )
 
+    def fake_encode(movie: Path, output: Path, chosen: Path) -> None:
+        calls.append((movie, output, chosen))
+        shutil.copyfile(movie, output)
+
     monkeypatch.setattr(subprocess, "run", run)
-    outputs = youtube.encode([source], state, python="py", ffprobe=FFPROBE)
+    monkeypatch.setattr(youtube, "swift_encode", fake_encode)
+    outputs = youtube.encode(
+        [source], state, python="py", ffprobe=FFPROBE, encoder=encoder
+    )
+    assert calls == [(source, youtube.output_of(source), encoder)]
     assert outputs == [youtube.output_of(source)]
     assert youtube.frame(outputs[0], FFPROBE) == (1080, 1920)
+
+
+def test_the_swift_encoder_stages_mp4_and_keeps_the_mov_output(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    output = tmp_path / "youtube" / "result-youtube.mov"
+    output.parent.mkdir()
+    encoder = tmp_path / "video-encode"
+    encoder.write_text('#!/bin/sh\nprintf encoded > "$2"\n', encoding="utf-8")
+    encoder.chmod(0o755)
+    youtube.swift_encode(source, output, encoder)
+    assert output.read_bytes() == b"encoded"
+    assert not list(output.parent.glob(".*.swift-encode.mp4"))
+
+
+def test_the_swift_encoder_can_be_overridden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoder = tmp_path / "video-encode"
+    encoder.write_text("#!/bin/sh\n", encoding="utf-8")
+    encoder.chmod(0o755)
+    monkeypatch.setenv("REPLAY_VIDEO_ENCODER", str(encoder))
+    assert youtube.video_encoder() == encoder

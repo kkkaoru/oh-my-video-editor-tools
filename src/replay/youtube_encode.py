@@ -17,6 +17,7 @@ caption render waits for at most one encode.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -39,25 +40,26 @@ SIZES = {
 DIRECTORY = "youtube"
 SUFFIX = "-youtube.mov"
 NAME_LIMIT = 120
-FFMPEG_ARGS = (
-    "-c:v",
-    "libx264",
-    "-profile:v",
-    "high",
-    "-crf",
-    "20",
-    "-preset",
-    "veryfast",
-    "-pix_fmt",
-    "yuv420p",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "192k",
-    "-movflags",
-    "+faststart",
-)  # the setting's own shape: H.264 High + AAC at the delivery's size
 SANDBOX_REFUSAL = "Compressor cannot write into"  # compressor_batch's refusal, verbatim
+
+
+def video_encoder() -> Path:
+    """The native Swift/VideoToolbox/Metal encoder used when Compressor cannot write."""
+    override = os.environ.get("REPLAY_VIDEO_ENCODER")
+    candidates = [Path(override)] if override else []
+    root = Path(__file__).resolve().parents[2]
+    candidates += [
+        root / "native/caption-render/.build/release/video-encode",
+        root / "native/caption-render/.build/arm64-apple-macosx/release/video-encode",
+        root / "native/caption-render/.build/debug/video-encode",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise ReplayError(
+        "Swift video-encode is not built; run "
+        "`swift build --package-path native/caption-render --product video-encode -c release`"
+    )
 
 
 def frame(movie: Path, ffprobe: str) -> tuple[int, int]:
@@ -95,17 +97,22 @@ def job_name(movie: Path) -> str:
     return name[-NAME_LIMIT:].lstrip("-_.")
 
 
-def ffmpeg_encode(movie: Path, output: Path, ffmpeg: str) -> None:
-    """Encode where Compressor cannot write: its sandbox grants no destination folder."""
-    subprocess.run(
-        [ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-i", str(movie),
-         "-map", "0:v:0", "-map", "0:a:0?", *FFMPEG_ARGS, str(output)],
-        check=True,
-    )  # fmt: skip
+def swift_encode(movie: Path, output: Path, encoder: Path) -> None:
+    """Encode with the native Swift/VideoToolbox/Metal encoder (no Python/FFmpeg encode)."""
+    # CaptionExport only stages .mp4 outputs; the YouTube delivery beside the revision keeps
+    # its .mov name, so encode through a hidden .mp4 sibling and rename atomically.
+    staged = output.with_name(f".{output.stem}.swift-encode.mp4")
+    staged.unlink(missing_ok=True)
+    try:
+        subprocess.run([str(encoder), str(movie), str(staged)], check=True)
+        staged.replace(output)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def encode(
-    movies: Sequence[Path], state: Path, *, python: str, ffprobe: str, ffmpeg: str = "ffmpeg"
+    movies: Sequence[Path], state: Path, *, python: str, ffprobe: str,
+    encoder: Path | None = None,
 ) -> list[Path]:
     """Encode every movie not encoded yet, in order; the outputs, each checked for its size."""
     movies = [movie for movie in movies if movie.exists()]  # the rest became their masters
@@ -134,8 +141,9 @@ def encode(
         sys.stderr.write(batch.stderr or "")
         missing = [movie for movie in pending if not output_of(movie).exists()]
         if missing and SANDBOX_REFUSAL in (batch.stderr or ""):
+            chosen = encoder or video_encoder()
             for movie in missing:
-                ffmpeg_encode(movie, output_of(movie), ffmpeg)
+                swift_encode(movie, output_of(movie), chosen)
         elif batch.returncode != 0:
             raise ReplayError(f"Compressor batch failed ({batch.returncode}); inspect {state}")
     for movie, size in expected.items():
@@ -149,7 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("movies", type=Path, nargs="+")
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--ffprobe", default="ffprobe")
-    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--encoder", type=Path, help="the Swift video-encode binary")
     parser.add_argument("--lease", type=Path, help="the Compressor lease directory, per movie")
     args = parser.parse_args(argv)
     for movie in args.movies:
@@ -160,7 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         with held:
             for path in encode(
-                [movie], args.state, python=sys.executable, ffprobe=args.ffprobe, ffmpeg=args.ffmpeg
+                [movie], args.state, python=sys.executable, ffprobe=args.ffprobe,
+                encoder=args.encoder,
             ):
                 print(path, flush=True)
     return 0

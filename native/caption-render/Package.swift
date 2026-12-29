@@ -10,11 +10,13 @@ let package = Package(
     .library(name: "CaptionRender", targets: ["CaptionRender"]),
     .executable(name: "caption-burn", targets: ["CaptionBurn"]),
     .executable(name: "caption-harness", targets: ["CaptionHarness"]),
+    .executable(name: "video-encode", targets: ["VideoEncode"]),
   ],
   targets: [
     .target(name: "CaptionRender"),
     .executableTarget(name: "CaptionBurn", dependencies: ["CaptionRender"]),
     .executableTarget(name: "CaptionHarness", dependencies: ["CaptionRender"]),
+    .executableTarget(name: "VideoEncode", dependencies: ["CaptionRender"]),
     .testTarget(name: "CaptionRenderTests", dependencies: ["CaptionRender"]),
   ],
   swiftLanguageModes: [.v6]
