@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from replay import caption_faces, caption_position
+from replay import caption_faces, caption_position, mascot_face
 from replay.caption_plan import integer, rows
 from replay.core import ReplayError
 from replay.recordings import record
@@ -101,6 +101,32 @@ def test_build_puts_every_shown_sample_on_the_delivery_clock(
              "box": {"x": 2.47, "y": 4.69, "w": 4.44, "h": 4.44, "score": 0.5}},
         ],
     }  # fmt: skip
+
+
+def test_build_merges_mascot_supplement_and_keeps_human_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, movie = recording(tmp_path)
+    track_path = work / "yolo-track-v2.json"
+    track = json.loads(track_path.read_text(encoding="utf-8"))
+    track["protocol"] = "yolo-face-caption-track-v3"
+    for row in track["frames"]:
+        row["faces"] = [row["face"]] if row["face"] else []
+    pin(work.parent, "yolo-track", "track", put(track_path, track))
+    put(work / mascot_face.SUPPLEMENT, {
+        "version": 1, "clock": "delivery",
+        "movie": {"name": movie.name, "sha256": digest(movie)},
+        "width": 1080, "height": 1920, "rate": 30, "method": mascot_face.METHOD,
+        "seed": {"frame": 0, "box": [10, 20, 110, 220], "templateSha256": "e" * 64},
+        "frames": [{"frame": 2, "box": [100, 200, 300, 400, 0.6]}],
+    })
+    ffprobe(monkeypatch, VIDEO)
+    faces = caption_faces.build(work, movie)
+    assert faces["version"] == 2
+    assert faces["samples"][1] == {"frame": 2, "boxes": [
+        {"x": 100.0, "y": 200.0, "w": 200.0, "h": 200.0, "score": 0.6}
+    ]}
+    assert faces["samples"][2]["boxes"][0]["x"] == 60.0
 
 
 def test_write_publishes_once_and_read_returns_it(

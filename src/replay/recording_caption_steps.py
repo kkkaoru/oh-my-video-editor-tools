@@ -1384,7 +1384,7 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         written = [caption_plan.write(plan, movie.parent, icon, replace=True)]
     if kept:  # TranscriptViewer plays no default BGM over a movie with this mark beside it
         movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
-    faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie)
+    faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie, replace=True)
     bed = bed_sidecar(pipeline, run, movie)
     # The SRT beside the delivery is the captions a viewer draws from it, corrections included.
     drawn = read_json(written[0])
@@ -1750,7 +1750,14 @@ CAPTION_READERS = frozenset(
 
 
 def configurations(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
-    return (pipeline.path, *((captions_path(pipeline),) if step in CAPTION_READERS else ()))
+    paths = [pipeline.path]
+    if step in CAPTION_READERS:
+        paths.append(captions_path(pipeline))
+    if step == "caption-plan":
+        supplement = pipeline.work / caption_faces.SUPPLEMENT
+        if supplement.is_file():
+            paths.append(supplement)
+    return tuple(paths)
 
 
 BACK = Graph(STEPS, DEPENDENCIES, configurations, step_outputs)

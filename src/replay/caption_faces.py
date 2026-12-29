@@ -17,11 +17,12 @@ fits and centres the source (``resizeMode: fit``); no sample is thinned, moved o
 """
 
 import json
+import time
 from collections.abc import Callable, Sequence
 from fractions import Fraction
 from pathlib import Path
 
-from replay import caption_plan, frame_slots, yolo_track
+from replay import caption_plan, frame_slots, mascot_face, yolo_track
 from replay.caption_plan import integer, read_json, real, rows, sha256
 from replay.core import ReplayError
 from replay.delivery_media import read_clock
@@ -29,6 +30,7 @@ from replay.recordings import record
 
 VERSION = 1
 SUFFIX = ".faces.json"
+SUPPLEMENT = mascot_face.SUPPLEMENT
 FACES_KEYS = frozenset({"version", "clock", "rate", "width", "height", "source", "samples"})
 SOURCE_KEYS = frozenset({"model", "modelSha256", "file", "sha256"})
 SAMPLE_KEYS = frozenset({"frame", "faceCount", "box"})
@@ -143,7 +145,15 @@ def build(work: Path, movie: Path) -> dict[str, object]:
         track, clock.pts,
         lambda index: None if (slot := slots[index]) is None else slot_frames.get(slot),
         scale, origin)  # fmt: skip
-    return document(track, track_path, rate, width, height, samples)
+    faces = document(track, track_path, rate, width, height, samples)
+    supplement = work / mascot_face.SUPPLEMENT
+    if supplement.is_file():
+        faces = mascot_face.merge(
+            faces, record(json.loads(supplement.read_text(encoding="utf-8"))),
+            movie_sha=sha256(movie),
+        )
+        validate(faces)
+    return faces
 
 
 def canvas(movie: Path, track_path: Path, ffprobe: str) -> dict[str, object]:
@@ -256,11 +266,17 @@ def path(movie: Path) -> Path:
     return movie.with_name(f"{movie.stem}{SUFFIX}")
 
 
-def write(faces: dict[str, object], movie: Path) -> Path:
-    """Write the face track beside its movie once (an identical one is kept)."""
+def write(faces: dict[str, object], movie: Path, *, replace: bool = False) -> Path:
+    """Write the face track beside its movie once (an identical one is kept).
+
+    replace retires a differing track aside first, as caption_plan.write does for a plan rebuilt
+    from new evidence.
+    """
     validate(faces)
     target = path(movie)
     text = json.dumps(faces, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    if replace and target.is_file() and target.read_bytes() != text.encode("utf-8"):
+        target.rename(target.with_name(f"{target.name}.superseded-{time.time_ns()}"))
     caption_plan.publish_once(target, text.encode("utf-8"))
     return target
 
