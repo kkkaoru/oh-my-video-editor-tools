@@ -3261,7 +3261,7 @@ final class ExportModel {
                             }
                     }
                     if totalFrames > 0 {
-                        setProgress(0)
+                        setProgress(0.03)
                         status = "クロップ計算中…"
                         var tracks: [Int: [CaptionCropRect]] = [:]
                         var doneBefore = 0
@@ -3271,7 +3271,7 @@ final class ExportModel {
                                 let fraction =
                                     totalFrames > 0
                                     ? Double(overall) / Double(totalFrames) : 1
-                                self.setProgress(fraction * 0.05)
+                                self.setProgress(0.03 + fraction * 0.02)
                                 self.status =
                                     "クロップ計算中… " + String(overall) + "/"
                                     + String(totalFrames)
@@ -3301,6 +3301,8 @@ final class ExportModel {
                         }
                     }
                 }
+                cropBase = max(cropBase, 0.05)
+                setProgress(cropBase)
                 status = "書き出し中…"
                 let (fractions, continuation) = AsyncStream.makeStream(
                     of: Double.self, bufferingPolicy: .bufferingNewest(1))
