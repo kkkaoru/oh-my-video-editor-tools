@@ -133,7 +133,10 @@ def cut_spans(plan: dict[str, object]) -> list[tuple[int, int, int, int]]:
     for (_, _, _, end), (_, _, start, _) in zip(spans, spans[1:], strict=False):
         if start != end:
             raise ReplayError("The tempo plan's output slots are not contiguous")
-    if any(low >= high or start >= end for low, high, start, end in spans):
+    if any(
+        start >= end or not ((low == high == -1) or (0 <= low < high))
+        for low, high, start, end in spans
+    ):
         raise ReplayError("The tempo plan has an empty slot")
     return spans
 
@@ -167,13 +170,17 @@ def run(voice: Path, plan_path: Path, directory: Path) -> Path:
             writer.setframerate(source.rate)
             write = writer.writeframesraw
         for low, high, start, end in spans:
-            stretched = high - low != end - start
-            if stretched:
-                values = resampled(samples, low, (high - low) / (end - start), end - start).round()
-                clipped += int(np.sum(np.abs(values) > FULL_SCALE - 1))
-                chunk = np.clip(values, -FULL_SCALE, FULL_SCALE - 1).astype("<i2")
+            if low == high == -1:
+                chunk = np.zeros((end - start, source.channels), dtype="<i2")
+                stretched = False
             else:
-                chunk = np.asarray(samples[low:high], "<i2")
+                stretched = high - low != end - start
+                if stretched:
+                    values = resampled(samples, low, (high - low) / (end - start), end - start).round()
+                    clipped += int(np.sum(np.abs(values) > FULL_SCALE - 1))
+                    chunk = np.clip(values, -FULL_SCALE, FULL_SCALE - 1).astype("<i2")
+                else:
+                    chunk = np.asarray(samples[low:high], "<i2")
             write(chunk.tobytes())
             cuts.append({"source_start_sample": low, "source_end_sample": high,
                          "output_start_sample": start, "output_end_sample": end,

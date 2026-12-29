@@ -66,6 +66,21 @@ def test_slots_are_copied_or_resampled_to_their_exact_length(tmp_path: Path) -> 
     assert tempo.run(voice, tmp_path / "missing.json", tmp_path / "out") == receipt
 
 
+def test_silent_gap_cut_writes_silence_and_keeps_audio_bit_exact(tmp_path: Path) -> None:
+    voice = write(tmp_path / "voice.wav", 30_000)
+    spans = [cut(-1, -1, 500, 1000), cut(0, 1000, 1000, 2000)]
+    receipt = tempo.run(voice, plan(tmp_path / "plan.json", spans), tmp_path / "out")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    made = repair.pcm(tmp_path / "out" / "candidate.wav")
+    source = repair.pcm(voice).samples()
+    assert made.frames == 1500
+    assert not np.any(made.samples()[:500])
+    assert np.array_equal(made.samples()[500:], source[:1000])
+    assert data["cuts"][0]["source_start_sample"] == -1
+    assert data["cuts"][0]["resampled"] is False
+    assert data["cuts"][1]["resampled"] is False
+
+
 def test_the_kernel_table_matches_the_exact_kaiser_sinc_kernel() -> None:
     samples = np.random.default_rng(0).integers(-3000, 3000, size=(400, 2)).astype(np.float64)
     positions = np.arange(100, dtype=np.float64) * 1.0000123 + 40

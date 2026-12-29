@@ -213,9 +213,11 @@ def _tempo(
         raise ReplayError("Tempo receipt does not cover every cut")
     for slot, value in zip(placed, measurements, strict=True):
         row = record(value)
+        expected_low = slot.spans[0][0] if slot.spans else -1
+        expected_high = slot.spans[-1][1] if slot.spans else -1
         if (
-            row.get("source_start_sample") != slot.spans[0][0]
-            or row.get("source_end_sample") != slot.spans[-1][1]
+            row.get("source_start_sample") != expected_low
+            or row.get("source_end_sample") != expected_high
             or row.get("output_start_sample") != slot.output_start
             or row.get("output_end_sample") != slot.output_end
         ):
@@ -260,8 +262,12 @@ def _tempo(
                 "cutIndex": index,
                 "sourceStart": str(slots[index].native_start),
                 "sourceEnd": str(slots[index].native_end),
-                "inputStartSample": slots[index].spans[0][0],
-                "inputEndSample": slots[index].spans[-1][1],
+                "inputStartSample": (
+                    slots[index].spans[0][0] if slots[index].spans else -1
+                ),
+                "inputEndSample": (
+                    slots[index].spans[-1][1] if slots[index].spans else -1
+                ),
                 "outputStartSample": slots[index].output_start,
                 "outputEndSample": slots[index].output_end,
             }

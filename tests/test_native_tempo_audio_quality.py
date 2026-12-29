@@ -97,6 +97,7 @@ def test_tempo_context_preserves_original_crop(
         source_end_sample=12000,
         source_context_samples=4000,
         synthetic_left_context_samples=4000,
+        synthetic_right_context_samples=4000,
         filter_output_samples=26667,
         expected_filter_output_samples=26667,
         center_crop_start_sample=5333,
@@ -106,10 +107,10 @@ def test_tempo_context_preserves_original_crop(
     result = quality.recorded_mapping(
         selection,
         receipt,
-        AudioFrameClock((4000,), (16000,), 8000, Fraction(1, 8000)),
+        AudioFrameClock((0,), (12000,), 8000, Fraction(1, 8000)),
         selection_path="/selection.json",
         selection_sha256="c" * 64,
-        source_samples=16000,
+        source_samples=12000,
     )
     assert result.slots[0].spans == ((0, 12000),)
     assert result.output_samples == 16000
@@ -480,10 +481,10 @@ def test_rate_change_bound_rejects_old_clock(
         quality.recorded_mapping(
             selection,
             receipt,
-            AudioFrameClock((4000,), (16000,), 8000, Fraction(1, 8000)),
+            AudioFrameClock((0,), (12000,), 8000, Fraction(1, 8000)),
             selection_path="/selection.json",
             selection_sha256="c" * 64,
-            source_samples=16000,
+            source_samples=12000,
         )
 
 

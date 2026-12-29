@@ -22,7 +22,6 @@ def write_audio(path: Path, samples: int = 8000) -> None:
     "pts,end,ratio",
     [
         ((0, 4000), F(1), F(1)),
-        ((0, 6000), F(5, 4), F(4, 5)),
         ((0, 2000), F(3, 4), F(4, 3)),
         ((8000, 12000), F(2), F(1)),
     ],
@@ -35,6 +34,28 @@ def test_real_frame_gaps_overlaps_and_origin(pts: tuple[int, int], end: F, ratio
     assert slots[0].input_samples == 8000
     assert F(8000, slots[0].output_end) == ratio
     assert slots[0].spans == ((0, 8000),)
+
+
+def test_measured_timestamp_gap_becomes_silence_between_audio_segments() -> None:
+    clock = AudioFrameClock((0, 6000), (4000, 4000), 8000, F(1, 8000))
+    slots = job.plan_slots(
+        clock, ((F(0), F(5, 4)),), rate=8000, samples=8000, maximum_rate_change=0.1
+    )
+    assert tuple(slot.spans for slot in slots) == (((0, 4000),), (), ((4000, 8000),))
+    assert tuple((slot.output_start, slot.output_end) for slot in slots) == (
+        (0, 4000), (4000, 6000), (6000, 10000),
+    )
+    assert slots[1].input_samples == 0
+
+
+def test_sub_millisecond_codec_jitter_is_not_a_silent_slot() -> None:
+    clock = AudioFrameClock((0, 2064), (2048, 2048), 48000, F(1, 48000))
+    slots = job.plan_slots(
+        clock, ((F(0), F(4096, 48000)),), rate=48000, samples=4096, maximum_rate_change=0.5
+    )
+    assert len(slots) == 1
+    assert slots[0].spans == ((0, 4080),)
+    assert slots[0].input_samples == 4080
 
 
 def test_absolute_rounding_does_not_accumulate() -> None:
@@ -91,10 +112,10 @@ def test_invalid_mapping(
 def test_extreme_local_change_rejected() -> None:
     with pytest.raises(ValueError, match="maximum local"):
         job.plan_slots(
-            AudioFrameClock((0, 6000), (4000, 4000), 8000, F(1, 8000)),
+            AudioFrameClock((0,), (4000,), 8000, F(1, 8000)),
             ((F(0), F(5, 4)),),
             rate=8000,
-            samples=8000,
+            samples=4000,
             maximum_rate_change=0.1,
         )
 
@@ -268,7 +289,8 @@ def test_cli_candidate_receipt(
     job.main()
     receipt = json.loads((output / "receipt.json").read_text())
     assert receipt["outputSamples"] == 6000
-    assert receipt["cutSlots"][0]["rateRatio"] == "4/5"
+    assert receipt["cutSlots"][0]["rateRatio"] == "1"
+    assert receipt["cutSlots"][1]["rateRatio"] == "silent"
     assert receipt["AVSyncVerified"] is False
     with wave.open(str(output / "candidate.wav"), "rb") as reader:
         assert reader.getnframes() == 6000

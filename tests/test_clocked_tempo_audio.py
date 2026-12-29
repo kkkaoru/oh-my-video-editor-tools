@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from replay import clocked_tempo_audio as job
+from replay import native_tempo_audio_quality as quality
+from replay.audio_clock import AudioFrameClock
 from replay.clocked_cut_audio import CutSlot
 from replay.stages import file_digest
 
@@ -304,6 +306,85 @@ def config(tones: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
         encoding="utf-8",
     )
     return path
+
+
+def test_timestamp_gap_renders_silence_without_resampling_or_pitch_shift(
+    tones: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("replay.caption_measured_job.ROOT", tmp_path)
+    (tmp_path / "edits/work/tmp").mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "edits/work/tmp"))
+    clock = tmp_path / "clock.json"
+    clock.write_text(
+        json.dumps(
+            {
+                "streams": [{"sample_rate": "8000", "time_base": "1/8000"}],
+                "frames": [
+                    {"pts": 0, "nb_samples": 16000},
+                    {"pts": 20000, "nb_samples": 16000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ref = {"path": str(clock), "sha256": file_digest(clock)}
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "coordinateSpace": "native-presentation-seconds",
+                "source": {"path": str(tones), "sha256": file_digest(tones)},
+                "clock": ref,
+                "evidence": [ref],
+                "intervals": [
+                    {"start": {"value": 0, "timescale": 1}, "end": {"value": 4, "timescale": 1}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "edits/work/out"
+    receipt = json.loads(
+        job.run(
+            config,
+            output,
+            sha256=file_digest(config),
+            ffmpeg=FFMPEG,
+            maximum_rate_change=0.5,
+            policy=job.TempoPolicy(),
+        ).read_text(encoding="utf-8")
+    )
+    cuts = receipt["cuts"]
+    assert receipt["outputSamples"] == 32000
+    assert [
+        (row["source_start_sample"], row["source_end_sample"],
+         row["output_start_sample"], row["output_end_sample"], row["filter_applied"])
+        for row in cuts
+    ] == [
+        (0, 16000, 0, 16000, False),
+        (-1, -1, 16000, 20000, False),
+        (16000, 28000, 20000, 32000, False),
+    ]
+    with wave.open(str(tones), "rb") as reader:
+        source = np.frombuffer(reader.readframes(32000), dtype="<i2").reshape(-1, 2)
+    with wave.open(str(output / "candidate.wav"), "rb") as reader:
+        made = np.frombuffer(reader.readframes(32000), dtype="<i2").reshape(-1, 2)
+    assert np.array_equal(made[:16000], source[:16000])
+    assert not np.any(made[16000:20000])
+    assert np.array_equal(made[20000:], source[16000:28000])
+    mapping = quality.recorded_mapping(
+        json.loads(config.read_text(encoding="utf-8")),
+        receipt,
+        AudioFrameClock.from_probe(json.loads(clock.read_text(encoding="utf-8"))),
+        selection_path=str(config),
+        selection_sha256=file_digest(config),
+        source_samples=32000,
+    )
+    assert tuple(slot.spans for slot in mapping.slots) == (
+        ((0, 16000),), (), ((16000, 28000),)
+    )
 
 
 def test_cli_receipt(config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

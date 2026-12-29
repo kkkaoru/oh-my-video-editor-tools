@@ -167,8 +167,31 @@ def _number(value: object) -> float:
 
 def _measurement(value: object, slot: CutSlot, inputs: TempoInputs) -> None:
     row = _object(value, MEASUREMENT_FIELDS)
-    low, high = slot.spans[0]
     target = slot.output_end - slot.output_start
+    if not slot.spans:
+        expected_silent = {
+            "source_start_sample": -1,
+            "source_end_sample": -1,
+            "output_start_sample": slot.output_start,
+            "output_end_sample": slot.output_end,
+            "source_context_samples": 0,
+            "synthetic_left_context_samples": 0,
+            "synthetic_right_context_samples": 0,
+            "expected_filter_output_samples": target,
+            "center_crop_start_sample": 0,
+            "center_crop_end_sample": target,
+        }
+        if any(_integer(row[key]) != expected_value for key, expected_value in expected_silent.items()):
+            raise ValueError("Original silent tempo measurement disagrees with its clock and crop")
+        if (
+            _integer(row["filter_output_samples"]) != target
+            or _integer(row["tail_error_samples"]) != 0
+            or row["filter_applied"] is not False
+            or _number(row["process_seconds"]) != 0
+        ):
+            raise ValueError("Incomplete or contradictory silent tempo measurement")
+        return
+    low, high = slot.spans[0]
     ratio = Fraction(high - low, target)
     context = (
         sample_boundary(inputs.policy.context_seconds, inputs.sample_rate) if ratio != 1 else 0

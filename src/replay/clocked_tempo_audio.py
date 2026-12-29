@@ -32,6 +32,7 @@ from replay.stages import file_digest
 from replay.tracking_observations import _checked_output, _digest
 
 MAX_WINDOW_BYTES = 512 * 1024**2  # one continuous kept span of about 46 min of 48 kHz stereo
+SILENT_SAMPLE = -1  # source sentinel for a measured timestamp gap rendered as silence
 PROCESS_TIMEOUT_SECONDS = 120
 
 
@@ -326,10 +327,21 @@ def render(
                 if low >= high:
                     continue
                 for piece in pieces(slot, low, high, width):
+                    first, last = max(low, piece.output_start), min(high, piece.output_end)
+                    if not piece.spans:
+                        target = piece.output_end - piece.output_start
+                        write(bytes((last - first) * width))
+                        measurements.append(
+                            TempoMeasurement(
+                                SILENT_SAMPLE, SILENT_SAMPLE, piece.output_start,
+                                piece.output_end, 0, 0, 0, target, target, 0, target, 0, 0.0,
+                                False,
+                            )
+                        )
+                        continue
                     raw, measured = tempo_cut(
                         reader, piece, ffmpeg=ffmpeg, policy=policy, environment=environment
                     )
-                    first, last = max(low, piece.output_start), min(high, piece.output_end)
                     frames = raw[
                         (first - piece.output_start) * width : (last - piece.output_start) * width
                     ]

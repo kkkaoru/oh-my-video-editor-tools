@@ -1,8 +1,10 @@
 """Candidate-only, order-preserving PCM retiming into exact video cut sample slots.
 
 Gap/overlap sample selection follows the supplied decoded-frame clock. Each cut's
-selected PCM is linearly resampled in source order, never overlap-mixed. This
-preserves cut endpoints, not the native timestamps inside a cut or speech quality.
+selected PCM is linearly resampled in source order, never overlap-mixed. Measured
+timestamp gaps inside a cut become silent output slots at their native positions so
+missing audio never stretches or shifts the remaining speech; overlaps keep source
+order. This preserves cut endpoints, not speech quality.
 """
 
 from __future__ import annotations
@@ -29,6 +31,10 @@ from replay.pcm_wav_extent import pcm_extent
 from replay.stages import file_digest
 
 BLOCK = 65536
+# TikTok AAC frame timestamps jitter by 16 samples at 48 kHz (0.33 ms); treating those codec
+# frame-boundary gaps as silence splits every cut into per-frame slots and leaves no window
+# for voice_judge. Real missing-audio gaps are larger than this threshold.
+MIN_NATIVE_GAP_SECONDS = Fraction(1, 1000)
 PCM = NDArray[np.int16]
 
 
@@ -82,6 +88,22 @@ def _source_boundary(
     return min(samples, sample_boundary(Fraction(prior, clock.sample_rate) + within, rate))
 
 
+def _native_gaps(clock: AudioFrameClock) -> tuple[tuple[Fraction, Fraction], ...]:
+    """Measured presentation gaps between decoded audio frames, including a leading gap."""
+    starts = tuple(pts * clock.time_base for pts in clock.pts)
+    ends = tuple(
+        start + Fraction(clock.samples[index], clock.sample_rate)
+        for index, start in enumerate(starts)
+    )
+    gaps: list[tuple[Fraction, Fraction]] = []
+    if starts[0] >= MIN_NATIVE_GAP_SECONDS:
+        gaps.append((Fraction(0), starts[0]))
+    for index in range(len(starts) - 1):
+        if ends[index] < starts[index + 1] and starts[index + 1] - ends[index] >= MIN_NATIVE_GAP_SECONDS:
+            gaps.append((ends[index], starts[index + 1]))
+    return tuple(gaps)
+
+
 def plan_slots(
     clock: AudioFrameClock,
     intervals: tuple[tuple[Fraction, Fraction], ...],
@@ -90,7 +112,11 @@ def plan_slots(
     samples: int,
     maximum_rate_change: float,
 ) -> tuple[CutSlot, ...]:
-    """Reject unknown/empty source support and caller-disallowed speed changes."""
+    """Reject unknown/empty source support and caller-disallowed speed changes.
+
+    Measured timestamp gaps inside a cut become silent output slots at their native
+    positions; only the audio segments beside them are resampled into their own slots.
+    """
     if (
         not 8000 <= rate <= 192000
         or samples <= 0
@@ -103,24 +129,47 @@ def plan_slots(
     ):
         raise ValueError("Invalid PCM correspondence, cuts or rate-change bound")
     starts = tuple(pts * clock.time_base for pts in clock.pts)
+    gaps = _native_gaps(clock)
     cursor = Fraction(0)
     slots: list[CutSlot] = []
     for index, (start, end) in enumerate(intervals):
-        low = _source_boundary(clock, starts, time=start, rate=rate, samples=samples)
-        high = _source_boundary(clock, starts, time=end, rate=rate, samples=samples)
-        spans = ((low, high),) if high > low else ()
-        first = sample_boundary(cursor, rate)
+        base = cursor
         cursor += end - start
-        slot = CutSlot(start, end, first, sample_boundary(cursor, rate), spans)
-        target = slot.output_end - first
-        if target <= 0 or not slot.input_samples:
+        if sample_boundary(cursor, rate) <= sample_boundary(base, rate):
+            raise ValueError("Cut has no output sample slot")
+        pieces: list[tuple[Fraction, Fraction, bool]] = []
+        position = start
+        for gap_start, gap_end in gaps:
+            low, high = max(start, gap_start), min(end, gap_end)
+            if low >= high:
+                continue
+            if position < low:
+                pieces.append((position, low, False))
+            pieces.append((low, high, True))
+            position = high
+        if position < end:
+            pieces.append((position, end, False))
+        if not pieces or all(silent for _, _, silent in pieces):
             raise ValueError("Cut has no source samples or no output sample slot")
-        if abs(slot.input_samples / target - 1) > maximum_rate_change:
-            raise ValueError(
-                f"Cut {index} [{start}, {end}) exceeds explicit maximum local rate change: "
-                f"{slot.input_samples}/{target} source/output samples"
-            )
-        slots.append(slot)
+        for a, b, silent in pieces:
+            first = sample_boundary(base + (a - start), rate)
+            last = sample_boundary(base + (b - start), rate)
+            target = last - first
+            if target <= 0:
+                raise ValueError("Cut has no output sample slot")
+            if silent:
+                slots.append(CutSlot(a, b, first, last, ()))
+                continue
+            low = _source_boundary(clock, starts, time=a, rate=rate, samples=samples)
+            high = _source_boundary(clock, starts, time=b, rate=rate, samples=samples)
+            if high <= low:
+                raise ValueError("Cut has no source samples or no output sample slot")
+            if abs((high - low) / target - 1) > maximum_rate_change:
+                raise ValueError(
+                    f"Cut {index} [{a}, {b}) exceeds explicit maximum local rate change: "
+                    f"{high - low}/{target} source/output samples"
+                )
+            slots.append(CutSlot(a, b, first, last, ((low, high),)))
     return tuple(slots)
 
 
@@ -181,6 +230,10 @@ def render(
             for slot in slots:
                 low, high = max(output_start, slot.output_start), min(end, slot.output_end)
                 for first in range(low, high, BLOCK):
+                    if not slot.spans:
+                        count = min(first + BLOCK, high) - first
+                        writer.writeframesraw(bytes(count * reader.getnchannels() * 2))
+                        continue
                     block = resampled_block(
                         reader,
                         slot,
@@ -270,8 +323,12 @@ def run(
             "outputSamples": count,
             "maximumRateChangeAllowed": maximum_rate_change,
             "maximumRateChangeObserved": max(
-                abs(slot.input_samples / (slot.output_end - slot.output_start) - 1)
-                for slot in slots
+                (
+                    abs(slot.input_samples / (slot.output_end - slot.output_start) - 1)
+                    for slot in slots
+                    if slot.spans
+                ),
+                default=0.0,
             ),
             "maximumLocalDurationDifferenceSeconds": float(
                 max(
@@ -283,7 +340,7 @@ def run(
                 "Local linear resampling changes speech speed and pitch; "
                 "not phase-overlap mixing or native-interior-clock preservation"
             ),
-            "gapPolicy": "stretch selected ordered PCM inside its cut; no invented silence",
+            "gapPolicy": "insert measured timestamp gaps as silence; stretch remaining ordered PCM inside each cut segment",
             "boundaryPolicy": (
                 "last-started decoded frame owns both sides of each cut boundary; "
                 "gaps clamp to previous frame end; nearest shared sample rounding"
@@ -296,8 +353,10 @@ def run(
                     "outputStartSample": slot.output_start,
                     "outputEndSample": slot.output_end,
                     "sourceSamples": slot.input_samples,
-                    "rateRatio": str(
-                        Fraction(slot.input_samples, slot.output_end - slot.output_start)
+                    "rateRatio": (
+                        str(Fraction(slot.input_samples, slot.output_end - slot.output_start))
+                        if slot.spans
+                        else "silent"
                     ),
                     "durationDifferenceBeforeRetiming": str(
                         Fraction(slot.input_samples, rate) - (slot.native_end - slot.native_start)
