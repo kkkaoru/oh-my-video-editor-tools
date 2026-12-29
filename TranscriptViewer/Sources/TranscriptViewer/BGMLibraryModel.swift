@@ -105,7 +105,32 @@ final class BGMLibraryModel {
     var selected: BGMTrack? { tracks.first { $0.id == selectedID } }
     var playing: BGMTrack? { tracks.first { $0.id == playingID } }
 
+    @ObservationIgnored private(set) var isLoadingTracks = false
+
     func reload() {
+        let (loaded, problems) = Self.loadTracks(root: root)
+        tracks = loaded
+        issues = problems
+    }
+
+    /// Loads the library off the main thread at app startup; opening a movie while this runs
+    /// waits for the result instead of blocking the main thread on the external library.
+    func reloadInBackground() {
+        guard !isLoadingTracks else { return }
+        isLoadingTracks = true
+        let root = self.root
+        Task { [weak self] in
+            let (loaded, problems) = await Task.detached(priority: .userInitiated) {
+                Self.loadTracks(root: root)
+            }.value
+            guard let self else { return }
+            tracks = loaded
+            issues = problems
+            isLoadingTracks = false
+        }
+    }
+
+    nonisolated private static func loadTracks(root: URL?) -> ([BGMTrack], [String]) {
         var loaded: [BGMTrack] = []
         var problems: [String] = []
         if let root {
@@ -119,8 +144,7 @@ final class BGMLibraryModel {
             loaded += tracks
             problems += issues
         }
-        tracks = loaded
-        issues = problems
+        return (loaded, problems)
     }
 
     /// Starts the track, or pauses it when it is already playing.
@@ -300,7 +324,11 @@ final class BGMLibraryModel {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let data = self.pipe.fileHandleForReading.readDataToEndOfFile()
-                    self.process.waitUntilExit()
+                    // Foundation's waitUntilExit can block forever after a child has already
+                    // disappeared on this macOS; poll the running flag instead.
+                    while self.process.isRunning {
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
                     continuation.resume(
                         returning: (
                             self.process.terminationStatus,

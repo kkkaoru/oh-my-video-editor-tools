@@ -13,6 +13,7 @@ struct TranscriptViewerApp: App {
 
     init(arguments: [String]) {
         let bgm = BGMLibraryModel()
+        bgm.reloadInBackground()
         let audioCorrection = AudioCorrectionModel()
         _bgm = State(initialValue: bgm)
         DebugCapture.listen()

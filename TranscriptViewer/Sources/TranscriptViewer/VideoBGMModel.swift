@@ -142,7 +142,7 @@ final class VideoBGMModel {
 
     /// Shows the video's saved BGM; it starts when the video plays.
     func open(_ video: VideoTranscript?) {
-        if library.tracks.isEmpty { library.reload() }
+        if library.tracks.isEmpty && !library.isLoadingTracks { library.reload() }
         // An unedited original, or a clip whose audio holds its BGM, plays without one, and
         // nothing is saved for it.
         let plays = video.map { !$0.isOriginalOnly && !LoopClipFiles.holdsBGM($0.movieURL) }

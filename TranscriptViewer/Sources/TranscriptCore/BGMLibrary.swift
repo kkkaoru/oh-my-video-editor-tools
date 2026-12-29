@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 /// One saved BGM track. It is unrelated to replay videos and their transcripts.
@@ -121,9 +122,24 @@ public enum BGMLibrary {
             let folders = try? fileManager.contentsOfDirectory(
                 at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         else { return ([], [root.path(percentEncoded: false)]) }
+        let sorted = folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        // The external library holds hundreds of folders; reading their small records in
+        // parallel keeps opening a movie from freezing the main thread.
+        if sorted.count > 1, fileManager === FileManager.default {
+            let box = LoadBox()
+            DispatchQueue.concurrentPerform(iterations: sorted.count) { index in
+                let folder = sorted[index]
+                do {
+                    box.add(track: try track(in: folder))
+                } catch {
+                    box.add(issue: folder.lastPathComponent)
+                }
+            }
+            return box.result()
+        }
         var tracks: [BGMTrack] = []
         var issues: [String] = []
-        for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        for folder in sorted {
             do {
                 tracks.append(try track(in: folder))
             } catch {
@@ -182,6 +198,31 @@ public enum BGMLibrary {
             duration: record.duration, loops: record.loop ?? false,
             loudness: record.loudness.flatMap { $0.isFinite ? $0 : nil },
             timed: record.timed ?? false)
+    }
+
+    /// Collects parallel record reads and sorts them like the sequential path.
+    private final class LoadBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tracks: [BGMTrack] = []
+        private var issues: [String] = []
+
+        func add(track: BGMTrack) {
+            lock.lock()
+            tracks.append(track)
+            lock.unlock()
+        }
+
+        func add(issue: String) {
+            lock.lock()
+            issues.append(issue)
+            lock.unlock()
+        }
+
+        func result() -> (tracks: [BGMTrack], issues: [String]) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (tracks.sorted { $0.title < $1.title }, issues.sorted())
+        }
     }
 
     /// A plain file directly inside the track folder, never a link or a nested path.
