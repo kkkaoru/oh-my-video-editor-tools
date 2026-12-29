@@ -882,7 +882,8 @@ def voice_pcm(pipeline: Pipeline, captions: Captions) -> Path:
     if not (pipeline.steps / "voice-repair.json").is_file():
         raise ReplayError("A voice-repair setting is set, but voice-repair has not passed")
     outputs = record(front.read_receipt(pipeline, "voice-repair").get("outputs"))
-    return Path(str(record(outputs["voice"])["path"]))
+    path = Path(str(record(outputs["voice"])["path"]))
+    return path if path.is_absolute() else (Path.cwd() / path).resolve()
 
 
 def onsets(pipeline: Pipeline, run: Runner) -> dict[str, object]:
