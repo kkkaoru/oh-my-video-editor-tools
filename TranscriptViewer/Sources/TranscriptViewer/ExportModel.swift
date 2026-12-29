@@ -3203,7 +3203,9 @@ final class ExportModel {
             }
             do {
                 try await Self.checkSpace(job, seconds: seconds, space: space)
-                if music != nil {
+                if music != nil, adjustsExportRanges {
+                    status = "BGM境界を調整中…"
+                    setProgress(0.005)
                     // What is cut at the wrap must be a pause, whatever was marked.
                     job.ranges = try await LoopBoundary.snapped(movie: movie, ranges: job.ranges)
                     ranges = Self.snapped(ranges, to: job.ranges)
