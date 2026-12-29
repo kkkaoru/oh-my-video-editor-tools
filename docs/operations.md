@@ -1270,7 +1270,7 @@ the speech-recognition density (characters per second); clicking it seeks.
 ### Clips that loop with their BGM
 
 書き出し joins ranges in the order listed, so a clip can start after a sentence and end with it: list
-the later part first, and let the last range end where the first starts, in a pause. **BGMをループで入れる**
+the later part first, and let the last range end where the first starts, in a pause. **BGMループ**
 mixes the video's BGM into the MP4 at the constant gain 自動 would use over the ranges
 (`CaptionExportMusic`). The BGM's part is chosen by comparing log-band spectra a loop's length apart
 (`MusicLoopFit`), allowing a 2.5 % pitch-preserving stretch; the end of the rendered BGM folds over

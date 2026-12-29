@@ -124,25 +124,27 @@ struct ClipAnimationSheet: View {
             if let live = liveRange ?? Optional(range) {
                 Divider()
                 Text("クロップ拡大率").font(.subheadline)
-                HStack(spacing: 8) {
-                    Text("拡大率").font(.caption).frame(width: 70, alignment: .leading)
-                    TextField(
-                        "倍",
-                        value: Binding(
-                            get: { live.cropZoom ?? group?.cropZoom ?? 1.0 },
-                            set: { model.setCropZoom($0, for: live) }),
-                        format: .number.precision(.fractionLength(0...2))
-                    )
-                    .frame(width: 52)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("この区間のクロップ拡大率")
-                    Text("倍").font(.caption).foregroundStyle(.secondary)
-                    if live.cropZoom != nil {
-                        Button("グループに従う") {
-                            model.setCropZoom(nil, for: live)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("拡大率").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField(
+                            "倍",
+                            value: Binding(
+                                get: { live.cropZoom ?? group?.cropZoom ?? 1.0 },
+                                set: { model.setCropZoom($0, for: live) }),
+                            format: .number.precision(.fractionLength(0...2))
+                        )
+                        .frame(width: 52)
+                        .font(.caption.monospacedDigit())
+                        .accessibilityLabel("この区間のクロップ拡大率")
+                        Text("倍").font(.caption).foregroundStyle(.secondary)
+                        if live.cropZoom != nil {
+                            Button("グループに従う") {
+                                model.setCropZoom(nil, for: live)
+                            }
+                            .font(.caption)
+                            .accessibilityLabel("この区間のクロップ拡大率をグループの既定に戻す")
                         }
-                        .font(.caption)
-                        .accessibilityLabel("この区間のクロップ拡大率をグループの既定に戻す")
                     }
                 }
                 Text(
@@ -172,19 +174,21 @@ struct ClipAnimationSheet: View {
                 )
                 .toggleStyle(.checkbox)
                 .accessibilityLabel("グループの縦画面クロップ")
-                HStack(spacing: 8) {
-                    Text("拡大率").font(.caption).frame(width: 70, alignment: .leading)
-                    TextField(
-                        "倍",
-                        value: Binding(
-                            get: { group.cropZoom },
-                            set: { model.setGroupCropZoom($0) }),
-                        format: .number.precision(.fractionLength(0...2))
-                    )
-                    .frame(width: 52)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("グループのクロップ拡大率")
-                    Text("倍").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("拡大率").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField(
+                            "倍",
+                            value: Binding(
+                                get: { group.cropZoom },
+                                set: { model.setGroupCropZoom($0) }),
+                            format: .number.precision(.fractionLength(0...2))
+                        )
+                        .frame(width: 52)
+                        .font(.caption.monospacedDigit())
+                        .accessibilityLabel("グループのクロップ拡大率")
+                        Text("倍").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(!group.verticalCropEnabled && !group.cropEnabled)
                 .opacity(group.verticalCropEnabled ? 1 : 0.45)
@@ -212,23 +216,25 @@ struct ClipAnimationSheet: View {
                 )
                 .toggleStyle(.checkbox)
                 .accessibilityLabel("リンク先グループの縦画面クロップ")
-                HStack(spacing: 8) {
-                    Text("拡大率").font(.caption).frame(width: 70, alignment: .leading)
-                    TextField(
-                        "倍",
-                        value: Binding(
-                            get: { linkedCropZoom },
-                            set: { value in
-                                let clamped = CropWindow.clampedZoom(value)
-                                linkedCropZoom = clamped
-                                model.setLinkedGroupCropZoom(clamped, for: link)
-                            }),
-                        format: .number.precision(.fractionLength(0...2))
-                    )
-                    .frame(width: 52)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("リンク先グループのクロップ拡大率")
-                    Text("倍").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("拡大率").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField(
+                            "倍",
+                            value: Binding(
+                                get: { linkedCropZoom },
+                                set: { value in
+                                    let clamped = CropWindow.clampedZoom(value)
+                                    linkedCropZoom = clamped
+                                    model.setLinkedGroupCropZoom(clamped, for: link)
+                                }),
+                            format: .number.precision(.fractionLength(0...2))
+                        )
+                        .frame(width: 52)
+                        .font(.caption.monospacedDigit())
+                        .accessibilityLabel("リンク先グループのクロップ拡大率")
+                        Text("倍").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(!linkedVerticalCrop)
                 .opacity(linkedVerticalCrop ? 1 : 0.45)
@@ -365,14 +371,14 @@ struct ClipAnimationSheet: View {
         if let range = liveRange {
             Divider()
             Text("BGMフェード").font(.subheadline)
-            HStack(spacing: 8) {
-                Text("入り").font(.caption).frame(width: 70, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("入り").font(.caption).foregroundStyle(.secondary)
                 AnimationSecondsField(
                     title: "BGMの入りフェード（秒）", limits: 0...3, step: 0.05,
                     value: bgmFadeBinding(range, edge: .start))
             }
-            HStack(spacing: 8) {
-                Text("抜け").font(.caption).frame(width: 70, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("抜け").font(.caption).foregroundStyle(.secondary)
                 AnimationSecondsField(
                     title: "BGMの抜けフェード（秒）", limits: 0...3, step: 0.05,
                     value: bgmFadeBinding(range, edge: .end))

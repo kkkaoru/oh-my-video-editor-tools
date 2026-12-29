@@ -1160,7 +1160,7 @@ enum SelfCheck {
             print("self-check-group-export FAIL the panel has no group named \(group)")
             return 3
         }
-        model.selectGroup(at: index)
+        model.selectGroup(at: index, renderEffectsOnSelect: false)
         model.highQuality = !sourceResolution && !noHighQuality
         model.outputs720p = !sourceResolution && !upscale
         let chosen = model.pieces()

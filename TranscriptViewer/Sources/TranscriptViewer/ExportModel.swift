@@ -89,6 +89,12 @@ struct ExportGroup: Identifiable, Equatable {
     var verticalCropEnabled: Bool = true
     /// The crop zoom factor; 1.0 is no crop (the whole frame) and the default.
     var cropZoom: Double = 1.0
+    /// Export switches kept per clip group (user, 2026-12-29).
+    var includesCaptions: Bool? = nil
+    var includesBGM: Bool? = nil
+    var loopsBGM: Bool? = nil
+    var adjustsExportRanges: Bool? = nil
+    var allowsBurned: Bool? = nil
 
     /// The fade a segment gets when neither it nor its group was changed: long enough to hear as
     /// a fade, short enough not to cover the start of the next segment's speech.
@@ -101,7 +107,10 @@ struct ExportGroup: Identifiable, Equatable {
         bgm: GroupBGM = GroupBGM(), sounds: [GroupSound] = [],
         highQuality: Bool? = nil, qualityTarget: QualityTarget? = nil, outputs720p: Bool? = nil,
         cropEnabled: Bool = false, cropZoom: Double = 1.0,
-        verticalCropEnabled: Bool = true
+        verticalCropEnabled: Bool = true,
+        includesCaptions: Bool? = nil, includesBGM: Bool? = nil,
+        loopsBGM: Bool? = nil, adjustsExportRanges: Bool? = nil,
+        allowsBurned: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -118,6 +127,11 @@ struct ExportGroup: Identifiable, Equatable {
         self.cropEnabled = cropEnabled
         self.cropZoom = cropZoom
         self.verticalCropEnabled = verticalCropEnabled
+        self.includesCaptions = includesCaptions
+        self.includesBGM = includesBGM
+        self.loopsBGM = loopsBGM
+        self.adjustsExportRanges = adjustsExportRanges
+        self.allowsBurned = allowsBurned
     }
 
     /// A group written as its ranges followed by its links.
@@ -129,7 +143,10 @@ struct ExportGroup: Identifiable, Equatable {
         sounds: [GroupSound] = [], highQuality: Bool? = nil, qualityTarget: QualityTarget? = nil,
         outputs720p: Bool? = nil,
         cropEnabled: Bool = false, cropZoom: Double = 1.0,
-        verticalCropEnabled: Bool = true
+        verticalCropEnabled: Bool = true,
+        includesCaptions: Bool? = nil, includesBGM: Bool? = nil,
+        loopsBGM: Bool? = nil, adjustsExportRanges: Bool? = nil,
+        allowsBurned: Bool? = nil
     ) {
         self.init(
             id: id, name: name, items: ranges.map(GroupItem.range) + links.map(GroupItem.link),
@@ -137,7 +154,10 @@ struct ExportGroup: Identifiable, Equatable {
             bgmFadeSeconds: bgmFadeSeconds, bgm: bgm, sounds: sounds,
             highQuality: highQuality, qualityTarget: qualityTarget, outputs720p: outputs720p,
             cropEnabled: cropEnabled, cropZoom: cropZoom,
-            verticalCropEnabled: verticalCropEnabled)
+            verticalCropEnabled: verticalCropEnabled,
+            includesCaptions: includesCaptions, includesBGM: includesBGM,
+            loopsBGM: loopsBGM, adjustsExportRanges: adjustsExportRanges,
+            allowsBurned: allowsBurned)
     }
 
     var ranges: [ExportRange] { items.compactMap(\.range) }
@@ -725,6 +745,12 @@ enum LoopClipFiles {
         var cropZoom: Double? = nil
         /// Per-group vertical screen crop switch (user, 2026-12-25).
         var verticalCropEnabled: Bool? = nil
+        /// Per-group export switches (version 15).
+        var includesCaptions: Bool? = nil
+        var includesBGM: Bool? = nil
+        var loopsBGM: Bool? = nil
+        var adjustsExportRanges: Bool? = nil
+        var allowsBurned: Bool? = nil
     }
 
     struct SavedGroups: Codable, Equatable {
@@ -732,6 +758,8 @@ enum LoopClipFiles {
         let groups: [SavedGroup]
         /// Per-video master switch for the Viewer's vertical crop (user, 2026-12-25).
         var verticalCropEnabled: Bool? = nil
+        /// Last clip group displayed for this movie (version 15).
+        var selectedGroupIndex: Int? = nil
     }
 
     static func groupsURL(of movie: URL) -> URL {
@@ -812,8 +840,21 @@ enum LoopClipFiles {
                 outputs720p: group.outputs720p,
                 cropEnabled: group.cropEnabled ?? false,
                 cropZoom: group.cropZoom ?? 1.0,
-                verticalCropEnabled: group.verticalCropEnabled ?? true)
+                verticalCropEnabled: group.verticalCropEnabled ?? true,
+                includesCaptions: group.includesCaptions,
+                includesBGM: group.includesBGM,
+                loopsBGM: group.loopsBGM,
+                adjustsExportRanges: group.adjustsExportRanges,
+                allowsBurned: group.allowsBurned)
         }
+    }
+
+    /// The last clip group index saved for `movie`, nil for older sidecars.
+    static func savedSelectedGroup(of movie: URL) -> Int? {
+        guard let data = try? Data(contentsOf: groupsURL(of: movie)),
+            let saved = try? JSONDecoder().decode(SavedGroups.self, from: data)
+        else { return nil }
+        return saved.selectedGroupIndex
     }
 
     /// Sounds written for a group: its own waveform placements, or, when it has none, the
@@ -954,10 +995,11 @@ enum LoopClipFiles {
     }
 
     static func saveGroups(
-        _ groups: [ExportGroup], for movie: URL, verticalCropEnabled: Bool? = nil
+        _ groups: [ExportGroup], for movie: URL, verticalCropEnabled: Bool? = nil,
+        selectedGroupIndex: Int? = nil
     ) {
         let payload = SavedGroups(
-            version: 14,
+            version: 15,
             groups: groups.map { group in
                 let hasMarshmallow = group.ranges.contains(where: \.showsMarshmallow)
                 let hasStart = group.ranges.contains { $0.marshmallowStartSeconds != nil }
@@ -1045,8 +1087,14 @@ enum LoopClipFiles {
                     outputs720p: group.outputs720p,
                     cropEnabled: group.cropEnabled ? true : nil,
                     cropZoom: group.cropZoom == 1.0 ? nil : group.cropZoom,
-                    verticalCropEnabled: group.verticalCropEnabled)
-            }, verticalCropEnabled: verticalCropEnabled)
+                    verticalCropEnabled: group.verticalCropEnabled,
+                    includesCaptions: group.includesCaptions,
+                    includesBGM: group.includesBGM,
+                    loopsBGM: group.loopsBGM,
+                    adjustsExportRanges: group.adjustsExportRanges,
+                    allowsBurned: group.allowsBurned)
+            }, verticalCropEnabled: verticalCropEnabled,
+            selectedGroupIndex: selectedGroupIndex)
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: groupsURL(of: movie), options: .atomic)
         }
@@ -1338,18 +1386,49 @@ final class ExportModel {
     /// Where the next range starts, once marked.
     var pendingStart: Double?
     /// Burns the captions again into a movie that already has them (chosen explicitly).
-    var allowsBurned = false
+    var allowsBurned = false {
+        didSet {
+            guard !loadingGroupSettings, allowsBurned != oldValue else { return }
+            saveGroups()
+        }
+    }
     /// Mixes the video's BGM into the export so that the export loops with it (default on).
-    var includesBGM = true
+    var includesBGM = true {
+        didSet {
+            guard !loadingGroupSettings, includesBGM != oldValue else { return }
+            saveGroups()
+        }
+    }
     /// Repeats that BGM under the whole export (default on); off plays the track once.
-    var loopsBGM = true
+    var loopsBGM = true {
+        didSet {
+            guard !loadingGroupSettings, loopsBGM != oldValue else { return }
+            saveGroups()
+        }
+    }
+    /// Moves export range boundaries to nearby pauses when BGM is mixed (default on); off keeps
+    /// the ranges exactly as marked.
+    var adjustsExportRanges = true {
+        didSet {
+            guard !loadingGroupSettings, adjustsExportRanges != oldValue else { return }
+            saveGroups()
+        }
+    }
     /// Burns the captions as the viewer shows them (default on).
-    var includesCaptions = true
+    var includesCaptions = true {
+        didSet {
+            guard !loadingGroupSettings, includesCaptions != oldValue else { return }
+            saveGroups()
+        }
+    }
+    @ObservationIgnored private var loadingGroupSettings = false
     /// One master switch for the Viewer's 9:16 character crop, used by playback and export,
     /// saved per video beside its groups.
     var verticalCropEnabled = false {
         didSet {
-            guard !loadingVerticalCrop, verticalCropEnabled != oldValue, movie != nil else {
+            guard !loadingVerticalCrop, !loadingGroupSettings, verticalCropEnabled != oldValue,
+                movie != nil
+            else {
                 return
             }
             saveGroups()
@@ -1388,7 +1467,12 @@ final class ExportModel {
         saveGroups()
     }
     /// Scales the exported video so its short edge is at most 720 px (default on).
-    var outputs720p = true
+    var outputs720p = true {
+        didSet {
+            guard !loadingGroupSettings, outputs720p != oldValue else { return }
+            saveGroups()
+        }
+    }
     /// Whether the write is capped at 720p. The high-quality pass asks for a bigger picture, so it wins over
     /// the 720p switch: an export with the high-quality pass on is never written at 720p and then reported
     /// as "already 720p, no high-quality pass needed" (user, 2026-12-02).
@@ -1400,8 +1484,8 @@ final class ExportModel {
     /// The waveform can be expanded this far; finer than that is not useful on the measured bins.
     nonisolated static let maximumWaveformZoom = 1_024.0
     /// Timeline zoom factor (1 = whole movie; > 1 zooms in around the playhead or visible window).
-    /// Clipping opens at 512x so a cut is placed on the sample-level detail, not the whole movie
-    /// (user, 2026-11-29).
+    /// Kept for saved files and older callers; the waveform's detail slider uses
+    /// `waveformDetail` (columns per second), independent of the movie's length.
     var waveformZoom: Double = ExportModel.defaultWaveformZoom {
         didSet {
             guard let movie, waveformZoom != oldValue else { return }
@@ -1607,12 +1691,14 @@ final class ExportModel {
     private func updateLinkedGroup(
         _ link: LinkedGroup, _ change: (inout ExportGroup) -> Void
     ) {
+        guard persistsGroups else { return }
         var saved = LoopClipFiles.savedGroups(of: link.movie)
         guard let index = saved.firstIndex(where: { $0.name == link.group }) else { return }
         change(&saved[index])
         LoopClipFiles.saveGroups(
             saved, for: link.movie,
-            verticalCropEnabled: LoopClipFiles.savedVerticalCrop(of: link.movie))
+            verticalCropEnabled: LoopClipFiles.savedVerticalCrop(of: link.movie),
+            selectedGroupIndex: LoopClipFiles.savedSelectedGroup(of: link.movie))
     }
 
     /// One clip section's own crop zoom override; nil follows its group.
@@ -1651,6 +1737,8 @@ final class ExportModel {
     /// Another movie starts with no ranges; a running export carries on.
     func open(_ movie: URL?) {
         guard movie != self.movie else { return }
+        loadingGroupSettings = true
+        defer { loadingGroupSettings = false }
         self.movie = movie
         crop = nil
         showsCropEditor = false
@@ -1680,7 +1768,8 @@ final class ExportModel {
         let hadSavedGroups = !loadedGroups.isEmpty
         if !loadedGroups.isEmpty {
             groups = loadedGroups
-            selectedGroupIndex = 0
+            let saved = movie.flatMap { LoopClipFiles.savedSelectedGroup(of: $0) } ?? 0
+            selectedGroupIndex = min(max(saved, 0), loadedGroups.count - 1)
         } else {
             let legacy = movie.map(LoopClipFiles.savedRanges) ?? []
             groups = [ExportGroup(name: "1", ranges: legacy)]
@@ -1723,19 +1812,27 @@ final class ExportModel {
         loadingVerticalCrop = true
         verticalCropEnabled = movie.map { LoopClipFiles.savedVerticalCrop(of: $0) } ?? false
         loadingVerticalCrop = false
-        highQuality = groups.first?.highQuality ?? false
-        qualityTarget = groups.first?.qualityTarget ?? .none
-        outputs720p = groups.first?.outputs720p ?? true
+        let selectedGroup =
+            groups.indices.contains(selectedGroupIndex) ? groups[selectedGroupIndex] : nil
+        highQuality = selectedGroup?.highQuality ?? false
+        qualityTarget = selectedGroup?.qualityTarget ?? .none
+        outputs720p = selectedGroup?.outputs720p ?? true
         // A movie whose own audio already carries music is exported with that music, never with a
         // library BGM on top: two beds at once is the doubling the viewer plays without.
-        includesBGM = !ranges.isEmpty && !(movie.map(LoopClipFiles.holdsBGM) ?? false)
-        loopsBGM = true
-        includesCaptions = true
+        includesBGM =
+            selectedGroup?.includesBGM
+            ?? (!ranges.isEmpty && !(movie.map(LoopClipFiles.holdsBGM) ?? false))
+        loopsBGM = selectedGroup?.loopsBGM ?? true
+        adjustsExportRanges = selectedGroup?.adjustsExportRanges ?? true
+        includesCaptions = selectedGroup?.includesCaptions ?? true
         pendingStart = nil
-        allowsBurned = false
+        allowsBurned = selectedGroup?.allowsBurned ?? false
         waveformZoom =
             movie.map { Self.savedWaveformZoom(for: $0, defaults: waveformDefaults) }
             ?? Self.defaultWaveformZoom
+        waveformDetail =
+            movie.map { Self.savedWaveformDetail(for: $0, defaults: waveformDefaults) }
+            ?? Self.defaultWaveformDetail
         waveformWindowStart = 0.0
         if let captionsModel { syncMarshmallow(captions: captionsModel) }
         if !isExporting {
@@ -1746,16 +1843,25 @@ final class ExportModel {
     }
 
     /// Selects clip group `index`.
-    func selectGroup(at index: Int) {
+    func selectGroup(at index: Int, renderEffectsOnSelect: Bool = true) {
         guard groups.indices.contains(index) else { return }
         selectedGroupIndex = index
-        // The group keeps the picture it was last exported with (user, 2026-11-30).
-        highQuality = groups[index].highQuality ?? highQuality
-        qualityTarget = groups[index].qualityTarget ?? qualityTarget
-        outputs720p = groups[index].outputs720p ?? outputs720p
+        // The group keeps every export switch it was last shown with (user, 2026-12-29).
+        loadingGroupSettings = true
+        let group = groups[index]
+        highQuality = group.highQuality ?? highQuality
+        qualityTarget = group.qualityTarget ?? qualityTarget
+        outputs720p = group.outputs720p ?? outputs720p
+        includesCaptions = group.includesCaptions ?? includesCaptions
+        includesBGM = group.includesBGM ?? includesBGM
+        loopsBGM = group.loopsBGM ?? loopsBGM
+        adjustsExportRanges = group.adjustsExportRanges ?? adjustsExportRanges
+        allowsBurned = group.allowsBurned ?? allowsBurned
+        loadingGroupSettings = false
         pendingStart = nil
         if let captionsModel { syncMarshmallow(captions: captionsModel) }
-        Task { await renderEffects() }
+        if renderEffectsOnSelect { Task { await renderEffects() } }
+        saveGroups()
     }
 
     /// Adds a new numbered clip group (1, 2, 3, ...) and switches to it.
@@ -2132,10 +2238,10 @@ final class ExportModel {
     func removeGroup(at index: Int) {
         guard groups.count > 1, groups.indices.contains(index) else { return }
         undoable("グループを削除") {
+            let was = selectedGroupIndex
             groups.remove(at: index)
-            selectedGroupIndex = min(selectedGroupIndex, groups.count - 1)
-            pendingStart = nil
-            saveGroups()
+            let next = min(index < was ? max(0, was - 1) : was, groups.count - 1)
+            selectGroup(at: next, renderEffectsOnSelect: false)
         }
     }
 
@@ -2346,19 +2452,28 @@ final class ExportModel {
         }
     }
 
+    /// Self-checks disable persistence so synthetic groups never replace a delivery's sidecar.
+    @ObservationIgnored var persistsGroups = true
+
     /// Persists all clip groups beside `movie`.
     func saveGroups() {
-        guard let movie else { return }
+        guard persistsGroups, let movie else { return }
         // The group records the picture it is being exported with, so selecting it again restores
         // the choice instead of the app's default (user, 2026-11-30).
-        if groups.indices.contains(selectedGroupIndex) {
+        if !loadingGroupSettings, groups.indices.contains(selectedGroupIndex) {
             groups[selectedGroupIndex].highQuality = highQuality
             groups[selectedGroupIndex].qualityTarget =
                 highQuality && qualityTarget != .none ? qualityTarget : nil
             groups[selectedGroupIndex].outputs720p = outputs720p
+            groups[selectedGroupIndex].includesCaptions = includesCaptions
+            groups[selectedGroupIndex].includesBGM = includesBGM
+            groups[selectedGroupIndex].loopsBGM = loopsBGM
+            groups[selectedGroupIndex].adjustsExportRanges = adjustsExportRanges
+            groups[selectedGroupIndex].allowsBurned = allowsBurned
         }
         LoopClipFiles.saveGroups(
-            groups, for: movie, verticalCropEnabled: verticalCropEnabled)
+            groups, for: movie, verticalCropEnabled: verticalCropEnabled,
+            selectedGroupIndex: selectedGroupIndex)
         if let captionsModel { syncMarshmallow(captions: captionsModel) }
     }
 

@@ -1455,29 +1455,31 @@ struct ExportFooter: View {
                 .toggleStyle(.checkbox)
                 .help("キャラクターを認識して動画内を9:16にクロップします（背景は作りません。再生と書き出しの両方）")
                 .accessibilityLabel("縦画面クロップ")
-                HStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("拡大率")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField(
-                        "倍",
-                        value: Binding(
-                            get: {
-                                model.groups.indices.contains(model.selectedGroupIndex)
-                                    ? model.groups[model.selectedGroupIndex].cropZoom : 1.0
-                            },
-                            set: {
-                                model.setGroupCropZoom($0)
-                                Task { await session.refreshPlaybackCrop() }
-                            }),
-                        format: .number.precision(.fractionLength(0...2))
-                    )
-                    .frame(width: 44)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("縦画面クロップの拡大率")
-                    Text("倍")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        TextField(
+                            "倍",
+                            value: Binding(
+                                get: {
+                                    model.groups.indices.contains(model.selectedGroupIndex)
+                                        ? model.groups[model.selectedGroupIndex].cropZoom : 1.0
+                                },
+                                set: {
+                                    model.setGroupCropZoom($0)
+                                    Task { await session.refreshPlaybackCrop() }
+                                }),
+                            format: .number.precision(.fractionLength(0...2))
+                        )
+                        .frame(width: 44)
+                        .font(.caption.monospacedDigit())
+                        .accessibilityLabel("縦画面クロップの拡大率")
+                        Text("倍")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(!model.verticalCropEnabled)
                 .help("標準の9:16クロップにさらに拡大率をかけます（1.0で9:16全体）")
@@ -1500,27 +1502,34 @@ struct ExportFooter: View {
                         .help("この動画は字幕が焼き込み済みです。オンにすると字幕がもう一度書き込まれます")
                 }
                 if let track = session.videoBGM.track {
-                    Toggle("BGMをループで入れる", isOn: $model.loopsBGM)
+                    Toggle("BGMループ", isOn: $model.loopsBGM)
+                        .toggleStyle(.checkbox)
                         .help("「\(track.title)」を動画の長さまで繰り返します（オフで1回だけ流します）")
                         .disabled(!model.includesBGM)
+                    Toggle("区間自動調整", isOn: $model.adjustsExportRanges)
+                        .toggleStyle(.checkbox)
+                        .help("BGMの切れ目が無音になるよう、書き出し区間の境界を近くの無音へ移動します（オフで指定した区間のまま）")
+                        .disabled(!model.includesBGM)
                     // The group's default fade for a segment that sets none; 0 is a hard edge.
-                    HStack(spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("BGMフェード")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField(
-                            "秒",
-                            value: Binding(
-                                get: { model.bgmDefaultFade },
-                                set: { model.setBGMDefaultFade($0) }),
-                            format: .number.precision(.fractionLength(0...2))
-                        )
-                        .frame(width: 52)
-                        .font(.caption.monospacedDigit())
-                        .accessibilityLabel("グループの区間BGMフェード（秒）")
-                        Text("秒")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            TextField(
+                                "秒",
+                                value: Binding(
+                                    get: { model.bgmDefaultFade },
+                                    set: { model.setBGMDefaultFade($0) }),
+                                format: .number.precision(.fractionLength(0...2))
+                            )
+                            .frame(width: 52)
+                            .font(.caption.monospacedDigit())
+                            .accessibilityLabel("グループの区間BGMフェード（秒）")
+                            Text("秒")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .disabled(!model.includesBGM)
                     .help("各区間のBGMの入り／抜けの既定秒数（0でフェードなし）")
