@@ -450,6 +450,31 @@ def picture_encoder(ffmpeg: Path) -> list[str]:
             "-pix_fmt", "yuv420p", "-profile:v", "high"]  # fmt: skip
 
 
+def keyframe_at_or_before(ffprobe: Path, video: Path, start: float) -> float:
+    """The latest video keyframe at or before ``start``; cutting both streams from it keeps
+    picture and sound aligned (the live HLS spools can have gaps near a chunk boundary)."""
+    if start <= 0:
+        return 0.0
+    done = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0",
+         "-read_intervals", f"{max(0.0, start - 60):.3f}%+75", str(video)],
+        capture_output=True, text=True, start_new_session=True,
+    )  # fmt: skip
+    best: float | None = None
+    for line in done.stdout.splitlines():
+        parts = line.split(",")
+        if len(parts) < 2 or "K" not in parts[1]:
+            continue
+        try:
+            moment = float(parts[0])
+        except ValueError:
+            continue
+        if moment <= start + 1e-6 and (best is None or moment > best):
+            best = moment
+    return start if best is None else best
+
+
 def cut(
     ffmpeg: Path, ffprobe: Path, *, video: Path, audio: Path, window: Window, out: Path
 ) -> None:
@@ -459,7 +484,8 @@ def cut(
     copy-decode refuses, so that picture is re-encoded to H.264; an H.264 source is copied
     frame for frame (2026-12-05).
     """
-    length = window.end - window.start
+    aligned = keyframe_at_or_before(ffprobe, video, window.start)
+    length = window.end - aligned
     probed = subprocess.run(
         [str(ffprobe), "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(video)],
@@ -474,8 +500,8 @@ def cut(
     done = subprocess.run(
         [
             str(ffmpeg), "-v", "error", "-y",
-            "-ss", f"{window.start:.3f}", "-t", f"{length:.3f}", "-i", str(video),
-            "-ss", f"{window.start:.3f}", "-t", f"{length:.3f}", "-i", str(audio),
+            "-ss", f"{aligned:.3f}", "-t", f"{length:.3f}", "-i", str(video),
+            "-ss", f"{aligned:.3f}", "-t", f"{length:.3f}", "-i", str(audio),
             "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
             "-movflags", "+faststart", str(copied),
         ],
