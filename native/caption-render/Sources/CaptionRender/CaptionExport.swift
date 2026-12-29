@@ -627,6 +627,57 @@ public enum CaptionExport {
     return (Source(video: video, audio: audio), measured)
   }
 
+  /// Writes the composition's voice track corrected in place to a temporary CAF, so the BGM
+  /// mix receives the corrected speaker voice and never runs the equalizer over the bed.
+  static func writeCorrectedVoice(
+    _ composition: AVMutableComposition, track: AVAssetTrack, to url: URL,
+    configuration: AudioCorrectionConfiguration
+  ) async throws {
+    let reader = try AVAssetReader(asset: composition)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
+    reader.add(output)
+    guard reader.startReading() else {
+      throw failure("Cannot read the voice track for correction", reader.error)
+    }
+    let writer = try AVAssetWriter(outputURL: url, fileType: .caf)
+    let input = AVAssetWriterInput(mediaType: .audio, outputSettings: pcmSettings)
+    input.expectsMediaDataInRealTime = false
+    guard writer.canAdd(input) else {
+      throw CaptionRenderError.unavailable("The writer rejected corrected voice")
+    }
+    writer.add(input)
+    guard writer.startWriting() else {
+      reader.cancelReading()
+      throw failure("Cannot start the corrected voice writer", writer.error)
+    }
+    writer.startSession(atSourceTime: .zero)
+    let processor = AudioCorrectionProcessor(
+      sampleRate: Double(audioRate), channels: audioChannels, configuration: configuration)
+    do {
+      while let sample = output.copyNextSampleBuffer() {
+        try Task.checkCancellation()
+        applyAudioCorrection(processor, to: sample)
+        while !input.isReadyForMoreMediaData {
+          try Task.checkCancellation()
+          try await Task.sleep(for: writerPollInterval)
+        }
+        guard input.append(sample) else {
+          throw failure("The writer rejected a corrected voice sample", writer.error)
+        }
+      }
+      try readerFinished(reader)
+      input.markAsFinished()
+      await writer.finishWriting()
+      guard writer.status == .completed else {
+        throw failure("The corrected voice writer failed", writer.error)
+      }
+    } catch {
+      reader.cancelReading()
+      writer.cancelWriting()
+      throw error
+    }
+  }
+
   /// Runs the shared voice correction over an interleaved Float32 PCM sample buffer in place.
   static func applyAudioCorrection(
     _ processor: AudioCorrectionProcessor, to sample: CMSampleBuffer
@@ -674,7 +725,7 @@ public enum CaptionExport {
       let video = composition.addMutableTrack(
         withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { throw CaptionRenderError.unavailable("Cannot compose the movie's video") }
-    let audio =
+    var audio =
       source.audio == nil
       ? nil
       : composition.addMutableTrack(
@@ -690,6 +741,40 @@ public enum CaptionExport {
       }
     }
     let total = segments.reduce(0) { $0 + $1.endFrame - $1.startFrame }
+    let mutedRanges: [(start: Double, end: Double)] = segments.filter(\.speakerMuted).map {
+      segment in
+      let start = Double(segment.outputFrame) / Double(plan.rate)
+      let length = Double(segment.endFrame - segment.startFrame) / Double(plan.rate)
+      return (start: start, end: start + length)
+    }
+    // Equalization belongs to the speaker's voice alone: correct the voice track before it is
+    // mixed with the bed, so the BGM's volume and the muted speaker ranges stay untouched
+    // (user, 2026-12-27).
+    var correctedVoice: AVURLAsset?
+    let correctedVoiceURL: URL? = staging.appendingPathExtension("voice.caf")
+    defer {
+      if let correctedVoiceURL { try? FileManager.default.removeItem(at: correctedVoiceURL) }
+    }
+    if let voiceTrack = audio, let audioCorrection, audioCorrection.isEnabled,
+      let correctedVoiceURL
+    {
+      try await writeCorrectedVoice(
+        composition, track: voiceTrack, to: correctedVoiceURL, configuration: audioCorrection)
+      let asset = AVURLAsset(url: correctedVoiceURL)
+      correctedVoice = asset
+      guard let correctedTrack = try await asset.loadTracks(withMediaType: .audio).first,
+        let replacement = composition.addMutableTrack(
+          withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+      else {
+        throw CaptionRenderError.unavailable("Cannot compose the corrected voice")
+      }
+      let duration = try await asset.load(.duration)
+      composition.removeTrack(voiceTrack)
+      try replacement.insertTimeRange(
+        CMTimeRange(start: .zero, duration: duration), of: correctedTrack, at: .zero)
+      audio = replacement
+    }
+    defer { withExtendedLifetime(correctedVoice) {} }
     let reader = try AVAssetReader(asset: composition)
     let frames = AVAssetReaderVideoCompositionOutput(
       videoTracks: [video],
@@ -711,7 +796,8 @@ public enum CaptionExport {
           Double(total) / Double(plan.rate) <= CaptionBGMCompressor.longestDuckedSeconds
         {
           try await CaptionBGMCompressor.duck(
-            bgmFile: looped, byVoiceTrack: audio, in: composition)
+            bgmFile: looped, byVoiceTrack: audio, in: composition,
+            mutedRanges: mutedRanges)
         }
         let asset = AVURLAsset(url: looped)
         loop = asset
@@ -773,11 +859,6 @@ public enum CaptionExport {
     var written = 0
     var videoDone = false
     var audioDone = voice == nil
-    let correction: AudioCorrectionProcessor? =
-      audioCorrection?.isEnabled == true && sound != nil
-      ? AudioCorrectionProcessor(
-        sampleRate: Double(audioRate), channels: audioChannels, configuration: audioCorrection!)
-      : nil
     var shown: [Int: Int]? = nil
     var shownIcons: Bool? = nil
     var shownSpans: [Int]? = nil
@@ -969,7 +1050,6 @@ public enum CaptionExport {
         if !audioDone, let voice, let sound, voice.isReadyForMoreMediaData {
           moved = true
           if let sample = sound.copyNextSampleBuffer() {
-            if let correction { applyAudioCorrection(correction, to: sample) }
             guard voice.append(sample) else {
               throw failure("The encoder rejected audio", writer.error)
             }

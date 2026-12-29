@@ -748,6 +748,32 @@ struct VideoBGMTests {
         model.player.replaceCurrentItem(with: nil)
     }
 
+    @Test func aJoinPieceSwitchKeepsTheSequencedBGMPlaying() async throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let model = VideoBGMModel(library: library, settings: [:])
+        model.open(Self.video("join"))
+        model.videoPlaybackChanged(true)
+        try await Self.waitUntil { model.player.currentItem != nil }
+        model.beginSequence()
+        try await Self.waitUntil { model.player.timeControlStatus != .paused }
+        let before = model.player.currentTime().seconds
+        model.holdThroughSwitch()
+        // Replacing an item or seeking reports a brief pause; the order's bed keeps playing.
+        model.videoPlaybackChanged(false)
+        #expect(model.player.timeControlStatus != .paused)
+        #expect(model.sequence)
+        model.update(at: 5)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(model.player.currentTime().seconds >= before)
+        model.videoPlaybackChanged(true)
+        model.videoPlaybackChanged(false)
+        #expect(model.player.timeControlStatus == .paused)
+        model.player.replaceCurrentItem(with: nil)
+    }
+
     @Test func theBGMTabSetsAndClearsTheDefault() throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

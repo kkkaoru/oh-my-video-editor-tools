@@ -236,6 +236,23 @@ import Testing
     #expect(AudioCorrectionTap.make(configuration: AudioCorrectionConfiguration()) != nil)
   }
 
+  @Test func exportCorrectsVoiceBeforeMixingWithMusic() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: true, tone: true)
+    let music = directory.appendingPathComponent("music.m4a")
+    try Synthetic.sine(music)
+    let output = directory.appendingPathComponent("corrected.mp4")
+    let report = try await CaptionExport.export(
+      movie: movie, plan: nil, ranges: nil, output: output,
+      music: CaptionExportMusic(file: music, gain: 0.3, compressorEnabled: true),
+      audioCorrection: AudioCorrectionConfiguration(
+        isEnabled: true, maxMidReductionDB: 20, maxAirRestoreDB: 10))
+    #expect(report.frames == 30)
+    let asset = AVURLAsset(url: output)
+    #expect(try await asset.loadTracks(withMediaType: .audio).count == 1)
+  }
+
   @Test @MainActor func tapInstallsOnPlayerItemAndClearsWhenDisabled() async throws {
     let directory = try Synthetic.directory()
     defer { Synthetic.remove(directory) }

@@ -48,6 +48,15 @@ final class VideoBGMModel {
     private var videoMeasured: [URL: [Double]] = [:]
     /// High-resolution waveform levels (dBFS) of each video's own audio track.
     private var waveformMeasured: [URL: [Double]] = [:]
+    /// The same waveform averaged over the compressor's 150 ms window, so playback ducks with
+    /// the export's smooth envelope instead of following raw syllable bins (user, 2026-12-27).
+    private var smoothedVoice: [URL: [Double]] = [:]
+    /// The playhead is inside a range that silences the speaker: the bed is not ducked there.
+    var speakerMuted = false
+    private var duckState = CaptionPlaybackCompressor()
+    private var duckGain: Float = 1
+    /// A join piece is replacing the movie/seek: the player's brief pause must not stop the bed.
+    private var holdPauseUntilPlaying = false
     /// Audio duration (seconds) of measured waveforms, for exact time-to-bin indexing.
     private var measuredDuration: [URL: Double] = [:]
     /// Videos whose `videoMeasured` came from `measureWaveform` rather than 1 Hz cached levels.
@@ -152,6 +161,9 @@ final class VideoBGMModel {
         }
         movie = video?.movieURL
         query = ""
+        duckState.reset()
+        duckGain = 1
+        speakerMuted = false
         refresh()
     }
 
@@ -251,7 +263,17 @@ final class VideoBGMModel {
         }
     }
 
+    /// Keeps the BGM playing through a join piece's item replacement or seek until the player
+    /// reports playing again (user, 2026-12-27).
+    func holdThroughSwitch() {
+        holdPauseUntilPlaying = true
+    }
+
     func videoPlaybackChanged(_ playing: Bool) {
+        if holdPauseUntilPlaying {
+            if !playing { return }
+            holdPauseUntilPlaying = false
+        }
         videoPlaying = playing
         refresh()
     }
@@ -260,6 +282,8 @@ final class VideoBGMModel {
     /// during continuous playback so the BGM never sounds choppy while still snapping on seeks.
     func update(at seconds: Double) {
         let continuous = videoPlaying && abs(seconds - self.seconds) <= 0.5
+        let dt = continuous ? max(0.01, min(0.5, abs(seconds - self.seconds))) : 0
+        updateDuck(at: seconds, dt: dt, snap: !continuous)
         self.seconds = seconds
         let target = volume
         if continuous {
@@ -297,8 +321,12 @@ final class VideoBGMModel {
     /// the compressor applies gentle reduction only where the voice-to-BGM margin is tight.
     var volume: Float {
         let videoVolume = video.map { $0.isMuted ? 0 : $0.volume } ?? 1
+        return baseGain(at: seconds) * duckGain * videoVolume * Float(segmentGain)
+    }
+
+    /// The un-ducked bed gain at `seconds`, from the video's stored levels or the manual volume.
+    private func baseGain(at seconds: Double) -> Float {
         let bgmTrackDB = track?.loudness ?? BGMLevel.typicalBGMDB
-        let baseGain: Float
         if setting.mode == .automatic {
             var videoDB = BGMLevel.typicalVideoDB
             if let movie, let videoLevels, !videoLevels.isEmpty {
@@ -307,22 +335,48 @@ final class VideoBGMModel {
                     isMeasured: videoMeasuredFromWaveform.contains(movie))
                 videoDB = videoLevels[idx]
             }
-            baseGain = BGMLevel.gain(video: videoDB, bgm: bgmTrackDB, offsetDB: setting.offsetDB)
-        } else {
-            baseGain = setting.volume
+            return BGMLevel.gain(video: videoDB, bgm: bgmTrackDB, offsetDB: setting.offsetDB)
         }
-        let duck: Float
-        if setting.compressorEnabled, let movie, let instant = waveformMeasured[movie],
+        return setting.volume
+    }
+
+    /// Advances the sidechain compressor at the playhead: a silent or muted speaker never ducks,
+    /// and attack/hold/release keep the BGM steady across syllables (user, 2026-12-27).
+    private func updateDuck(at seconds: Double, dt: Double, snap: Bool) {
+        let bgmTrackDB = track?.loudness ?? BGMLevel.typicalBGMDB
+        let base = baseGain(at: seconds)
+        let effectiveBGMDB = bgmTrackDB + 20 * log10(max(Double(base), 1e-6))
+        var voiceDB = -120.0
+        if setting.compressorEnabled, !speakerMuted, let movie, let instant = smoothedVoice[movie],
             !instant.isEmpty
         {
             let idx = binIndex(at: seconds, count: instant.count, for: movie, isMeasured: true)
-            let effectiveBGMDB = bgmTrackDB + 20 * log10(max(Double(baseGain), 1e-6))
-            duck = CaptionBGMCompressor.gainMultiplier(
-                voiceDB: instant[idx], bgmDB: effectiveBGMDB)
-        } else {
-            duck = 1
+            voiceDB = instant[idx]
         }
-        return baseGain * duck * videoVolume * Float(segmentGain)
+        duckGain = duckState.multiplier(
+            voiceDB: voiceDB, bgmDB: effectiveBGMDB, seconds: snap ? 0 : dt, snap: snap)
+    }
+
+    /// A waveform's dBFS bins averaged in power over the compressor's RMS window.
+    nonisolated static func smoothedVoiceLevels(
+        _ levels: [Double], secondsPerBin: Double
+    ) -> [Double] {
+        guard !levels.isEmpty, secondsPerBin > 0 else { return levels }
+        let window = max(
+            1, Int((CaptionBGMCompressor.rmsWindowSeconds / secondsPerBin).rounded()))
+        var power: [Double] = []
+        var result: [Double] = []
+        var running = 0.0
+        for (index, db) in levels.enumerated() {
+            let value = db > -120 ? pow(10, db / 10) : 0
+            power.append(value)
+            running += value
+            if index >= window { running -= power[index - window] }
+            let count = Double(min(index + 1, window))
+            let mean = running / count
+            result.append(mean > 1e-12 ? 10 * log10(mean) : -120.0)
+        }
+        return result
     }
 
     /// Maps `seconds` into a level array: 1 Hz cached excitement levels index by whole seconds,
@@ -462,6 +516,7 @@ final class VideoBGMModel {
         }
         measureLeadIn(track)
         if setting.mode == .automatic, let movie { levels(movie) }
+        updateDuck(at: seconds, dt: 0, snap: true)
         player.volume = volume
         // Paused, not unloaded: resuming continues the track where it stopped.
         guard videoPlaying, !stopped else {
@@ -590,6 +645,11 @@ final class VideoBGMModel {
                     measuredDuration[movie] = assetDuration
                 }
                 waveformMeasured[movie] = measured
+                let binSeconds =
+                    (measuredDuration[movie] ?? 0) > 0
+                    ? measuredDuration[movie]! / Double(measured.count) : 0.05
+                smoothedVoice[movie] = Self.smoothedVoiceLevels(
+                    measured, secondsPerBin: binSeconds)
                 if videoMeasured[movie]?.isEmpty ?? true {
                     let binsPerSec =
                         (measuredDuration[movie] ?? 0) > 0
@@ -598,6 +658,7 @@ final class VideoBGMModel {
                     videoMeasured[movie] = BGMLevel.smoothed(measured, radius: radius)
                     videoMeasuredFromWaveform.insert(movie)
                 }
+                updateDuck(at: seconds, dt: 0, snap: true)
                 player.volume = volume
             }
         }

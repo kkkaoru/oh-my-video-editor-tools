@@ -292,6 +292,33 @@ import Testing
     #expect(abs(tightBGM[990] - tightBGM[850]) < 0.015)
   }
 
+  @Test func aMutedSpeakerRangeDoesNotDuckTheBGM() {
+    let frames = 6_000
+    var bgm = [Float](repeating: 0.2, count: frames)
+    let voice = [Float](repeating: 0.25, count: frames)
+    CaptionBGMCompressor.duck(
+      bgm: &bgm, voice: voice, sampleRate: 1_000, channels: 1,
+      mutedRanges: [(start: 1.0, end: 6.0)])
+    #expect(bgm[800] < 0.14)
+    #expect(bgm[5_900] > 0.185)
+  }
+
+  @Test func playbackCompressorSnapsAttacksHoldsAndReleases() {
+    let target = CaptionBGMCompressor.gainReductionDB(voiceDB: -22, bgmDB: -28)
+    let expected = Float(pow(10, -target / 20))
+    var compressor = CaptionPlaybackCompressor()
+    let snapped = compressor.multiplier(voiceDB: -22, bgmDB: -28, seconds: 0, snap: true)
+    #expect(abs(snapped - expected) < 0.001)
+    let attacked = compressor.multiplier(voiceDB: -22, bgmDB: -28, seconds: 0.1)
+    #expect(abs(attacked - snapped) < 0.001)
+    var released = attacked
+    for _ in 0..<12 {
+      released = compressor.multiplier(voiceDB: -120, bgmDB: -28, seconds: 0.1)
+    }
+    #expect(released > attacked)
+    #expect(compressor.multiplier(voiceDB: -120, bgmDB: -28, seconds: 0, snap: true) == 1)
+  }
+
   /// A fit that runs past the track's own end still renders: the decoder returns a few frames
   /// fewer than the range asked for, which used to fail the export with "The BGM ended before the
   /// loop" (user, 2026-11-23).

@@ -106,17 +106,20 @@ public struct CaptionExportMusicSegment: Codable, Equatable, Sendable {
 /// Uses an RMS envelope, hold time, and slow musical release so BGM never pumps or sounds choppy.
 public enum CaptionBGMCompressor {
   /// Minimum desired separation (dB) between active voice and BGM. No compression occurs above this.
-  public static let minimumMarginDB = 18.0
+  /// Kept below the automatic -18 dB offset so ordinary speech dynamics never sit on the knee.
+  public static let minimumMarginDB = 14.0
   /// Soft knee width (dB) around `minimumMarginDB` for transparent onset.
   public static let kneeDB = 4.0
   /// Below this voice level (dBFS), the speaker is pausing/silent; BGM is never ducked.
   public static let voiceFloorDB = -42.0
-  public static let ratio = 2.5
-  public static let maxReductionDB = 9.0
-  public static let rmsWindowSeconds = 0.15
-  public static let attackSeconds = 0.12
-  public static let holdSeconds = 0.30
-  public static let releaseSeconds = 0.90
+  /// Gentle ratio and a modest ceiling keep the bed full instead of sounding muffled, while the
+  /// slower window and longer hold/release stop syllable-level pumping (user, 2026-12-27).
+  public static let ratio = 2.0
+  public static let maxReductionDB = 7.0
+  public static let rmsWindowSeconds = 0.35
+  public static let attackSeconds = 0.20
+  public static let holdSeconds = 0.60
+  public static let releaseSeconds = 1.50
   /// The longest bed the compressor ducks: it holds the bed and the voice in memory, so a
   /// four-hour export would need several gigabytes. A longer bed plays at its constant gain.
   // shortcut: the ducking is not streamed yet; stream it when a whole delivery must duck.
@@ -150,7 +153,8 @@ public enum CaptionBGMCompressor {
   /// `voice` (`bgm` should already be scaled by `music.gain`). Uses 150 ms RMS windows, hold,
   /// attack, and slow musical release so BGM never sounds choppy across syllables or brief gaps.
   public static func duck(
-    bgm: inout [Float], voice: [Float], sampleRate: Double, channels: Int
+    bgm: inout [Float], voice: [Float], sampleRate: Double, channels: Int,
+    mutedRanges: [(start: Double, end: Double)] = []
   ) {
     guard sampleRate > 0, channels > 0 else { return }
     let frames = min(bgm.count, voice.count) / channels
@@ -165,6 +169,8 @@ public enum CaptionBGMCompressor {
     for block in 0..<blockCount {
       let start = block * blockSize
       let end = min(frames, start + blockSize)
+      let at = Double(start) / sampleRate
+      let voiceMuted = mutedRanges.contains { at >= $0.start && at < $0.end }
       var vSum = 0.0
       var bSum = 0.0
       for frame in start..<end {
@@ -172,12 +178,12 @@ public enum CaptionBGMCompressor {
         for channel in 0..<channels {
           let v = Double(voice[base + channel])
           let b = Double(bgm[base + channel])
-          vSum += v * v
+          if !voiceMuted { vSum += v * v }
           bSum += b * b
         }
       }
       let denom = Double((end - start) * channels)
-      voiceBlockPower[block] = vSum / denom
+      voiceBlockPower[block] = voiceMuted ? 0 : vSum / denom
       bgmBlockPower[block] = bSum / denom
     }
 
@@ -240,7 +246,8 @@ public enum CaptionBGMCompressor {
   /// Reads the composed `voiceTrack` from `composition` and ducks `bgmFile` in place.
   static func duck(
     bgmFile: URL, byVoiceTrack voiceTrack: AVMutableCompositionTrack,
-    in composition: AVMutableComposition
+    in composition: AVMutableComposition,
+    mutedRanges: [(start: Double, end: Double)] = []
   ) async throws {
     let reader = try AVAssetReader(asset: composition)
     let output = AVAssetReaderTrackOutput(
@@ -273,7 +280,8 @@ public enum CaptionBGMCompressor {
       }
     }
     duck(
-      bgm: &interleaved, voice: voiceSamples, sampleRate: format.sampleRate, channels: channels)
+      bgm: &interleaved, voice: voiceSamples, sampleRate: format.sampleRate, channels: channels,
+      mutedRanges: mutedRanges)
     for frame in 0..<count {
       for channel in 0..<channels {
         rows[channel][frame] = interleaved[frame * channels + channel]
@@ -289,6 +297,42 @@ public enum CaptionBGMCompressor {
         AVLinearPCMIsFloatKey: true,
       ])
     try outFile.write(from: buffer)
+  }
+}
+
+/// The same margin-aware attack/hold/release the export uses, stepped at the Viewer's playhead
+/// ticks so playback and export duck alike instead of following raw waveform bins.
+public struct CaptionPlaybackCompressor: Sendable {
+  private var currentReductionDB = 0.0
+  private var holdRemaining = 0.0
+
+  public init() {}
+
+  public mutating func reset() {
+    currentReductionDB = 0
+    holdRemaining = 0
+  }
+
+  public mutating func multiplier(
+    voiceDB: Double, bgmDB: Double, seconds: Double, snap: Bool = false
+  ) -> Float {
+    let target = CaptionBGMCompressor.gainReductionDB(voiceDB: voiceDB, bgmDB: bgmDB)
+    if snap {
+      currentReductionDB = target
+      holdRemaining = target > 0 ? CaptionBGMCompressor.holdSeconds : 0
+    } else if seconds > 0 {
+      if target > currentReductionDB {
+        let coefficient = exp(-seconds / CaptionBGMCompressor.attackSeconds)
+        currentReductionDB = coefficient * currentReductionDB + (1 - coefficient) * target
+        holdRemaining = CaptionBGMCompressor.holdSeconds
+      } else if holdRemaining > 0 {
+        holdRemaining = max(0, holdRemaining - seconds)
+      } else {
+        let coefficient = exp(-seconds / CaptionBGMCompressor.releaseSeconds)
+        currentReductionDB = coefficient * currentReductionDB + (1 - coefficient) * target
+      }
+    }
+    return Float(pow(10, -currentReductionDB / 20))
   }
 }
 
