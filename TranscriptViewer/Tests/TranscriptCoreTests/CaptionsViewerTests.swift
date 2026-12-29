@@ -477,7 +477,7 @@ struct CaptionsModelTests {
         let fixture = try CaptionPlanFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         let model = try await Self.opened(fixture.movie)
-        #expect(model.overlaySettings.style == nil)
+        #expect(model.overlaySettings.style?.fontSize == 100)
         var draft = SubtitlePresetDraft()
         draft.name = "おおきめ"
         draft.fontSize = 132

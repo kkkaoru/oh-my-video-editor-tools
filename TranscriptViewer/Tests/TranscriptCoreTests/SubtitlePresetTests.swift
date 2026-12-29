@@ -197,4 +197,20 @@ struct UserSubtitlePresetTests {
         #expect(drawn.colours.top == source.colours.top)
         #expect(drawn.name == draft.name)
     }
+
+    @Test func aRegisteredPresetsOwnFontSizeIsDrawnInsteadOfThePlansFace() throws {
+        #expect(SubtitlePresets.standard.style.fontSize == 100)
+        #expect(SubtitlePresetDraft().fontSize == 100)
+        let large = try #require(SubtitlePresets.preset("large"))
+        #expect(large.style.fontSize > 100)
+        let selection = SubtitlePresetSelection(large)
+        let drawn = selection.drawn(atPlanFace: 82.95580110497238)
+        #expect(drawn.fontSize == large.style.fontSize)
+    }
+
+    @Test func noBuiltInPresetUsesAFontSizeAroundEightyPoints() {
+        #expect(SubtitlePresets.preset("compact") == nil)
+        #expect(SubtitlePresets.preset("compact-rose") == nil)
+        #expect(!SubtitlePresets.builtin.contains { (75...95).contains($0.style.fontSize) })
+    }
 }

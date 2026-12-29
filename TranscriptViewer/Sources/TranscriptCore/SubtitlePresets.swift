@@ -111,7 +111,7 @@ public enum SubtitlePresets {
 
     /// Style 20's geometry at `fontSize`, with its outlines scaled to the same reference.
     static func geometry(
-        fontSize: Double = 88, keyline: Double = 1.443, whiteBorder: Double = 10.08,
+        fontSize: Double = 100, keyline: Double = 1.443, whiteBorder: Double = 10.08,
         rim: Double = 13.08, topLocation: Double = 0.2688, bottomLocation: Double = 0.3944
     ) -> MotionCaptionStyle {
         MotionCaptionStyle(
@@ -148,12 +148,7 @@ public enum SubtitlePresets {
             style: geometry(), colours: sky),
         SubtitlePreset(
             id: "large", name: "大きめ", kind: .style,
-            style: geometry(fontSize: 100, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
-            colours: sky),
-        SubtitlePreset(
-            id: "compact", name: "小さめ", kind: .style,
-            style: geometry(
-                fontSize: 76, keyline: 1.25, whiteBorder: 8.7, rim: 11.3),
+            style: geometry(fontSize: 113.64, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
             colours: sky),
         SubtitlePreset(
             id: "wide", name: "太フチ", kind: .style,
@@ -190,11 +185,11 @@ public enum SubtitlePresets {
     static let combinations: [SubtitlePreset] = [
         SubtitlePreset(
             id: "large-sunset", name: "大きめ×夕焼け", kind: .combination,
-            style: geometry(fontSize: 100, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
+            style: geometry(fontSize: 113.64, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
             colours: sunset),
         SubtitlePreset(
             id: "large-mint", name: "大きめ×ミント", kind: .combination,
-            style: geometry(fontSize: 100, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
+            style: geometry(fontSize: 113.64, keyline: 1.64, whiteBorder: 11.4, rim: 14.8),
             colours: mint),
         SubtitlePreset(
             id: "wide-gold", name: "太フチ×ゴールド", kind: .combination,
@@ -202,10 +197,6 @@ public enum SubtitlePresets {
         SubtitlePreset(
             id: "slim-mint", name: "細フチ×ミント", kind: .combination,
             style: geometry(keyline: 1, whiteBorder: 7, rim: 9), colours: mint),
-        SubtitlePreset(
-            id: "compact-rose", name: "小さめ×ローズ", kind: .combination,
-            style: geometry(fontSize: 76, keyline: 1.25, whiteBorder: 8.7, rim: 11.3),
-            colours: rose),
         SubtitlePreset(
             id: "punch-mono", name: "濃い×モノクロ", kind: .combination,
             style: geometry(topLocation: 0.22, bottomLocation: 0.34), colours: mono),
@@ -285,7 +276,7 @@ public enum UserSubtitlePresets {
 /// (user, 2026-11-24).
 public struct SubtitlePresetDraft: Equatable, Sendable {
     public var name = "新しいプリセット"
-    public var fontSize = 88.0
+    public var fontSize = 100.0
     public var keyline = 1.443
     public var whiteBorder = 10.08
     public var rim = 13.08
@@ -387,18 +378,13 @@ public struct SubtitlePresetSelection: Codable, Equatable, Sendable {
     /// The registered preset this selection names, nil when the catalog no longer has it.
     public var resolved: SubtitlePreset? { SubtitlePresets.preset(preset) }
 
-    /// The style drawn for a plan whose own face is `planFace`.
+    /// The style drawn for a plan.
     ///
-    /// The preset brings the look; the face is the plan's, unless the user picked another size. The
-    /// plan wraps its lines at its own face, so drawing the catalog's face instead re-broke lines
-    /// that already fitted the safe zone (`ポストカードね` lost `ね`, user 2026-12-14). One rule,
-    /// used by the player and by the self-check, so neither can disagree with the other.
-    public func drawn(atPlanFace planFace: Double?) -> MotionCaptionStyle {
-        guard let catalogFace = resolved?.style.fontSize,
-            style.fontSize == catalogFace,
-            let planFace, planFace > 0, planFace != catalogFace
-        else { return style }
-        return style.scaled(by: planFace / catalogFace)
+    /// A preset states its own face size; the viewer and exporter pass it to `CaptionOverlay`,
+    /// which re-breaks lines that no longer fit at that size (user 2026-12-28). The plan face is
+    /// kept in the signature for callers and self-checks, but never overrides the preset's size.
+    public func drawn(atPlanFace _: Double?) -> MotionCaptionStyle {
+        style
     }
 }
 

@@ -2246,8 +2246,9 @@ enum SelfCheck {
         var blank: [String] = []
         // 6553 titles are drawn on the main actor: yielding between batches keeps the app's own
         // stall watchdog quiet, which is what a frozen window would be reported as (2026-12-13).
+        // 120pt captions re-wrap to more lines, so yield every 50 titles to stay under the 2s limit.
         for (index, title) in want.enumerated() {
-            if index % 200 == 0 { try? await Task.sleep(for: .milliseconds(1)) }
+            if index % 50 == 0 { try? await Task.sleep(for: .milliseconds(1)) }
             let frame = title.startFrame + (title.endFrame - title.startFrame) / 2
             guard let layers = try? overlay.layers(at: frame), !layers.isEmpty,
                 layers.allSatisfy({ $0.image.width > 0 && $0.image.height > 0 })

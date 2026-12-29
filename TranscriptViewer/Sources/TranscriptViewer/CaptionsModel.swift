@@ -327,11 +327,12 @@ final class CaptionsModel {
         defaults?.set(looks, forKey: Self.looksKey)
     }
 
-    /// The preset's style, drawn and exported instead of the plan's own; nil is the plan's.
-    /// The preset brings its look and the plan keeps its face, so the plan stays the single source
-    /// of line breaks (`SubtitlePresetSelection.drawn(atPlanFace:)`).
+    /// The preset's style, drawn and exported; a video without a stored preset uses the 120pt
+    /// standard style so old videos get the new default. The overlay re-breaks lines to the safe
+    /// width at that face size.
     var presetStyle: MotionCaptionStyle? {
-        preset?.drawn(atPlanFace: captions?.plan.style.fontSize)
+        if let preset { return preset.drawn(atPlanFace: captions?.plan.style.fontSize) }
+        return captions == nil ? nil : SubtitlePresets.standard.appliedStyle
     }
 
     /// Reads `movie`'s stored preset; a file the catalog no longer has is reported, not drawn.
