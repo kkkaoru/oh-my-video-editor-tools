@@ -53,6 +53,8 @@ youtube = [
 ]
 # The web viewer's clip points on the Mac (replay.clip_models): clef's MLX backbone and Bonsai.
 clips = ["mlx-lm==0.32.2", "mlx-vlm>=0.7.10", "laya-mlx==0.5.0", "numpy>=2.2,<3"]
+# replay.block_noise_ml (edits/.venv-block-noise): Remaster DRUNet student ONNX.
+block-noise = ["onnxruntime>=1.20,<2", "numpy>=2.2,<3"]
 
 [dependency-groups]
 dev = [
@@ -87,6 +89,8 @@ conflicts = [
     [{ extra = "speaker-extraction" }, { group = "dev" }],
     [{ extra = "speaker-extraction" }, { extra = "editing" }],
     [{ extra = "speaker-extraction" }, { extra = "roformer" }],
+    [{ extra = "speaker-extraction" }, { extra = "block-noise" }],
+    [{ extra = "usef-extraction" }, { extra = "block-noise" }],
     [{ extra = "dialogue-separation" }, { extra = "roformer" }],
     [{ extra = "dialogue-separation" }, { extra = "speaker-extraction" }],
     [{ extra = "usef-extraction" }, { extra = "speaker-extraction" }],
