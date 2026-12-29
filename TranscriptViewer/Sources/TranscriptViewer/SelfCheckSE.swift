@@ -489,6 +489,24 @@ extension SelfCheck {
         report(
             "default-zoom", ExportModel.defaultWaveformZoom == 512,
             "zoom=\(ExportModel.defaultWaveformZoom)")
+        report(
+            "detail-default", ExportModel.defaultWaveformDetail == 150,
+            "detail=\(ExportModel.defaultWaveformDetail)/s")
+        let detailPosition = CropWaveformView.detailSliderValue(ExportModel.defaultWaveformDetail)
+        let detailBack = CropWaveformView.detailFromSlider(detailPosition)
+        report(
+            "detail-slider-round-trip", abs(detailBack - ExportModel.defaultWaveformDetail) < 1,
+            "150 -> \(String(format: "%.3f", detailPosition)) -> \(String(format: "%.1f", detailBack))")
+        let detailLong = CropWaveformView.visibleSeconds(duration: 16_000, columnsPerSecond: 150)
+        let detailShort = CropWaveformView.visibleSeconds(duration: 600, columnsPerSecond: 150)
+        report(
+            "detail-independent-of-duration", abs(detailLong - detailShort) < 1e-9,
+            "long=\(detailLong)s short=\(detailShort)s")
+        let detailFine = CropWaveformView.visibleSeconds(
+            duration: 16_000, columnsPerSecond: ExportModel.maximumWaveformDetail)
+        report(
+            "detail-finer-than-1024x", detailFine < 16_000 / ExportModel.maximumWaveformZoom,
+            "fine=\(String(format: "%.2f", detailFine))s old=\(String(format: "%.2f", 16_000 / ExportModel.maximumWaveformZoom))s")
         let width = 1_200.0
         let duration = 600.0
         let coarse = WaveformScrub.stepPerPixel(width: width, zoom: 1, duration: duration)
@@ -877,7 +895,7 @@ extension SelfCheck {
         // Whole clip in the window, first group selected: the window is 1/waveformZoom of the
         // clip, so at the 512x default a mark at 1.5s sits outside it and nothing draws.
         model.selectGroup(at: 0)
-        model.waveformZoom = 1
+        model.waveformDetail = ExportModel.minimumWaveformDetail
         model.waveformWindowStart = 0
         try? await Task.sleep(for: .milliseconds(600))
         let library = SelfCheck.seRoot().map { SELibrary.load(in: $0).sounds } ?? []
@@ -908,7 +926,7 @@ extension SelfCheck {
         // is what took the mouse from them: the retime the drag makes is measured here, and the
         // layer's return is a gate, because a synthetic mouse event never reaches a SwiftUI
         // gesture (tried window.sendEvent and NSApp.sendEvent, 2026-12-02).
-        model.waveformZoom = 1
+        model.waveformDetail = ExportModel.minimumWaveformDetail
         model.waveformWindowStart = 0
         model.ranges = [ExportRange(start: 0, end: 2)]
         model.saveGroups()

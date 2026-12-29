@@ -46,7 +46,19 @@ struct CropWaveformView: View {
     }
 
     private var visibleSpan: Double {
-        1.0 / max(model.waveformZoom, 1.0)
+        Self.visibleSpan(duration: duration, columnsPerSecond: model.waveformDetail)
+    }
+
+    /// The seconds of audio shown for a detail in measured columns per second. Independent of
+    /// the movie's length: the same detail shows the same span in a clip and a long delivery.
+    static func visibleSeconds(duration: Double, columnsPerSecond: Double) -> Double {
+        guard duration > 0 else { return 0 }
+        return min(duration, Double(waveformColumns) / max(columnsPerSecond, 1))
+    }
+
+    static func visibleSpan(duration: Double, columnsPerSecond: Double) -> Double {
+        guard duration > 0 else { return 1 }
+        return min(1, visibleSeconds(duration: duration, columnsPerSecond: columnsPerSecond) / duration)
     }
 
     private var visibleStartSeconds: Double {
@@ -54,7 +66,7 @@ struct CropWaveformView: View {
     }
 
     private var visibleDurationSeconds: Double {
-        visibleSpan * max(duration, 0)
+        Self.visibleSeconds(duration: duration, columnsPerSecond: model.waveformDetail)
     }
 
     private var visibleEndSeconds: Double {
@@ -76,32 +88,33 @@ struct CropWaveformView: View {
                 // The zoom slider lives in this header, not between the waveform and the panel's
                 // first row where it was intrusive: dragging it is still how the magnification
                 // is set (user, 2026-12-02).
-                Slider(value: zoomSliderValue, in: 0...1)
+                Slider(value: detailSliderValue, in: 0...1)
                     .frame(width: 120)
-                    .accessibilityLabel("波形の拡大率")
-                    .help("波形の拡大率をドラッグで変えます")
+                    .accessibilityLabel("波形の詳細")
+                    .help("波形の詳細をドラッグで変えます。動画の長さとは関係ありません")
                 Button {
-                    adjustZoom(by: 1 / 1.5)
+                    adjustDetail(by: 1 / 1.5)
                 } label: {
                     Image(systemName: "minus.magnifyingglass")
                 }
                 .buttonStyle(.borderless)
-                .disabled(model.waveformZoom <= 1.01)
-                .help("波形を縮小します")
-                .accessibilityLabel("波形を縮小")
+                .disabled(model.waveformDetail <= ExportModel.minimumWaveformDetail + 0.01)
+                .help("粗くします（より長い区間を表示）")
+                .accessibilityLabel("波形の詳細を下げる")
                 Button {
-                    adjustZoom(by: 1.5)
+                    adjustDetail(by: 1.5)
                 } label: {
                     Image(systemName: "plus.magnifyingglass")
                 }
                 .buttonStyle(.borderless)
-                .disabled(model.waveformZoom >= ExportModel.maximumWaveformZoom - 0.1)
-                .help("波形を拡大します")
-                .accessibilityLabel("波形を拡大")
-                Text(String(format: "%.1fx", model.waveformZoom))
+                .disabled(model.waveformDetail >= ExportModel.maximumWaveformDetail - 0.01)
+                .help("細かくします（より短い区間を表示）")
+                .accessibilityLabel("波形の詳細を上げる")
+                Text("\(Int(model.waveformDetail.rounded()))/秒")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(width: 64, alignment: .trailing)
+                    .accessibilityLabel("1秒あたり \(Int(model.waveformDetail.rounded())) 点")
                 if let onOpenSpectrum {
                     Button(action: onOpenSpectrum) {
                         Label(
@@ -161,17 +174,17 @@ struct CropWaveformView: View {
                 uniqueKeysWithValues: SELibrary.load(in: root).sounds.map { ($0.id, $0.title) })
         }
         .onChange(of: duration) { _, _ in requestVisibleWindow() }
-        .onChange(of: model.waveformZoom) { _, _ in requestVisibleWindow() }
+        .onChange(of: model.waveformDetail) { _, _ in requestVisibleWindow() }
         .onChange(of: model.waveformWindowStart) { _, _ in requestVisibleWindow() }
         .onChange(of: currentSeconds) { _, seconds in
             guard followsPlayhead, duration > 0 else { return }
             // Scroll only when the playhead nears the window's edge: re-centring every frame
             // re-measured the window 30 times a second and made the picture jump.
-            model.followWaveform(on: seconds / duration)
+            model.followWaveform(on: seconds / duration, span: visibleSpan)
         }
         .onChange(of: followsPlayhead) { _, following in
             guard following, duration > 0 else { return }
-            model.centerWaveform(on: currentSeconds / duration)
+            model.centerWaveform(on: currentSeconds / duration, span: visibleSpan)
         }
     }
 
@@ -270,10 +283,25 @@ struct CropWaveformView: View {
         pow(ExportModel.maximumWaveformZoom, min(max(value, 0), 1))
     }
 
-    private var zoomSliderValue: Binding<Double> {
+    /// The detail slider's position (0...1) for columns per second, logarithmic so each step
+    /// multiplies the detail by the same factor.
+    static func detailSliderValue(_ detail: Double) -> Double {
+        let low = log(ExportModel.minimumWaveformDetail)
+        let high = log(ExportModel.maximumWaveformDetail)
+        return (log(min(max(detail, ExportModel.minimumWaveformDetail),
+            ExportModel.maximumWaveformDetail)) - low) / (high - low)
+    }
+
+    static func detailFromSlider(_ value: Double) -> Double {
+        let low = log(ExportModel.minimumWaveformDetail)
+        let high = log(ExportModel.maximumWaveformDetail)
+        return exp(low + min(max(value, 0), 1) * (high - low))
+    }
+
+    private var detailSliderValue: Binding<Double> {
         Binding(
-            get: { Self.zoomSliderValue(model.waveformZoom) },
-            set: { setZoom(Self.zoomFromSlider($0)) })
+            get: { Self.detailSliderValue(model.waveformDetail) },
+            set: { setDetail(Self.detailFromSlider($0)) })
     }
 
     private var waveformCanvas: some View {
@@ -363,8 +391,8 @@ struct CropWaveformView: View {
             .gesture(
                 MagnificationGesture()
                     .onChanged { scale in
-                        let target = model.waveformZoom * Double(scale)
-                        setZoom(target)
+                        let target = model.waveformDetail * Double(scale)
+                        setDetail(target)
                     }
             )
             .gesture(
@@ -611,25 +639,34 @@ struct CropWaveformView: View {
 
     /// A rightward scroll or swipe slides the waveform right, revealing earlier audio.
     private func pan(by points: CGFloat, width: CGFloat) -> Bool {
-        guard model.waveformZoom > 1.01, width > 1 else { return false }
+        guard visibleSpan < 0.999, width > 1 else { return false }
         let fraction = -Double(points) / Double(width) * visibleSpan
-        model.panWaveform(by: fraction)
+        model.panWaveform(by: fraction, span: visibleSpan)
         return true
     }
 
-    private func adjustZoom(by multiplier: Double) {
-        setZoom(model.waveformZoom * multiplier)
+    private func adjustDetail(by multiplier: Double) {
+        setDetail(model.waveformDetail * multiplier)
     }
 
-    private func setZoom(_ target: Double) {
+    private func setDetail(_ target: Double) {
+        guard target.isFinite else { return }
+        let clamped = min(
+            max(target, ExportModel.minimumWaveformDetail), ExportModel.maximumWaveformDetail)
+        guard clamped != model.waveformDetail else { return }
+        let oldSpan = visibleSpan
         let anchor =
             duration > 0
             ? min(
                 max(
                     (currentSeconds / duration - model.waveformWindowStart)
-                        / max(visibleSpan, 1e-6), 0), 1)
+                        / max(oldSpan, 1e-6), 0), 1)
             : 0.5
-        model.zoomWaveform(to: target, anchorFraction: anchor)
+        model.waveformDetail = clamped
+        let newSpan = Self.visibleSpan(duration: duration, columnsPerSecond: clamped)
+        model.waveformWindowStart = min(
+            max(model.waveformWindowStart + anchor * (oldSpan - newSpan), 0),
+            max(0, 1 - newSpan))
     }
 }
 

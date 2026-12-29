@@ -1495,6 +1495,18 @@ final class ExportModel {
     /// Where the clipping waveform opens unless the user zooms out.
     nonisolated static let defaultWaveformZoom = 512.0
     nonisolated static let waveformZoomKey = "TranscriptViewer.waveformZoom"
+    /// The waveform's detail in measured columns per second. Unlike a movie-length zoom, the
+    /// same value shows the same seconds of audio in a short clip and a multi-hour delivery.
+    var waveformDetail: Double = ExportModel.defaultWaveformDetail {
+        didSet {
+            guard let movie, waveformDetail != oldValue else { return }
+            Self.saveWaveformDetail(waveformDetail, for: movie, defaults: waveformDefaults)
+        }
+    }
+    nonisolated static let defaultWaveformDetail = 150.0
+    nonisolated static let minimumWaveformDetail = 10.0
+    nonisolated static let maximumWaveformDetail = 2_400.0
+    nonisolated static let waveformDetailKey = "TranscriptViewer.waveformDetail"
     /// Normalized start of the visible waveform window (0...1).
     var waveformWindowStart: Double = 0.0
     private(set) var movie: URL?
@@ -2519,6 +2531,31 @@ final class ExportModel {
         defaults.set(try? JSONEncoder().encode(zooms), forKey: waveformZoomKey)
     }
 
+    /// The last waveform detail saved for `movie`, or the default when none is stored.
+    nonisolated static func savedWaveformDetail(
+        for movie: URL, defaults: UserDefaults = .standard
+    ) -> Double {
+        guard let data = defaults.data(forKey: waveformDetailKey),
+            let values = try? JSONDecoder().decode([String: Double].self, from: data),
+            let saved = values[PlaybackResume.key(for: movie)], saved.isFinite
+        else { return defaultWaveformDetail }
+        return min(max(saved, minimumWaveformDetail), maximumWaveformDetail)
+    }
+
+    /// Saves the movie's current waveform detail so reopening it restores the same columns/second.
+    nonisolated static func saveWaveformDetail(
+        _ detail: Double, for movie: URL, defaults: UserDefaults = .standard
+    ) {
+        guard detail.isFinite else { return }
+        var values =
+            defaults.data(forKey: waveformDetailKey).flatMap {
+                try? JSONDecoder().decode([String: Double].self, from: $0)
+            } ?? [:]
+        values[PlaybackResume.key(for: movie)] = min(
+            max(detail, minimumWaveformDetail), maximumWaveformDetail)
+        defaults.set(try? JSONEncoder().encode(values), forKey: waveformDetailKey)
+    }
+
     /// Adjusts `waveformZoom` around `anchorFraction` (0...1 of the movie) and clamps the window.
     func zoomWaveform(to factor: Double, anchorFraction: Double = 0.5) {
         let clamped = min(max(factor, 1.0), Self.maximumWaveformZoom)
@@ -2531,16 +2568,16 @@ final class ExportModel {
     }
 
     /// Moves the visible waveform window by `fraction` of the movie. Positive is later.
-    func panWaveform(by fraction: Double) {
+    func panWaveform(by fraction: Double, span: Double? = nil) {
         guard fraction.isFinite else { return }
-        let span = 1.0 / max(waveformZoom, 1.0)
+        let span = span ?? 1.0 / max(waveformZoom, 1.0)
         waveformWindowStart = min(max(waveformWindowStart + fraction, 0), max(0, 1 - span))
     }
 
     /// Centres the visible window on `fraction` of the movie (the playhead, while following it).
-    func centerWaveform(on fraction: Double) {
-        guard fraction.isFinite, waveformZoom > 1.01 else { return }
-        let span = 1.0 / waveformZoom
+    func centerWaveform(on fraction: Double, span: Double? = nil) {
+        let span = span ?? 1.0 / max(waveformZoom, 1.0)
+        guard fraction.isFinite, span < 0.999 else { return }
         let start = min(max(fraction - span / 2, 0), max(0, 1 - span))
         guard start != waveformWindowStart else { return }
         waveformWindowStart = start
@@ -2549,12 +2586,12 @@ final class ExportModel {
     /// Follows the playhead by scrolling a page at a time: the window moves only once the
     /// playhead reaches its last quarter (or leaves it), so the waveform stays still while it
     /// plays and is not re-measured every frame.
-    func followWaveform(on fraction: Double) {
-        guard fraction.isFinite, waveformZoom > 1.01 else { return }
-        let span = 1.0 / waveformZoom
+    func followWaveform(on fraction: Double, span: Double? = nil) {
+        let span = span ?? 1.0 / max(waveformZoom, 1.0)
+        guard fraction.isFinite, span < 0.999 else { return }
         let offset = fraction - waveformWindowStart
         guard offset < 0 || offset > span * Self.followScrollAt else { return }
-        centerWaveform(on: fraction)
+        centerWaveform(on: fraction, span: span)
     }
 
     /// Where in the visible window the playhead starts scrolling it.
