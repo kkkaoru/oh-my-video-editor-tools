@@ -35,8 +35,9 @@ public struct VideoBGMSetting: Codable, Equatable, Sendable {
     /// Sidechain compressor ducking BGM under active speech (default on).
     public var compressorEnabled = true
     /// Play the recording's own separated music bed (the movie's `.bgm.m4a`) instead of a library
-    /// track: the delivered audio is the voice alone, so this is the source's music (default on).
-    public var separatedBed = true
+    /// track: the delivered audio is the voice alone, so this is the source's music (default off,
+    /// keeping the delivered speaker track separate until the user enables the bed).
+    public var separatedBed = false
     /// Start the track where it is first heard instead of on its volume-free opening (default
     /// off, so a saved delivery keeps the timing it was made with).
     public var skipLeadIn = false
@@ -54,7 +55,7 @@ public struct VideoBGMSetting: Codable, Equatable, Sendable {
         offsetDB = try container.decodeIfPresent(Double.self, forKey: .offsetDB) ?? -18.0
         compressorEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .compressorEnabled) ?? true
-        separatedBed = try container.decodeIfPresent(Bool.self, forKey: .separatedBed) ?? true
+        separatedBed = try container.decodeIfPresent(Bool.self, forKey: .separatedBed) ?? false
         skipLeadIn = try container.decodeIfPresent(Bool.self, forKey: .skipLeadIn) ?? false
         startSeconds = try container.decodeIfPresent(Double.self, forKey: .startSeconds) ?? 0
     }
