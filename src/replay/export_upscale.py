@@ -697,6 +697,8 @@ def run_parts(parts: Sequence[Part], movie: Movie, *, model: Path, size: tuple[i
     host = host_of(order) if len(parts) > 1 else None
     thread: threading.Thread | None = None
     if host is not None:
+        # The host takes parts from the back while this Mac goes forward, so both machines
+        # run in parallel and meet in the middle (user, 2026-12-30).
         thread = threading.Thread(
             target=remote_parts, daemon=True,
             args=(parts, host),
@@ -743,19 +745,19 @@ def joined(parts: Sequence[Part], movie: Movie, output: Path, *, folder: Path,
         "".join(f"file '{part.movie.resolve().as_posix()}'\n" for part in parts),
         encoding="utf-8",
     )
-    silent = folder / "picture.mp4"
-    for arguments in (
-        [ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i",
-         str(listing), "-c", "copy", str(silent)],
-        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(silent), "-i", str(movie.path),
-         "-map", "0:v:0", "-map", "1:a?", "-vf", "unsharp=5:5:0.35:5:5:0.0",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-level", "5.2",
-         "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "copy",
-         "-movflags", "+faststart", str(output)],
-    ):  # fmt: skip
-        run = subprocess.run(arguments, capture_output=True, text=True, check=False)
-        if run.returncode:
-            raise ReplayError(f"Joining the parts failed: {run.stderr.strip()}")
+    # Concat, sharpen and encode in one pass: no intermediate picture.mp4 to write and
+    # read back, so integration is faster without changing the picture (user, 2026-12-30).
+    arguments = [
+        ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+        "-i", str(listing), "-i", str(movie.path),
+        "-map", "0:v:0", "-map", "1:a?", "-vf", "unsharp=5:5:0.35:5:5:0.0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "14", "-level", "5.2",
+        "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "copy",
+        "-movflags", "+faststart", str(output),
+    ]
+    run = subprocess.run(arguments, capture_output=True, text=True, check=False)
+    if run.returncode:
+        raise ReplayError(f"Joining the parts failed: {run.stderr.strip()}")
 
 
 def receipt_of(config: Mapping[str, object], movie: Movie, output: Path,

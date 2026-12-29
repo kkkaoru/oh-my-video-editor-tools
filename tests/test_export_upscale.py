@@ -576,6 +576,39 @@ def test_every_part_is_made_here_without_a_host(
     assert made == {0: "mac", 1: "mac"}
 
 
+def test_mac_and_host_make_parts_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    movie = up.Movie(tmp_path / "m.mp4", 64, 112, 60, Fraction(30))
+    parts = up.parts_of(tmp_path, 60, 30)
+    monkeypatch.setattr(up, "host_of", lambda order: "my-win")
+    monkeypatch.setattr(remote, "lease", lambda *a, **k: "lease")
+    monkeypatch.setattr(gpu_lease, "release", lambda descriptor: None)
+    monkeypatch.setattr(up, "push_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(gpu_lease, "root", lambda: "root")
+    monkeypatch.setattr(gpu_lease, "lease", lambda *a, **k: contextlib.nullcontext())
+
+    def write_part(part: up.Part) -> None:
+        REAL_RUN(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+             "testsrc2=size=128x224:rate=30", "-frames:v", str(part.frames),
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(part.movie)], check=True)  # fmt: skip
+
+    def here(movie: up.Movie, part: up.Part, **kwargs: object) -> str:
+        write_part(part)
+        return up.LOCAL
+
+    def remote_make(part: up.Part, host: str, **kwargs: object) -> str:
+        write_part(part)
+        return host
+
+    monkeypatch.setattr(up, "make_local", here)
+    monkeypatch.setattr(up, "make_remote", remote_make)
+    made = up.run_parts(parts, movie, model=Path("m.pth"), size=(1080, 1890),
+                        checkout=tmp_path, order=("mac", "my-win"))  # fmt: skip
+    assert made == {0: "mac", 1: "my-win"}
+
+
 def test_a_join_that_fails_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class Failed:
         returncode = 1
