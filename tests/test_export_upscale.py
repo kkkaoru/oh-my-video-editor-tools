@@ -869,3 +869,54 @@ def _capture(call: Callable[[], int]) -> dict[str, object]:
         call()
     report: dict[str, object] = json.loads(buffer.getvalue())
     return report
+
+
+def test_determination_names_the_crop_resolution_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "out.mp4"
+    source = tmp_path / "source.mp4"
+    before = tmp_path / "before.mp4"
+
+    def fake_probe(path: Path) -> up.Movie:
+        if path == output:
+            return up.Movie(path, 720, 1280, 921, Fraction(30))
+        return up.Movie(path, 1080, 1920, 921, Fraction(30))
+
+    def fake_sharpness(path: Path, *, ffmpeg: str = "ffmpeg") -> float:
+        return 2.5 if path == output else 3.0
+
+    monkeypatch.setattr(up, "probe", fake_probe)
+    monkeypatch.setattr(up, "sharpness", fake_sharpness)
+    report = up.determine(output, source=source, input=before, zoom=1.5)
+    assert report["resolutionUnchanged"] is True
+    assert report["sourceCropSize"] == [720, 1280]
+    assert report["sharpnessRatio"] == 0.8333
+    assert any("720x1280 source crop" in cause for cause in report["causes"])
+    assert any("softened" in cause for cause in report["causes"])
+
+
+def test_block_noise_metric_sees_coding_grid_blocks() -> None:
+    """A frame with strong 8-pixel block steps scores above a smooth frame."""
+    smooth = np.tile(np.arange(128, dtype=np.float32), (128, 1))
+    blocks = (np.indices((128, 128)).sum(axis=0) // 8 % 2 * 120).astype(np.float32)
+    assert up.blockiness_of(blocks) > up.blockiness_of(smooth) * 1.5
+
+
+def test_block_noise_with_input_does_not_blame_noise_the_input_already_has(
+    tmp_path: Path,
+) -> None:
+    clean = tmp_path / "clean.mp4"
+    mixed = tmp_path / "mixed.mp4"
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "color=c=gray:s=128x224:r=30:d=2", "-c:v", "libx264", "-preset", "veryfast",
+         "-pix_fmt", "yuv420p", str(clean)], check=True)  # fmt: skip
+    REAL_RUN(
+        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+         "color=c=gray:s=128x224:r=30:d=2", "-vf",
+         "geq=lum='if(lt(T,1),if(eq(mod(floor(X/8)+floor(Y/8),2),0),40,200),128)'",
+         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+         str(mixed)], check=True)  # fmt: skip
+    assert up.block_noise(mixed, reference=clean)["flagged"]
+    assert up.block_noise(mixed, reference=mixed)["flagged"] == []

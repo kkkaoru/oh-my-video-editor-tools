@@ -111,6 +111,13 @@ BLUR_RATIO = 0.95
 MOTION_FLOOR = 2.0
 SCAN_WINDOW = 30
 SCAN_FRAMES = 1800
+# Mechanical block-noise detection: compare gradients across the 8-pixel coding grid with
+# gradients inside blocks on the native luma. A window above the threshold (or well above the
+# movie median) is a block-noise defect; the weak deblock filter is the quality improvement.
+BLOCK_NOISE_FPS = 2
+BLOCK_NOISE_THRESHOLD = 1.10
+BLOCK_NOISE_GROWTH = 1.02
+DEBLOCK_FILTER = "deblock=filter=weak"
 
 
 def encoder_args(threads: int | None = None) -> list[str]:
@@ -526,6 +533,142 @@ def lag_windows(frames: np.ndarray, reference: np.ndarray) -> list[float]:
     return [float(np.mean(bucket)) if bucket else 0.0 for bucket in buckets]
 
 
+def blockiness_of(frame: np.ndarray) -> float:
+    """Boundary/interior luma-gradient ratio at the 8-pixel coding grid (native luma)."""
+    gray = frame.astype(np.float32)
+    dx = np.abs(np.diff(gray, axis=1))
+    dy = np.abs(np.diff(gray, axis=0))
+    bx = float(dx[:, 7::8].mean())
+    ix = float(np.delete(dx, np.s_[7::8], axis=1).mean())
+    by = float(dy[7::8, :].mean())
+    iy = float(np.delete(dy, np.s_[7::8], axis=0).mean())
+    return (bx / max(ix, 1e-6) + by / max(iy, 1e-6)) / 2
+
+
+def block_noise(
+    path: Path, *, start: float = 0.0, end: float | None = None,
+    ffmpeg: str = "ffmpeg", reference: Path | None = None,
+) -> dict[str, object]:
+    """Measure block noise across the whole movie (or ``start``..``end``) at 2 fps.
+
+    With ``reference``, a window is flagged only when the output is worse than the same
+    window of the input: blockiness the source already had is not blamed on the upscale.
+    """
+    movie = probe(path)
+    if start < 0 or (end is not None and end <= start):
+        raise ReplayError("Block-noise scan needs 0 <= start < end")
+    command = [ffmpeg, "-nostdin", "-v", "error", "-ss", str(start)]
+    if end is not None:
+        command += ["-t", str(end - start)]
+    command += ["-i", str(path), "-vf", f"fps={BLOCK_NOISE_FPS},format=gray",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdout is not None
+    frame_bytes = movie.width * movie.height
+    buckets: dict[int, list[float]] = {}
+    index = 0
+    while True:
+        raw = process.stdout.read(frame_bytes)
+        if len(raw) < frame_bytes:
+            break
+        frame = np.frombuffer(raw, np.uint8).reshape(movie.height, movie.width)
+        buckets.setdefault(index // BLOCK_NOISE_FPS, []).append(blockiness_of(frame))
+        index += 1
+    error = process.stderr.read().decode() if process.stderr is not None else ""
+    if process.wait() or not buckets:
+        raise ReplayError(f"{path.name} cannot be scanned for block noise: {error.strip()}")
+    values = {key: float(np.mean(items)) for key, items in sorted(buckets.items())}
+    median = float(np.median(list(values.values())))
+    threshold = (
+        BLOCK_NOISE_THRESHOLD if (start or end is not None)
+        else max(BLOCK_NOISE_THRESHOLD, median * BLOCK_NOISE_GROWTH)
+    )
+    windows = [
+        {"start": round(start + key / BLOCK_NOISE_FPS, 3),
+         "end": round(start + (key + 1) / BLOCK_NOISE_FPS, 3),
+         "blockiness": round(value, 4)}
+        for key, value in values.items()
+    ]
+    reference_values: dict[int, float] | None = None
+    reference_median: float | None = None
+    if reference is not None:
+        before = block_noise(reference, start=start, end=end, ffmpeg=ffmpeg)
+        reference_median = float(str(before["median"]))
+        reference_values = {
+            round((float(str(row["start"])) - start) * BLOCK_NOISE_FPS): float(
+                str(row["blockiness"]))
+            for row in before["windows"]
+        }
+    flagged: list[dict[str, object]] = []
+    for key, value in values.items():
+        if value <= threshold:
+            continue
+        if reference_values is not None:
+            base = reference_values.get(key)
+            if base is not None and value <= base * BLOCK_NOISE_GROWTH:
+                continue
+        flagged.append(
+            {"start": round(start + key / BLOCK_NOISE_FPS, 3),
+             "end": round(start + (key + 1) / BLOCK_NOISE_FPS, 3),
+             "blockiness": round(value, 4), "reason": "block noise"})
+    report: dict[str, object] = {
+        "fps": BLOCK_NOISE_FPS, "median": round(median, 4),
+        "threshold": round(threshold, 4), "flagged": flagged, "windows": windows,
+    }
+    if reference_median is not None:
+        report["referenceMedian"] = round(reference_median, 4)
+    return report
+
+
+def block_noise_change(
+    before: Path, after: Path, *, start: float = 0.0,
+    end: float | None = None, ffmpeg: str = "ffmpeg",
+) -> dict[str, object]:
+    """Mechanically compare block noise and sharpness before and after."""
+    measured = {}
+    for label, path in (("before", before), ("after", after)):
+        scan_result = block_noise(path, start=start, end=end, ffmpeg=ffmpeg)
+        windows = scan_result["windows"]
+        assert isinstance(windows, list)
+        maximum = max(float(row["blockiness"]) for row in windows)
+        measured[label] = {
+            "median": scan_result["median"],
+            "max": round(maximum, 4),
+            "sharpness": round(sharpness(path, ffmpeg=ffmpeg), 3),
+        }
+    before_max = float(measured["before"]["max"])
+    after_max = float(measured["after"]["max"])
+    before_sharp = float(measured["before"]["sharpness"])
+    after_sharp = float(measured["after"]["sharpness"])
+    reduction = ((before_max - after_max) / before_max * 100.0) if before_max else 0.0
+    sharp_ratio = (after_sharp / before_sharp) if before_sharp else 1.0
+    return {
+        **measured,
+        "improvement": {
+            "blockinessReductionPercent": round(reduction, 2),
+            "sharpnessRatio": round(sharp_ratio, 4),
+        },
+    }
+
+
+def deblock(input_path: Path, output: Path, *, start: float = 0.0,
+            end: float | None = None, ffmpeg: str = "ffmpeg") -> dict[str, object]:  # fmt: skip
+    """Quality improvement: write a deblocked clip (weak deblock, high-quality encode)."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [ffmpeg, "-nostdin", "-y", "-v", "error", "-ss", str(start)]
+    if end is not None:
+        command += ["-t", str(end - start)]
+    command += ["-i", str(input_path), "-vf", DEBLOCK_FILTER,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", str(output)]
+    run = subprocess.run(command, capture_output=True, text=True, check=False)
+    if run.returncode:
+        raise ReplayError(f"Deblocking {input_path.name} failed: {run.stderr.strip()}")
+    return {"output": str(output), "filter": DEBLOCK_FILTER}
+
+
 def scan(path: Path, *, input: Path | None = None,
          ffmpeg: str = "ffmpeg") -> dict[str, object]:  # fmt: skip
     """Scans ``path``'s one-second windows and flags shimmer or motion ghosting.
@@ -604,9 +747,13 @@ def scan(path: Path, *, input: Path | None = None,
             ]
             row["reason"] = "+".join(reasons)
             flagged.append(row)
+    # Block noise is reported for diagnosis, not a gate: the user asked to prioritize
+    # face/detail quality over block-noise workarounds (2026-12-30).
+    block = block_noise(path, ffmpeg=ffmpeg, reference=input)
     return {
         "frames": len(frames),
         "medianFlicker": round(median, 3),
+        "blockNoise": block,
         "flagged": flagged,
         "windows": windows,
     }  # fmt: skip
@@ -936,6 +1083,7 @@ def build(config_path: Path, *, order: Sequence[str] | None = None) -> int:
         joined(parts, movie, output, folder=folder)
         receipt = receipt_of(config, movie, output, made, size, progress.timings)
         receipt["scan"] = scan(output, input=movie.path)
+        receipt["determination"] = determine(output, input=movie.path)
         write_private_text(output.with_name(f"{output.name}.upscale.json"),
                            json.dumps(receipt, indent=1) + "\n")  # fmt: skip
     finally:
@@ -949,6 +1097,72 @@ def default_order(config: Mapping[str, object]) -> tuple[str, ...]:
     if isinstance(listed, list) and listed and all(isinstance(item, str) for item in listed):
         return remote_orchestra.validated_order([str(item) for item in listed])
     return remote_orchestra.load_order()
+
+
+def parse_crop(value: str) -> tuple[int, int]:
+    """A source crop window written as ``WxH``."""
+    parts = value.lower().split("x")
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise ReplayError("crop must be WxH, for example 720x1280")
+    width, height = int(parts[0]), int(parts[1])
+    if width <= 0 or height <= 0:
+        raise ReplayError("crop must be WxH above zero")
+    return width, height
+
+
+def determine(output: Path, *, source: Path | None = None, input: Path | None = None,
+              crop: tuple[int, int] | None = None, zoom: float | None = None,
+              ffmpeg: str = "ffmpeg") -> dict[str, object]:  # fmt: skip
+    """Judge whether a delivered picture improved resolution and name the cause when it did not.
+
+    The cut-out path crops the source before the super-resolution pass. When the crop window is
+    the same size as the delivered picture (for example a 1.5x crop of a 1080x1920 source is
+    720x1280 and the output is 720x1280), downscaling a 2160x3840 model result back to 720 adds
+    no character pixels; a sharpening/downscale pass can still lose detail unless it is applied
+    after the model. This reports the sizes, the pre-pass/output sharpness and the concrete cause.
+    """
+    written = probe(output)
+    original = probe(source) if source is not None else None
+    before = probe(input) if input is not None else None
+    crop_size: tuple[int, int] | None = crop
+    if crop_size is None and original is not None and zoom and zoom > 0:
+        base = max(1, min(original.width // 18, original.height // 32))
+        units = max(1, min(base, int(round(base / zoom))))
+        crop_size = (min(original.width, units * 18), min(original.height, units * 32))
+    output_short = min(written.width, written.height)
+    crop_short = min(crop_size) if crop_size is not None else None
+    sharp_out = sharpness(output, ffmpeg=ffmpeg)
+    sharp_before = sharpness(input, ffmpeg=ffmpeg) if input is not None else None
+    ratio = sharp_out / sharp_before if sharp_before else None
+    causes: list[str] = []
+    if crop_size is not None and crop_short is not None and output_short <= crop_short:
+        causes.append(
+            f"the delivered {written.width}x{written.height} picture has no more short-edge "
+            f"pixels than the {crop_size[0]}x{crop_size[1]} source crop window"
+        )
+    if ratio is not None and ratio < 0.98:
+        causes.append(
+            f"output sharpness {sharp_out:.3f} is below the pre-pass {sharp_before:.3f} "
+            f"(ratio {ratio:.3f}); the model/downscale path softened the picture"
+        )
+    if not causes:
+        causes.append("the delivered picture has more short-edge pixels and no sharpness loss")
+    return {
+        "output": str(output),
+        "outputSize": [written.width, written.height],
+        "outputFrames": written.frames,
+        "source": str(source) if source is not None else None,
+        "sourceSize": [original.width, original.height] if original is not None else None,
+        "sourceCropSize": list(crop_size) if crop_size is not None else None,
+        "inputSize": [before.width, before.height] if before is not None else None,
+        "resolutionUnchanged": bool(
+            crop_size is not None and crop_short is not None and output_short <= crop_short),
+        "sharpnessOutput": round(sharp_out, 4),
+        "sharpnessInput": round(sharp_before, 4) if sharp_before is not None else None,
+        "sharpnessRatio": round(ratio, 4) if ratio is not None else None,
+        "causes": causes,
+        "cause": "; ".join(causes),
+    }
 
 
 def verify(receipt_path: Path) -> int:
@@ -1019,18 +1233,66 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_command.add_argument("receipt", type=Path)
     status_command = commands.add_parser("status", help="report an interrupted upscale")
     status_command.add_argument("folder", type=Path)
+    block_command = commands.add_parser(
+        "block-noise", help="detect block noise and optionally deblock")
+    block_command.add_argument("movie", type=Path)
+    block_command.add_argument("--start", type=float, default=0.0)
+    block_command.add_argument("--end", type=float)
+    block_command.add_argument("--before", type=Path)
+    block_command.add_argument("--after", type=Path)
     scan_command = commands.add_parser("scan", help="scan a movie for shimmer")
     scan_command.add_argument("movie", type=Path)
     scan_command.add_argument("--input", type=Path, help="the movie before the pass")
+    determine_command = commands.add_parser(
+        "determine", help="judge whether output resolution improved and name the cause")
+    determine_command.add_argument("output", type=Path)
+    determine_command.add_argument("--source", type=Path)
+    determine_command.add_argument("--input", type=Path, help="the movie before the pass")
+    determine_command.add_argument("--crop", help="source crop window WxH")
+    determine_command.add_argument("--zoom", type=float)
+    determine_command.add_argument("--json", type=Path)
     arguments = parser.parse_args(argv)
     if arguments.command == "build":
         return build(arguments.config)
     if arguments.command == "status":
         return status(arguments.folder)
+    if arguments.command == "block-noise":
+        report = block_noise(arguments.movie, start=arguments.start, end=arguments.end)
+        print(json.dumps(report))
+        if report["flagged"]:
+            if arguments.after is not None:
+                deblock(arguments.movie, arguments.after, start=arguments.start,
+                        end=arguments.end)
+            if arguments.before is not None:
+                arguments.before.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss",
+                                str(arguments.start), *(["-t", str(arguments.end - arguments.start)]
+                                if arguments.end is not None else []), "-i", str(arguments.movie),
+                                "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+                                "-preset", "veryfast", "-crf", "16",
+                                "-x264-params", "no-deblock=1",
+                                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                                "-movflags", "+faststart", str(arguments.before)], check=True)
+            if arguments.before is not None and arguments.after is not None:
+                change = block_noise_change(arguments.before, arguments.after,
+                                            start=0.0, end=arguments.end - arguments.start
+                                            if arguments.end is not None else None)
+                print(json.dumps(change))
+                arguments.after.with_suffix(".compare.json").write_text(
+                    json.dumps(change, indent=2) + "\n", encoding="utf-8")
+        return 1 if report["flagged"] else 0
     if arguments.command == "scan":
         report = scan(arguments.movie, input=arguments.input)
         print(json.dumps(report))
         return 1 if report["flagged"] else 0
+    if arguments.command == "determine":
+        crop = parse_crop(arguments.crop) if arguments.crop else None
+        report = determine(arguments.output, source=arguments.source, input=arguments.input,
+                           crop=crop, zoom=arguments.zoom)  # fmt: skip
+        print(json.dumps(report))
+        if arguments.json is not None:
+            write_private_text(arguments.json, json.dumps(report, indent=1) + "\n")
+        return 0
     return verify(arguments.receipt)
 
 
