@@ -16,6 +16,8 @@
 	<integer>600</integer>
 	<key>ProcessType</key>
 	<string>Background</string>
+	<key>AbandonProcessGroup</key>
+	<true/>
 	<key>StandardOutPath</key>
 	<string>__REPO__/edits/work/tiktok-intake/resume-agent.log</string>
 	<key>StandardErrorPath</key>

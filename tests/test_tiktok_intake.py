@@ -1,6 +1,7 @@
 """TikTok intake: the newest videos the checkout lacks, through its own authorized acquisition."""
 
 import json
+import plistlib
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -277,6 +278,12 @@ def test_a_dry_run_prints_the_candidates_and_changes_nothing(
     ]
     assert [command[-1] for command in commands] == ["recordings"]
     assert not (tmp_path / "q.json").exists()
+
+
+def test_resume_agent_leaves_detached_tmux_jobs_running() -> None:
+    """launchd must not kill the tmux server holding the queue runner when the agent exits."""
+    template = Path(__file__).resolve().parents[1] / "scripts" / "replay-resume.plist.in"
+    assert plistlib.loads(template.read_bytes())["AbandonProcessGroup"] is True
 
 
 def test_a_download_that_was_skipped_is_not_queued(tmp_path: Path) -> None:
