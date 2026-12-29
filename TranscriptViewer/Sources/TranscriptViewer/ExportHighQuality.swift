@@ -10,6 +10,7 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
     case auto
     case mac
     case myWin
+    case macAndMyWin
     case colab
 
     var id: String { rawValue }
@@ -20,6 +21,7 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
         case .auto: "自動"
         case .mac: "Mac"
         case .myWin: "my-win"
+        case .macAndMyWin: "Mac + My-Win"
         case .colab: "Google Colab"
         }
     }
@@ -31,6 +33,7 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
         case .auto: nil
         case .mac: ["mac"]
         case .myWin: ["my-win", "mac"]
+        case .macAndMyWin: ["mac", "my-win"]
         case .colab: ["colab", "mac"]
         }
     }

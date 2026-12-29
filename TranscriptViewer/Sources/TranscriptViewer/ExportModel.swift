@@ -3496,7 +3496,8 @@ final class ExportModel {
                 // 2026-12-16).
                 "-vf",
                 "scale=\(size.width):\(size.height):flags=lanczos+accurate_rnd+full_chroma_int,unsharp=5:5:1.0:5:5:0.0",
-                "-c:v", "libx264", "-preset", "slow", "-crf", "15", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "slow", "-crf", "14",
+                "-profile:v", "high", "-level:v", "4.1", "-pix_fmt", "yuv420p",
                 "-c:a", "copy", "-movflags", "+faststart",
                 staged.path(percentEncoded: false),
             ], in: folder,

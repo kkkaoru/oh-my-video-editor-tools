@@ -168,11 +168,12 @@ struct ClipImageRegistrationTests {
     @Test func theQualityTargetsAskTheirOwnMachines() {
         #expect(
             QualityTarget.allCases.map(\.label)
-                == ["無し", "自動", "Mac", "my-win", "Google Colab"])
+                == ["無し", "自動", "Mac", "my-win", "Mac + My-Win", "Google Colab"])
         #expect(QualityTarget.none.backends == nil)
         #expect(QualityTarget.auto.backends == nil)
         #expect(QualityTarget.mac.backends == ["mac"])
         #expect(QualityTarget.myWin.backends == ["my-win", "mac"])
+        #expect(QualityTarget.macAndMyWin.backends == ["mac", "my-win"])
         #expect(QualityTarget.colab.backends == ["colab", "mac"])
     }
 

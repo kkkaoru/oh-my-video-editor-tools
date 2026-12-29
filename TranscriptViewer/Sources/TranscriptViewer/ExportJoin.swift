@@ -236,10 +236,10 @@ enum ExportJoin {
         args += [
             "-filter_complex", filters.joined(separator: ";"),
             "-map", "[\(video)]", "-map", "[\(audio)]",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            output.path(percentEncoded: false),
         ]
+        args += CropExport.videoArguments(shortEdge: min(canvas.width, canvas.height))
+        args += CropExport.audioArguments
+        args += ["-movflags", "+faststart", output.path(percentEncoded: false)]
         return args
     }
 

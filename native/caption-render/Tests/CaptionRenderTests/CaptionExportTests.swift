@@ -586,6 +586,11 @@ struct CaptionExportTests {
     #expect(
       compression[AVVideoProfileLevelKey] as? String == AVVideoProfileLevelH264HighAutoLevel)
     #expect(compression[AVVideoMaxKeyFrameIntervalKey] as? Int == 60)
+    let hdSettings = CaptionExport.videoSettings(
+      plan: CaptionExport.Canvas(width: 1280, height: 720, rate: 30, frames: 60), codec: .h264)
+    let hdCompression = try #require(hdSettings[AVVideoCompressionPropertiesKey] as? [String: Any])
+    let hdBitRate = try #require(hdCompression[AVVideoAverageBitRateKey] as? Int)
+    #expect(hdBitRate >= 13_000_000)
   }
 
   /// The stand-in is a backdrop: it stays through the stretch where captions show, so the

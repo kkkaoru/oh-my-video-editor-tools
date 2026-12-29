@@ -7,6 +7,18 @@ import Foundation
 /// picture alone — the 9:16 window when the movie is cropped — on a whole-number grid, so every
 /// later stage (a join, another group's reference) reads the file (user, 2026-11-21).
 enum CropExport {
+    /// High-quality H.264 settings: 720p outputs use the slower preset and lower CRF so
+    /// YouTube/X re-encodes lose less detail.
+    static func videoArguments(shortEdge: Int?) -> [String] {
+        let high = shortEdge.map { $0 <= 720 } ?? false
+        return [
+            "-c:v", "libx264", "-preset", high ? "slow" : "medium",
+            "-crf", high ? "14" : "16", "-profile:v", "high", "-level:v", "4.1",
+            "-pix_fmt", "yuv420p",
+        ]
+    }
+    static let audioArguments = ["-c:a", "aac", "-b:a", "256k"]
+
     /// The ffmpeg arguments writing `ranges` of `movie`, cropped to `window` when it has one and
     /// written at `size` when that differs from the window.
     static func arguments(
@@ -40,10 +52,10 @@ enum CropExport {
             // The written movie is whole-rate, so the caption renderer reads it again: a piece of
             // a join or another group's reference.
             "-r", "\(rate)",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            output.path(percentEncoded: false),
         ]
+        args += videoArguments(shortEdge: size.map { min($0.width, $0.height) })
+        args += audioArguments
+        args += ["-movflags", "+faststart", output.path(percentEncoded: false)]
         return args
     }
 

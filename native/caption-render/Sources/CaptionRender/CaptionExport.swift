@@ -212,9 +212,14 @@ public enum CaptionVideoCodec: String, Codable, Sendable {
 /// AAC. The movie is written beside `output` under a hidden staging name, checked (frame count,
 /// tracks) and only then renamed onto `output`, which must not exist (never overwritten).
 public enum CaptionExport {
-  /// Bits per pixel per frame of the video's average bit rate (~7.7 Mbit/s at 720p30, ~17 Mbit/s
-  /// at 1080p30) so sharp subtitle outlines and gradients encode without compression smear.
-  static let bitsPerPixel = 0.28
+  /// Bits per pixel per frame of the video's average bit rate: 720p gets a higher rate
+  /// (~13.8 Mbit/s at 720p30) so YouTube/X re-encodes lose less detail, while 1080p stays at
+  /// ~17 Mbit/s. Sharp subtitle outlines and gradients encode without compression smear.
+  static let standardBitsPerPixel = 0.28
+  static let highQuality720BitsPerPixel = 0.5
+  static func bitsPerPixel(shortEdge: Int) -> Double {
+    shortEdge <= 720 ? highQuality720BitsPerPixel : standardBitsPerPixel
+  }
   /// Captions are drawn at this multiple of the output canvas and downsampled: a keyline thinner
   /// than a pixel (0.93 px at 720p) would otherwise become a soft grey halo instead of an edge.
   static let captionSupersample = 2
@@ -278,6 +283,7 @@ public enum CaptionExport {
     cropTrack: [CaptionCropRect]? = nil,
     audioCorrection: AudioCorrectionConfiguration? = nil,
     speakerFadeOut: Double = 0,
+    supersampleCaptions: Bool = false,
     progress: (@Sendable (Int, Int) -> Void)? = nil
   ) async throws -> CaptionExportReport {
     let staging = try staging(for: output)
@@ -317,9 +323,11 @@ public enum CaptionExport {
       framed = canvas
     }
     let outputCanvas = scaledCanvas(framed, maxShortEdge: maxShortEdge)
-    // Supersample only when downscaling: the plan's own renderer already antialiases its outlines
-    // at full size, and drawing a full-size export twice as large would only cost time.
-    let captionCanvas = outputCanvas == framed ? framed : supersampled(outputCanvas)
+    // Supersample when downscaling, or when the caller asks for crisp 720p captions drawn on an
+    // already-downscaled movie: the high-quality path sharpens the picture first, then draws
+    // captions at twice the output size and downsamples them (user, 2026-12-30).
+    let captionCanvas =
+      outputCanvas == framed && !supersampleCaptions ? framed : supersampled(outputCanvas)
     let factor = Double(captionCanvas.width) / Double(framed.width)
     var captions: Captions?
     if let plan {
@@ -1373,7 +1381,9 @@ public enum CaptionExport {
   /// The writer input's settings; `[String: Any]` is AVAssetWriterInput's own parameter type.
   static func videoSettings(plan: Canvas, codec: CaptionVideoCodec) -> [String: Any] {
     var compression: [String: Any] = [
-      AVVideoAverageBitRateKey: Int(Double(plan.width * plan.height * plan.rate) * bitsPerPixel),
+      AVVideoAverageBitRateKey: Int(
+        Double(plan.width * plan.height * plan.rate)
+          * bitsPerPixel(shortEdge: min(plan.width, plan.height))),
       AVVideoExpectedSourceFrameRateKey: plan.rate,
       AVVideoMaxKeyFrameIntervalKey: plan.rate * 2,
     ]
