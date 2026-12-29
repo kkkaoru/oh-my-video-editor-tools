@@ -27,21 +27,23 @@ enum EffectAnimation: String, CaseIterable, Identifiable, Codable, Sendable {
 struct ClipEffect: Identifiable, Equatable, Codable, Sendable {
     let id: UUID
     var imagePath: String = "/Volumes/m.2-ssd/movie/effect-assets/goods.png"
-    var soundGroup: String? = nil
+    var soundGroup: String? = "かみぬき"
     var soundID: String? = "kaminnuki-2"
     var extraSeconds: Double = 0.5
+    /// Seconds to wait before the SE starts; part of the effect's displayed duration.
+    var soundDelaySeconds: Double? = nil
     var text: String = "販売期間\n12/18 19:00 〜 2/8 00:00"
     var backgroundColor: String = "#2FB0EE"
     var backgroundGradientTop: String = "#97D8F7"
     var backgroundOpacity: Double = 1
     var shadowEnabled: Bool = true
     var shadowColor: String = "#000000"
-    var shadowOpacity: Double = 0.5
+    var shadowOpacity: Double = 0.25
     /// Downward shadow distance at the 1080-wide canvas; nil uses the default.
-    var shadowDistance: Double? = nil
+    var shadowDistance: Double? = 12
     /// Shadow blur radius at the 1080-wide canvas; nil uses the default.
-    var shadowBlur: Double? = nil
-    var fontFamily: String = "HiraginoSans-W6"
+    var shadowBlur: Double? = 28
+    var fontFamily: String = "NotoSansJP-Thin_Bold"
     var fontSize: Double = 82.9558
     var fontColor: String = "#FFFFFF"
     var borderColor: String = "#666666"
@@ -61,6 +63,7 @@ struct ClipEffect: Identifiable, Equatable, Codable, Sendable {
         soundGroup = other.soundGroup
         soundID = other.soundID
         extraSeconds = other.extraSeconds
+        soundDelaySeconds = other.soundDelaySeconds
         text = other.text
         backgroundColor = other.backgroundColor
         backgroundGradientTop = other.backgroundGradientTop
@@ -319,7 +322,7 @@ enum EffectRenderer {
                 data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        context.setFillColor(CGColor(red: 0.8, green: 0.9, blue: 0.8, alpha: 1))
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0))
         context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
         guard let image = context.makeImage() else { return nil }
         return NSImage(cgImage: image, size: NSSize(width: 64, height: 64))
@@ -328,7 +331,7 @@ enum EffectRenderer {
     static func render(
         _ effect: ClipEffect, backgroundMovie: URL, backgroundSeconds: Double,
         checkout: URL, output: URL, sound: SETrack?, crop: CaptionCropRect? = nil,
-        canvas: (width: Int, height: Int)? = nil
+        canvas: (width: Int, height: Int)? = nil, drawOverlay: Bool = true
     ) async -> Double? {
         let fm = FileManager.default
         let folder = checkout.appending(path: "edits/work/effects", directoryHint: .isDirectory)
@@ -360,15 +363,19 @@ enum EffectRenderer {
         bgArgs += ["-frames:v", "1", bg.path(percentEncoded: false)]
         guard await run(bgArgs), let bgImage = NSImage(contentsOf: bg) else { return nil }
         let size = bgImage.size
-        guard let image = NSImage(contentsOfFile: effect.imagePath),
-            let drawn = Self.overlay(effect: effect, size: size, image: image)
-        else { return nil }
-        try? drawn.rep.representation(using: .png, properties: [:])?.write(to: overlay, options: .atomic)
+        if drawOverlay {
+            guard let image = NSImage(contentsOfFile: effect.imagePath),
+                let drawn = Self.overlay(effect: effect, size: size, image: image)
+            else { return nil }
+            try? drawn.rep.representation(using: .png, properties: [:])?.write(
+                to: overlay, options: .atomic)
+        }
         var audioDuration = 0.0
         if let sound {
             audioDuration = (try? await AVURLAsset(url: sound.audioURL).load(.duration).seconds) ?? 0
         }
-        let duration = max(0.2, audioDuration + max(0, effect.extraSeconds))
+        let delay = sound == nil ? 0 : max(0, effect.soundDelaySeconds ?? 0)
+        let duration = max(0.2, delay + audioDuration + max(0, effect.extraSeconds))
         var effectGain = 0.0
         if let sound,
             let speaker = await Self.meanVolume(
@@ -404,26 +411,117 @@ enum EffectRenderer {
         var args = [
             "-nostdin", "-y", "-v", "error", "-ss", String(seek), "-t", String(duration),
             "-i", backgroundMovie.path(percentEncoded: false),
-            "-loop", "1", "-framerate", "30", "-t", String(duration),
-            "-i", overlay.path(percentEncoded: false),
         ]
-        var mapAudio = false
+        if drawOverlay {
+            args += [
+                "-loop", "1", "-framerate", "30", "-t", String(duration),
+                "-i", overlay.path(percentEncoded: false),
+            ]
+        }
+        let soundIndex = drawOverlay ? 2 : 1
         if let sound {
             args += ["-i", sound.audioURL.path(percentEncoded: false)]
-            mapAudio = true
+        } else {
+            // Every piece in a join carries sound: a soundless effect gets a silent track so the
+            // join's concat still has an audio stream to take (user, 2026-12-25).
+            args += [
+                "-f", "lavfi", "-t", String(duration),
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            ]
         }
-        let audioFilter = mapAudio
-            ? ";[2:a]volume=\(String(format: "%.2f", effectGain))dB,apad=whole_dur=\(duration)[a]"
-            : ""
-        args += ["-filter_complex",
-                 "[0:v]\(bgFilter)[bg];[1:v]\(fadeFilter)format=rgba[ov];[bg][ov]overlay=x='\(xExpr)':y='\(yExpr)':shortest=1,format=yuv420p[v]\(audioFilter)",
-                 "-map", "[v]"]
-        if mapAudio { args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] }
-        args += ["-t", String(duration), "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        let audioFilter: String
+        if sound != nil {
+            let delayFilter = delay > 0
+                ? "adelay=\(Int((delay * 1000).rounded())):all=1," : ""
+            audioFilter =
+                ";[\(soundIndex):a]\(delayFilter)volume=\(String(format: "%.2f", effectGain))dB,apad=whole_dur=\(duration)[a]"
+        } else {
+            audioFilter = ";[\(soundIndex):a]apad=whole_dur=\(duration)[a]"
+        }
+        let videoFilter =
+            drawOverlay
+            ? "[0:v]\(bgFilter)[bg];[1:v]\(fadeFilter)format=rgba[ov];[bg][ov]overlay=x='\(xExpr)':y='\(yExpr)':shortest=1,format=yuv420p[v]"
+            : "[0:v]\(bgFilter),format=yuv420p[v]"
+        args += ["-filter_complex", "\(videoFilter)\(audioFilter)", "-map", "[v]"]
+        args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+        args += ["-t", String(duration), "-r", "30", "-c:v", "libx264", "-preset", "fast",
+                 "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                  output.path(percentEncoded: false)]
         guard await run(args) else { return nil }
         return duration
+    }
+
+    /// Draws already-rendered effects over a finished movie at their own timeline positions,
+    /// after the high-quality pass, so the super-resolution model never shifts their colors
+    /// (user, 2026-12-25).
+    static func apply(
+        _ placements: [(effect: ClipEffect, start: Double, duration: Double)], to movie: URL
+    ) async -> Bool {
+        guard !placements.isEmpty else { return true }
+        let fm = FileManager.default
+        guard let size = await CropSettings.frameSize(of: movie),
+            let track = try? await AVURLAsset(url: movie).loadTracks(withMediaType: .video)
+                .first,
+            let fps = try? await track.load(.nominalFrameRate)
+        else { return false }
+        let rate = max(1, Int(fps.rounded()))
+        let folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appending(path: "edits/work/effects", directoryHint: .isDirectory)
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let ffmpeg = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let canvas = NSSize(width: size.width, height: size.height)
+        var current = movie
+        for placement in placements {
+            let effect = placement.effect
+            guard let image = NSImage(contentsOfFile: effect.imagePath),
+                let drawn = Self.overlay(effect: effect, size: canvas, image: image)
+            else { return false }
+            let overlay = folder.appending(path: "\(effect.id.uuidString)-overlay.png")
+            try? drawn.rep.representation(using: .png, properties: [:])?.write(
+                to: overlay, options: .atomic)
+            let start = placement.start
+            let end = start + placement.duration
+            let fade = effect.animation == .fade ? "fade=t=in:st=0:d=0.35:alpha=1," : ""
+            let xExpr: String = switch effect.animation {
+            case .slideLeft: "W*(1-min(1,(t-\(start))/0.35))"
+            case .slideRight: "-W*(1-min(1,(t-\(start))/0.35))"
+            default: "0"
+            }
+            let yExpr: String = switch effect.animation {
+            case .slideUp: "H*(1-min(1,(t-\(start))/0.35))"
+            case .slideDown: "-H*(1-min(1,(t-\(start))/0.35))"
+            default: "0"
+            }
+            let output = movie.deletingLastPathComponent().appending(
+                path: movie.deletingPathExtension().lastPathComponent
+                    + "-effect-\(effect.id.uuidString.prefix(8)).mp4")
+            try? fm.removeItem(at: output)
+            let args = [
+                "-nostdin", "-y", "-v", "error",
+                "-i", current.path(percentEncoded: false),
+                "-loop", "1", "-framerate", String(rate), "-t", String(placement.duration),
+                "-i", overlay.path(percentEncoded: false),
+                "-filter_complex",
+                "[1:v]\(fade)format=rgba,setpts=PTS+\(start)/TB[ov];"
+                    + "[0:v][ov]overlay=x='\(xExpr)':y='\(yExpr)'"
+                    + ":enable='between(t,\(start),\(end))':eof_action=pass:shortest=0[v]",
+                "-map", "[v]", "-map", "0:a?",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "12",
+                "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+                output.path(percentEncoded: false),
+            ]
+            let result = await BGMLibraryModel.run(
+                ffmpeg, args, in: folder,
+                environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
+            try? fm.removeItem(at: overlay)
+            guard result.status == 0 else { return false }
+            if current != movie { try? fm.removeItem(at: current) }
+            current = output
+        }
+        if current != movie {
+            _ = try? fm.replaceItemAt(movie, withItemAt: current)
+        }
+        return true
     }
 
     /// Mean volume in dBFS of a movie's or SE's audio, for matching an effect's SE to the
@@ -603,6 +701,8 @@ struct ClipEffectSheet: View {
             }
         }
         .padding(16).frame(width: 520)
+        .onChange(of: draft) { _, changed in save(changed) }
+        .onDisappear { save() }
         .onAppear {
             if applyCaptionDefaults, let style = captions?.captions?.plan.style {
                 if draft.fontFamily == "HiraginoSans-W6" { draft.fontFamily = style.fontName }
@@ -626,7 +726,8 @@ struct ClipEffectSheet: View {
         draft.imagePath = url.path(percentEncoded: false)
     }
 
-    private func save() {
-        if let onSave { onSave(draft) } else { model.updateEffect(draft) }
+    private func save(_ effect: ClipEffect? = nil) {
+        let chosen = effect ?? draft
+        if let onSave { onSave(chosen) } else { model.updateEffect(chosen) }
     }
 }

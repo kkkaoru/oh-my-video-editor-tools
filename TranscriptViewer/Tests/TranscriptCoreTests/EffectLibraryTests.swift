@@ -82,6 +82,26 @@ struct EffectLibraryTests {
         #expect(reopened.effectLibrary.presets[0].effect.text == "修正後")
     }
 
+    @Test func currentAcceptedSettingsAreTheEffectLibraryDefaults() throws {
+        let fixture = try Fixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel(
+            exporter: { _, _ in }, space: ExportModelTests.roomy,
+            effectLibraryURL: fixture.library)
+        model.createNewEffectPreset()
+        let preset = try #require(model.effectLibrary.presets.first)
+        let effect = preset.effect
+        #expect(effect.fontFamily == "NotoSansJP-Thin_Bold")
+        #expect(effect.fontSize == 82.9558)
+        #expect(effect.shadowOpacity == 0.25)
+        #expect(effect.shadowDistance == 12)
+        #expect(effect.shadowBlur == 28)
+        #expect(effect.soundGroup == "かみぬき")
+        #expect(effect.soundID == "kaminnuki-2")
+        #expect(effect.extraSeconds == 0.5)
+        #expect(effect.text == "販売期間\n12/18 19:00 〜 2/8 00:00")
+    }
+
     @Test func theEffectsLibraryWindowOffersAnEditControlForEachPreset() throws {
         let fixture = try Fixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

@@ -2753,11 +2753,7 @@ final class ExportModel {
     /// Adds a new default effect preset to the library; inserted copies stay independent.
     func createNewEffectPreset() {
         var library = effectLibrary
-        var effect = ClipEffect()
-        if let style = captionsModel?.captions?.plan.style {
-            effect.fontFamily = style.fontName
-            effect.fontSize = style.fontSize
-        }
+        let effect = ClipEffect()
         var name = "新しいエフェクト"
         var suffix = 2
         while library.presets.contains(where: { $0.name == name }) {
@@ -2777,11 +2773,7 @@ final class ExportModel {
     /// Adds a new effect after the selected group's current items.
     func addEffect() {
         guard groups.indices.contains(selectedGroupIndex) else { return }
-        var effect = ClipEffect()
-        if let style = captionsModel?.captions?.plan.style {
-            effect.fontFamily = style.fontName
-            effect.fontSize = style.fontSize
-        }
+        let effect = ClipEffect()
         items.append(.effect(effect))
         saveGroups()
         Task { await renderEffects() }
@@ -2812,6 +2804,11 @@ final class ExportModel {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var bgMovie: URL? = movie
         var bgSeconds = 0.0
+        let effectTotal = items.filter {
+            if case .effect = $0 { return true }
+            return false
+        }.count
+        var effectDone = 0
         for item in items {
             switch item {
             case .range(let range):
@@ -2824,6 +2821,11 @@ final class ExportModel {
                 bgSeconds = inserted.duration
             case .effect(let effect):
                 guard let source = bgMovie else { continue }
+                effectDone += 1
+                if isExporting {
+                    status = "エフェクト準備中… \(effectDone)/\(max(effectTotal, 1))"
+                    setProgress(0.03 * Double(effectDone - 1) / Double(max(effectTotal, 1)))
+                }
                 let output = folder.appending(path: "\(effect.id.uuidString).mp4")
                 let sound = effect.soundID.flatMap { SELibrary.track(id: $0, in: sounds) }
                 if let duration = await EffectRenderer.render(
@@ -2835,6 +2837,9 @@ final class ExportModel {
                 {
                     effectVideos[effect.id] = output
                     effectDurations[effect.id] = duration
+                }
+                if isExporting {
+                    setProgress(0.03 * Double(effectDone) / Double(max(effectTotal, 1)))
                 }
             }
         }
@@ -3223,13 +3228,16 @@ final class ExportModel {
                     }
                 }
                 var job = job
+                status = "エフェクト準備中…"
+                setProgress(0.01)
                 await self.renderEffects()
+                setProgress(0.03)
                 let pieces = self.pieces()
                 let joins = ExportJoin.joins(pieces, movie: movie)
                 // The face-anchored crop is calculated before writing, with its own progress in
                 // the export bar (user, 2026-12-23).
                 var cropTracks: [[CaptionCropRect]?] = []
-                var cropBase = 0.0
+                var cropBase = 0.03
                 if let cropGroup,
                     let chosenCrop = effectiveCropGroup(
                         cropGroup, active: verticalCropEnabled),
@@ -3306,20 +3314,23 @@ final class ExportModel {
                 // is what a check has to compare against, not a scale guessed from the audio.
                 var written = job
                 if let first = pieces.first {
+                    status = "BGMを準備中…"
                     written.music = await Self.pieceBed(
                         first, video: job.music, joinSeconds: Self.joinSeconds(pieces))
                 }
                 let recorded = written
                 async let done: Void =
-                    joins
-                    ? Self.join(
-                        pieces, job: recorded, output: output,
-                        jingle: JingleLibrary.firstMovieURL(),
-                        cropTracks: cropTracks, verticalCrop: verticalCropEnabled,
-                        progress: { done, total in
-                            report(total > 0 ? Double(done) / Double(total) : 0)
-                        }, finish: {})
-                    : Self.write(recorded, exporter, report)
+                    if joins {
+                        _ = try await Self.join(
+                            pieces, job: recorded, output: output,
+                            jingle: JingleLibrary.firstMovieURL(),
+                            cropTracks: cropTracks, verticalCrop: verticalCropEnabled,
+                            progress: { done, total in
+                                report(total > 0 ? Double(done) / Double(total) : 0)
+                            }, finish: {})
+                    } else {
+                        try await Self.write(recorded, exporter, report)
+                    }
                 // The stream ends when the write does: draining it first waited on a continuation
                 // that only this task's own exit finishes, so the export wrote the movie and then
                 // stopped before its sidecars, its status and its reveal (user, 2026-12-03).
@@ -3394,25 +3405,35 @@ final class ExportModel {
                 var note: String?
                 if highQuality, let checkout = BGMLibraryModel.checkout {
                     status = "高画質化中…（\(qualityTarget.label)）"
-                    // Titles are drawn after the high-quality pass when the join can be mapped
-                    // onto one timeline: upscaling burned subtitles changed their rendering
-                    // (user, 2026-12-25).
+                    // Titles and effects are drawn after the high-quality pass when the join
+                    // can be mapped onto one timeline: upscaling burned subtitles and effects
+                    // changed their rendering and colors (user, 2026-12-25).
                     var titleless: URL?
-                    if joins, captions.isShown, pieces.contains(where: { $0.effect == nil }),
+                    var deferredEffects: [(effect: ClipEffect, start: Double, duration: Double)] = []
+                    let hasEffects = pieces.contains { $0.effect != nil }
+                    let canDeferTitles = captions.isShown && pieces.contains { $0.effect == nil }
+                    if joins, canDeferTitles || hasEffects,
                         pieces.dropFirst().allSatisfy({ ($0.transition ?? .cut) == .cut })
                     {
                         let candidate = output.deletingLastPathComponent().appending(
                             path: output.deletingPathExtension().lastPathComponent + "-titleless.mp4")
                         try? FileManager.default.removeItem(at: candidate)
                         do {
-                            try await Self.join(
+                            let timeline = try await Self.join(
                                 pieces, job: recorded, output: candidate,
                                 jingle: JingleLibrary.firstMovieURL(),
                                 cropTracks: cropTracks, verticalCrop: verticalCropEnabled,
-                                renderTitles: false, progress: { _, _ in }, finish: {})
+                                renderTitles: false, drawEffects: false,
+                                progress: { _, _ in }, finish: {})
+                            deferredEffects = pieces.enumerated().compactMap { index, piece in
+                                guard let effect = piece.effect else { return nil }
+                                return (
+                                    effect, timeline.starts[index], timeline.durations[index]
+                                )
+                            }
                             titleless = candidate
                         } catch {
-                            note = "高画質化なし: 字幕なし映像を作れません: \(Self.reason(error))"
+                            note = "高画質化なし: 字幕・エフェクトなし映像を作れません: \(Self.reason(error))"
                         }
                     }
                     defer {
@@ -3456,6 +3477,32 @@ final class ExportModel {
                     case .applied:
                         let edge = await ExportHighQuality.movieShortEdge(of: hqMovie)
                         if let titleless {
+                            // Draw effects on the high-quality picture, then downscale the
+                            // picture with the sharpening pass and supersample the captions on
+                            // the delivered 720p canvas (user, 2026-12-30).
+                            var effectsDrawn = true
+                            if !deferredEffects.isEmpty {
+                                effectsDrawn = await EffectRenderer.apply(
+                                    deferredEffects, to: titleless)
+                            }
+                            if !effectsDrawn {
+                                note = "高画質化なし: エフェクトを描けません"
+                                highQualityApplied = false
+                            } else if !captions.isShown {
+                                if outputs720p {
+                                    if let why = await Self.scaleDown(titleless, shortEdge: 720) {
+                                        note = "720pにできません: \(why)"
+                                    }
+                                }
+                                _ = try? FileManager.default.replaceItemAt(
+                                    output, withItemAt: titleless)
+                                finishEnhancementSteps()
+                                self.qualityEdge = edge
+                                highQualityApplied = true
+                                note = outputs720p
+                                    ? "高画質化→720p"
+                                    : "\(edge.map(String.init) ?? "?")p"
+                            } else {
                             if outputs720p {
                                 if let why = await Self.scaleDown(titleless, shortEdge: 720) {
                                     note = "720pにできません: \(why)"
@@ -3476,6 +3523,8 @@ final class ExportModel {
                                     rate: hqRate, frames: hqFrames, name: output.lastPathComponent,
                                     width: outW, height: outH)
                             {
+                                let planScale =
+                                    job.plan.map { Double(outW) / Double($0.width) } ?? 1
                                 let finalTemp = output.deletingLastPathComponent().appending(
                                     path: output.deletingPathExtension().lastPathComponent
                                         + "-captioned.mp4")
@@ -3517,6 +3566,7 @@ final class ExportModel {
                                 note = "高画質化なし: 字幕プランを結合できません"
                                 highQualityApplied = false
                             }
+                            }
                         } else {
                             finishEnhancementSteps()
                             self.qualityEdge = edge
@@ -3539,7 +3589,7 @@ final class ExportModel {
                         note = "720p"
                     }
                 } else if highQualityApplied, let edge = self.qualityEdge {
-                    note = "\(edge)p"
+                    note = outputs720p ? "高画質化→720p" : "\(edge)p"
                 } else if highQuality, note == nil {
                     note = "高画質化なし"
                 }
@@ -3825,7 +3875,9 @@ final class ExportModel {
             for range in piece.ranges {
                 let sf = Int((range.start * Double(plan.rate)).rounded())
                 let ef = Int((range.end * Double(plan.rate)).rounded())
-                let length = Int((range.duration * Double(rate)).rounded())
+                // Use the same rounded frame boundaries as the export segments; rounding the
+                // duration independently can differ by one frame and make adjacent titles overlap.
+                let length = max(1, ef - sf)
                 for title in plan.titles where title.endFrame > sf && title.startFrame < ef {
                     let start = max(title.startFrame, sf)
                     let end = min(title.endFrame, ef)
@@ -3864,13 +3916,14 @@ final class ExportModel {
         }
     }
 
+    @discardableResult
     @MainActor static func join(
         _ pieces: [ExportJoin.Piece], job: ExportJob, output: URL, jingle: URL?,
         cropTracks: [[CaptionCropRect]?] = [], verticalCrop: Bool = false,
-        renderTitles: Bool = true,
+        renderTitles: Bool = true, drawEffects: Bool = true,
         progress: @escaping @Sendable (Int, Int) -> Void,
         finish: @escaping @Sendable () -> Void
-    ) async throws {
+    ) async throws -> ExportJoin.Timeline {
         defer { finish() }
         let folder = output.deletingLastPathComponent()
             .appending(path: ".join-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -3924,7 +3977,7 @@ final class ExportModel {
                     let duration = await EffectRenderer.render(
                         effect, backgroundMovie: bgMovie, backgroundSeconds: bgSeconds,
                         checkout: checkout, output: file, sound: sound, crop: lastBackgroundCrop,
-                        canvas: canvas)
+                        canvas: canvas, drawOverlay: drawEffects)
                 else { throw ExportJoinError.ffmpeg("effect render failed") }
                 if let bed {
                     let mixed = folder.appending(path: "piece-\(index)-bgm.mp4")
@@ -4090,6 +4143,8 @@ final class ExportModel {
             environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
         guard result.status == 0 else { throw ExportJoinError.ffmpeg(result.output) }
         progress(pieces.count + 1, pieces.count + 1)
+        return ExportJoin.Timeline(
+            starts: ExportJoin.starts(pieces: pieces, durations: durations), durations: durations)
     }
 
     /// The rate a piece's ranges are counted at. The canvas rate is only known once the first

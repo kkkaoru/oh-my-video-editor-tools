@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import CaptionRender
 import Foundation
 import Testing
@@ -151,6 +152,71 @@ struct ExportJoinRenderTests {
         let here = try await Self.band(output, hertz: 1000, from: 1.6, seconds: 0.2)
         let skipped = try await Self.band(output, hertz: 1500, from: 1.6, seconds: 0.2)
         #expect(here > skipped + 10)
+    }
+
+    /// The high-quality pass runs over a titleless, effectless movie and the effect is drawn
+    /// afterwards at its own place, so the super-resolution model cannot shift its colors
+    /// (user, 2026-12-25).
+    @Test(.timeLimit(.minutes(2)))
+    @MainActor
+    func aDeferredEffectIsDrawnAfterTheJoin() async throws {
+        let folder = try transcriptTestWorkRoot().appending(path: "join-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: folder) } }
+        let checkout = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+        let movie = folder.appending(path: "first.mp4")
+        try await writeMovie(movie, seconds: 2)
+        let image = folder.appending(path: "effect.png")
+        let rep = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.blue.setFill()
+        NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        try #require(rep.representation(using: .png, properties: [:])).write(to: image)
+        var effect = ClipEffect(id: UUID())
+        effect.imagePath = image.path(percentEncoded: false)
+        effect.soundID = nil
+        effect.extraSeconds = 0.2
+        effect.text = "T"
+        effect.animation = .none
+        let clip = folder.appending(path: "effect.mp4")
+        let seconds = try #require(
+            await EffectRenderer.render(
+                effect, backgroundMovie: movie, backgroundSeconds: 1, checkout: checkout,
+                output: clip, sound: nil))
+        let output = folder.appending(path: "joined.mp4")
+        let job = ExportJob(
+            movie: movie, plan: nil, ranges: [], fill: nil, shadow: nil, speakerFills: [:],
+            nameplate: nil, allowBurned: false, output: output)
+        var effectPiece = ExportJoin.Piece(
+            movie: clip, ranges: [ExportRange(start: 0, end: seconds)], transition: .cut,
+            fadeSeconds: 0.5, verticalCropEnabled: false)
+        effectPiece.effect = effect
+        let pieces = [
+            ExportJoin.Piece(
+                movie: movie, ranges: [ExportRange(start: 0, end: 2)], transition: nil,
+                fadeSeconds: 0.5),
+            effectPiece,
+        ]
+        let timeline = try await ExportModel.join(
+            pieces, job: job, output: output, jingle: nil, renderTitles: false,
+            drawEffects: false, progress: { _, _ in }, finish: {})
+        #expect(timeline.starts.count == 2)
+        #expect(abs(timeline.starts[1] - 2.0) < 0.1)
+        #expect(timeline.durations[1] == seconds)
+        #expect(
+            await EffectRenderer.apply(
+                [(effect, timeline.starts[1], timeline.durations[1])], to: output))
+        let duration = try await AVURLAsset(url: output).load(.duration).seconds
+        #expect(abs(duration - (2.0 + seconds)) < 0.2)
     }
 
     /// A bed that says where it is: 2 s at 1000 Hz, then 2 s at 1500 Hz, twice over, so any loop
