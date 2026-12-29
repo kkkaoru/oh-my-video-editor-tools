@@ -4006,8 +4006,12 @@ final class ExportModel {
                 continue
             }
             let piecePlan = same ? job.plan : own?.plan
+            let piecePreset = (try? SubtitlePresetStore.load(beside: piece.movie)) ?? nil
             let pieceStyle =
-                same ? job.style : (try? SubtitlePresetStore.load(beside: piece.movie))??.style
+                same
+                ? job.style
+                : piecePreset?.drawn(atPlanFace: piecePlan?.style.fontSize)
+                    ?? SubtitlePresets.standard.appliedStyle
             // A range whose registered image cannot be read would be written without it, and the
             // movie would look delivered: name the file instead (user, 2026-11-23).
             let missing = Self.missingImages(ranges: piece.ranges, movie: piece.movie)
