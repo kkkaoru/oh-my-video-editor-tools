@@ -146,6 +146,7 @@ enum FaceCrop {
         faces: CaptionFaces?
     ) -> [CropWindow] {
         let centers = faceCenters(faces)
+        let maxGap = max(1, Int((Double(faces?.rate ?? 30) * 0.5).rounded()))
         var result: [CropWindow] = []
         result.reserveCapacity(frames.count)
         var smoothCenter: (x: Double, y: Double)?
@@ -154,7 +155,7 @@ enum FaceCrop {
         let zoomAlpha = 0.2
         for index in frames {
             let raw =
-                faceCenter(at: index, centers: centers)
+                faceCenter(at: index, centers: centers, maxGap: maxGap)
                 ?? (Double(frame.width) / 2, Double(frame.height) / 2)
             let zoom = max(1.0, zoomAt(index))
             // Clamp the target before easing, so crossing a frame edge does not step the window.
@@ -193,25 +194,112 @@ enum FaceCrop {
     {
         guard let faces else { return [] }
         var found: [(frame: Int, x: Double, y: Double)] = []
-        var previous: (x: Double, y: Double)?
+        var primary: (box: CaptionFaces.Box, centre: (x: Double, y: Double), area: Double)?
+        var primaryFrame = 0
+        var challenger: (centre: (x: Double, y: Double), samples: Int)?
+        var challengerFrame = 0
+        // A second character at another place must persist before it replaces the tracked one;
+        // a brief miss of the primary face holds the track instead of jumping to that face.
+        let confirmSamples = 8
         for sample in faces.samples {
-            let boxes = sample.boxes ?? [sample.box].compactMap { $0 }
-            guard !boxes.isEmpty else { continue }
-            let largest = boxes.map(area).max() ?? 0
-            let candidates = boxes.filter { area($0) >= largest * 0.8 }
-            let chosen: CaptionFaces.Box
-            if let previous,
-                let nearest = candidates.min(by: {
-                    distance($0, to: previous) < distance($1, to: previous)
-                })
-            {
-                chosen = nearest
-            } else {
-                chosen = candidates.max { area($0) < area($1) } ?? boxes[0]
+            let rawBoxes = sample.boxes ?? [sample.box].compactMap { $0 }
+            // A box clipped by the frame edge is not a reliable face centre; fall back to the
+            // last recognised frames instead of centring on the edge (user, 2026-12-26, 0:12).
+            let boxes = rawBoxes.filter {
+                $0.x > 0.5 && $0.x + $0.w < Double(faces.width) - 0.5
+                    && $0.y > 0.5 && $0.y + $0.h < Double(faces.height) - 0.5
             }
-            let centre = (x: chosen.x + chosen.w / 2, y: chosen.y + chosen.h / 2)
-            found.append((sample.frame, centre.x, centre.y))
-            previous = centre
+            guard !boxes.isEmpty else { continue }
+            // A face that left the frame or was lost for a while must be reacquired when it
+            // returns instead of holding a stale primary forever (user, 2026-12-28).
+            if primary != nil, sample.frame - primaryFrame > confirmSamples * 2 {
+                primary = nil
+                challenger = nil
+            }
+            let ranked = boxes.map { (box: $0, area: area($0)) }
+            if let current = primary {
+                let reach = max(current.box.w, current.box.h) * 0.3
+                let near = ranked.filter { item in
+                    item.area >= current.area * 0.2
+                        && item.area <= current.area * 4
+                        && hypot(
+                            item.box.x + item.box.w / 2 - current.centre.x,
+                            item.box.y + item.box.h / 2 - current.centre.y) <= reach
+                }
+                if let best = near.min(by: {
+                    distance($0.box, to: current.centre) < distance($1.box, to: current.centre)
+                }) {
+                    let centre = (
+                        x: best.box.x + best.box.w / 2, y: best.box.y + best.box.h / 2
+                    )
+                    primary = (box: best.box, centre: centre, area: best.area)
+                    primaryFrame = sample.frame
+                    challenger = nil
+                    found.append((sample.frame, centre.x, centre.y))
+                    continue
+                }
+                let farReach = max(current.box.w, current.box.h) * 1.1
+                if let far = ranked.max(by: { $0.area < $1.area }),
+                    far.area >= current.area * 0.2, far.area <= current.area * 4
+                {
+                    let centre = (
+                        x: far.box.x + far.box.w / 2, y: far.box.y + far.box.h / 2
+                    )
+                    let farDistance = hypot(
+                        centre.x - current.centre.x, centre.y - current.centre.y)
+                    let currentShape = current.box.w / max(1, current.box.h)
+                    let farShape = far.box.w / max(1, far.box.h)
+                    let sameShape =
+                        max(currentShape / farShape, farShape / currentShape) <= 1.5
+                    // A similar-shaped detection far across the frame after a detection gap
+                    // is a false positive (chat/panel), not the tracked character; only a
+                    // recent observation may move the primary face directly.
+                    let recent = sample.frame - primaryFrame <= confirmSamples * 2
+                    let sameFace =
+                        sameShape && recent && farDistance <= farReach
+                        && far.area >= current.area * 0.6
+                        && far.area <= current.area * 1.6
+                    if sameFace {
+                        primary = (box: far.box, centre: centre, area: far.area)
+                        primaryFrame = sample.frame
+                        challenger = nil
+                            found.append((sample.frame, centre.x, centre.y))
+                        continue
+                    }
+                    // The challenger follows a moving character across consecutive samples;
+                    // a long gap resets it so false detections on separate scenes cannot add up.
+                    let challengerReach = reach * 1.5
+                    if farDistance <= farReach {
+                        if let pending = challenger,
+                            sample.frame - challengerFrame <= confirmSamples * 2,
+                            hypot(pending.centre.x - centre.x, pending.centre.y - centre.y)
+                                <= challengerReach
+                        {
+                            challenger = (centre: centre, samples: pending.samples + 1)
+                        } else {
+                            challenger = (centre: centre, samples: 1)
+                        }
+                        challengerFrame = sample.frame
+                        if let pending = challenger, pending.samples >= confirmSamples {
+                            primary = (box: far.box, centre: centre, area: far.area)
+                            primaryFrame = sample.frame
+                            challenger = nil
+                            found.append((sample.frame, centre.x, centre.y))
+                        }
+                    } else {
+                        challenger = nil
+                    }
+                } else {
+                    challenger = nil
+                }
+                continue
+            }
+            if let best = ranked.max(by: { $0.area < $1.area }) {
+                let centre = (x: best.box.x + best.box.w / 2, y: best.box.y + best.box.h / 2)
+                primary = (box: best.box, centre: centre, area: best.area)
+                primaryFrame = sample.frame
+                found.append((sample.frame, centre.x, centre.y))
+            }
         }
         return found
     }
@@ -225,7 +313,7 @@ enum FaceCrop {
     }
 
     private static func faceCenter(
-        at frameIndex: Int, centers: [(frame: Int, x: Double, y: Double)]
+        at frameIndex: Int, centers: [(frame: Int, x: Double, y: Double)], maxGap: Int = 15
     ) -> (x: Double, y: Double)? {
         guard !centers.isEmpty else { return nil }
         if frameIndex <= centers[0].frame { return (centers[0].x, centers[0].y) }
@@ -245,9 +333,34 @@ enum FaceCrop {
         }
         let left = centers[low]
         let right = centers[high]
+        // A long gap means the face was not detected, not that it walked slowly across the
+        // frame; interpolating it pans the camera over motionless footage.
+        if right.frame - left.frame > maxGap { return (left.x, left.y) }
         let span = Double(max(1, right.frame - left.frame))
         let t = Double(frameIndex - left.frame) / span
         return (left.x + (right.x - left.x) * t, left.y + (right.y - left.y) * t)
+    }
+
+    /// A centred average of the nearby primary samples: removes frame jitter without the lag
+    /// that left the character off-centre during movement.
+    private static func easedCenter(
+        at frameIndex: Int, centers: [(frame: Int, x: Double, y: Double)], radius: Int = 2,
+        maxGap: Int = 15
+    ) -> (x: Double, y: Double)? {
+        guard !centers.isEmpty else { return nil }
+        var sumX = 0.0
+        var sumY = 0.0
+        var count = 0
+        for offset in -radius...radius {
+            if let centre = faceCenter(
+                at: frameIndex + offset, centers: centers, maxGap: maxGap)
+            {
+                sumX += centre.x
+                sumY += centre.y
+                count += 1
+            }
+        }
+        return count > 0 ? (sumX / Double(count), sumY / Double(count)) : nil
     }
 
     private static func clampedCenter(
@@ -287,11 +400,32 @@ enum FaceCrop {
         let unitH = 32
         let baseUnits = max(1, min(areaW / unitW, areaH / unitH))
         let units = max(1, min(baseUnits, Int((Double(baseUnits) / z).rounded())))
+        // A face near a side cannot be centred by a window wider than twice its distance to
+        // that side: clamping x then leaves it off-centre (user, 2026-12-26, 1:00:37). Zoom
+        // in just enough to keep the requested centre inside the frame.
         let w = min(areaW, units * unitW)
         let h = min(areaH, units * unitH)
+        // Keep the requested zoom and pan only as far as the frame allows: no background fill.
         let x = min(max(minX, Int((center.x - Double(w) / 2).rounded())), max(minX, maxX - w))
         let y = min(max(minY, Int((center.y - Double(h) / 2).rounded())), max(minY, maxY - h))
         return CropWindow(x: x, y: y, width: w, height: h)
+    }
+
+    /// The vertical crop window at playback seconds around the tracked face, matching the
+    /// playback track's face anchor (user, 2026-12-28).
+    static func verticalWindow(
+        at seconds: Double, zoom: Double, frame: (width: Int, height: Int),
+        faces: CaptionFaces?, content: CGRect? = nil
+    ) -> CropWindow? {
+        let fps = max(1, faces?.rate ?? 30)
+        let maxGap = max(1, Int((Double(fps) * 0.5).rounded()))
+        let index = Int((max(0, seconds) * Double(fps)).rounded())
+        let defaultCenter =
+            content.map { (Double($0.midX), Double($0.midY)) }
+            ?? (Double(frame.width) / 2, Double(frame.height) / 2)
+        let center =
+            easedCenter(at: index, centers: faceCenters(faces), maxGap: maxGap) ?? defaultCenter
+        return verticalWindow(zoom: zoom, center: center, frame: frame, content: content)
     }
 
     /// One vertical crop rect per output frame for export ranges.
@@ -302,6 +436,7 @@ enum FaceCrop {
     ) -> [CaptionCropRect]? {
         guard frame.width > 2, frame.height > 2 else { return nil }
         let fps = max(1, rate)
+        let maxGap = max(1, Int((Double(fps) * 0.5).rounded()))
         let centers = faceCenters(faces)
         var total = 0
         for range in ranges {
@@ -323,17 +458,19 @@ enum FaceCrop {
                     content.map {
                         (Double($0.midX), Double($0.midY))
                     } ?? (Double(frame.width) / 2, Double(frame.height) / 2)
-                let raw = faceCenter(at: index, centers: centers) ?? defaultCenter
-                if var c = smoothCenter {
-                    c.x += (raw.x - c.x) * 0.15
-                    c.y += (raw.y - c.y) * 0.15
-                    smoothCenter = c
+                let raw =
+                    easedCenter(at: index, centers: centers, maxGap: maxGap) ?? defaultCenter
+                if var current = smoothCenter {
+                    current.x += (raw.x - current.x) * 0.15
+                    current.y += (raw.y - current.y) * 0.15
+                    smoothCenter = current
                 } else {
                     smoothCenter = raw
                 }
+                let center = smoothCenter ?? raw
                 let window =
                     verticalWindow(
-                        zoom: zoom, center: smoothCenter ?? raw, frame: frame, content: content)
+                        zoom: zoom, center: center, frame: frame, content: content)
                     ?? CropWindow(x: 0, y: 0, width: frame.width, height: frame.height)
                 track.append(
                     CaptionCropRect(
@@ -352,6 +489,7 @@ enum FaceCrop {
     ) -> [CropWindow]? {
         guard frameCount > 0, frame.width > 2, frame.height > 2 else { return nil }
         let fps = max(1, faces?.rate ?? 30)
+        let maxGap = max(1, Int((Double(fps) * 0.5).rounded()))
         let centers = faceCenters(faces)
         let schedule: [(start: Int, end: Int, zoom: Double)] = group.ranges.map { range in
             (
@@ -375,18 +513,19 @@ enum FaceCrop {
                 (Double($0.midX), Double($0.midY))
             } ?? (Double(frame.width) / 2, Double(frame.height) / 2)
         for index in 0..<frameCount {
-            let raw = faceCenter(at: index, centers: centers) ?? defaultCenter
-            if var c = smoothCenter {
-                c.x += (raw.x - c.x) * 0.15
-                c.y += (raw.y - c.y) * 0.15
-                smoothCenter = c
+            let raw =
+                easedCenter(at: index, centers: centers, maxGap: maxGap) ?? defaultCenter
+            if var current = smoothCenter {
+                current.x += (raw.x - current.x) * 0.15
+                current.y += (raw.y - current.y) * 0.15
+                smoothCenter = current
             } else {
                 smoothCenter = raw
             }
+            let center = smoothCenter ?? raw
             result.append(
                 verticalWindow(
-                    zoom: zoomAt(index), center: smoothCenter ?? raw, frame: frame,
-                    content: content)
+                    zoom: zoomAt(index), center: center, frame: frame, content: content)
                     ?? CropWindow(x: 0, y: 0, width: frame.width, height: frame.height))
         }
         return result

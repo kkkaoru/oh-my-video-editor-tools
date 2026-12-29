@@ -23,6 +23,11 @@ enum PlaybackCropCheck {
             print("self-check-playback-crop \(name) \(ok ? "PASS" : "FAIL") \(detail)")
             if !ok { failures += 1 }
         }
+        // The check drives the real movie's model; never let its synthetic groups overwrite the
+        // delivery's saved clip-group sidecar.
+        session.export.persistsGroups = false
+        let sidecarURL = DeliveryCaptions.sibling(of: movie, ".export-groups.json")
+        let originalSidecar = try? Data(contentsOf: sidecarURL)
         session.videos = [
             VideoTranscript(
                 title: movie.deletingPathExtension().lastPathComponent, movieURL: movie,
@@ -45,6 +50,58 @@ enum PlaybackCropCheck {
         guard let frame = session.export.frameSize, let faces = session.export.faces else {
             return 2
         }
+        let followSamples: [(time: Double, x: Double, y: Double)] = {
+            let rate = Double(max(1, faces.rate))
+            let targets = [0.0, 100.0, 470.0, 1000.0]
+            let valid: [(frame: Int, x: Double, y: Double)] = faces.samples.compactMap { sample in
+                let boxes = sample.boxes ?? [sample.box].compactMap { $0 }
+                let usable = boxes.filter {
+                    $0.x > 0.5 && $0.x + $0.w < Double(frame.width) - 0.5
+                        && $0.y > 0.5 && $0.y + $0.h < Double(frame.height) - 0.5
+                }
+                guard let box = usable.max(by: { $0.w * $0.h < $1.w * $1.h }) else { return nil }
+                return (sample.frame, box.x + box.w / 2, box.y + box.h / 2)
+            }
+            var picked: [(time: Double, x: Double, y: Double)] = []
+            for target in targets {
+                let targetFrame = Int((target * rate).rounded())
+                guard let nearest = valid.min(by: {
+                    abs($0.frame - targetFrame) < abs($1.frame - targetFrame)
+                }) else { continue }
+                let time = Double(nearest.frame) / rate
+                if picked.contains(where: { abs($0.time - time) < 0.001 }) { continue }
+                picked.append((time, nearest.x, nearest.y))
+            }
+            return picked
+        }()
+        let tolerance = Double(frame.width) * 0.12
+        func windowFollows(
+            _ window: CropWindow?, _ sample: (time: Double, x: Double, y: Double)
+        ) -> Bool {
+            guard let window else { return false }
+            return hypot(
+                Double(window.x + window.width / 2) - sample.x,
+                Double(window.y + window.height / 2) - sample.y) <= tolerance
+        }
+        session.export.verticalCropEnabled = true
+        if !followSamples.isEmpty {
+            let autoFollow =
+                await waitValue(10) { () -> Bool? in
+                    for sample in followSamples {
+                        guard let window = session.playbackCropWindow(at: sample.time) else {
+                            return nil
+                        }
+                        if !windowFollows(window, sample) { return nil }
+                    }
+                    return true
+                } ?? false
+            report(
+                "auto-follow", autoFollow,
+                "samples=\(followSamples.count)"
+                    + " times=\(followSamples.map { String(format: "%.1f", $0.time) }.joined(separator: ","))")
+        } else {
+            report("auto-follow", false, "no usable face samples")
+        }
         let firstRange = ExportRange(start: 0, end: 4)
         var override = ExportRange(start: 4, end: 8)
         override.cropZoom = 1.25
@@ -53,6 +110,70 @@ enum PlaybackCropCheck {
         session.export.groups = [group]
         session.export.selectedGroupIndex = 0
         await session.refreshPlaybackCrop()
+        if !followSamples.isEmpty {
+            var playbackOK = true
+            var cropOK = true
+            var details: [String] = []
+            for sample in followSamples {
+                let window = session.playbackCropWindow(at: sample.time)
+                let crop = session.export.playbackCrop(at: sample.time)
+                let trackFollows = windowFollows(window, sample)
+                let cropFollows = windowFollows(crop, sample)
+                playbackOK = playbackOK && trackFollows
+                cropOK = cropOK && cropFollows
+                let trackCenter =
+                    window.map {
+                        "(\(Int($0.x + $0.width / 2)),\(Int($0.y + $0.height / 2)))"
+                    } ?? "-"
+                let cropCenter =
+                    crop.map {
+                        "(\(Int($0.x + $0.width / 2)),\(Int($0.y + $0.height / 2)))"
+                    } ?? "-"
+                details.append(
+                    "t=\(String(format: "%.1f", sample.time))"
+                        + " face=(\(Int(sample.x)),\(Int(sample.y)))"
+                        + " track=\(trackCenter) crop=\(cropCenter)")
+            }
+            report(
+                "vertical-follow", playbackOK && cropOK,
+                "track=\(playbackOK) crop=\(cropOK) " + details.joined(separator: " | "))
+        } else {
+            report("vertical-follow", false, "no usable face samples")
+        }
+        if !followSamples.isEmpty {
+            let rate = max(1, faces.rate)
+            let maxTime = followSamples.map { $0.time }.max() ?? 0
+            let endFrame = max(1, Int(((maxTime + 1.0) * Double(rate)).rounded()))
+            let exportRanges = [ExportRange(start: 0, end: Double(endFrame) / Double(rate))]
+            let exportGroup = ExportGroup(
+                name: "1", ranges: exportRanges, cropEnabled: true, cropZoom: 1.5)
+            let exportTrack = FaceCrop.verticalTrack(
+                ranges: exportRanges, group: exportGroup, frame: (frame.width, frame.height),
+                faces: faces, rate: rate, content: session.export.contentRect)
+            var exportOK = exportTrack != nil
+            var details: [String] = []
+            for sample in followSamples {
+                let frameIndex = Int((sample.time * Double(rate)).rounded())
+                guard let rect = exportTrack, rect.indices.contains(frameIndex) else {
+                    exportOK = false
+                    details.append("t=\(String(format: "%.1f", sample.time)) missing")
+                    continue
+                }
+                let window = CropWindow(
+                    x: Int(rect[frameIndex].x), y: Int(rect[frameIndex].y),
+                    width: Int(rect[frameIndex].width), height: Int(rect[frameIndex].height))
+                let follows = windowFollows(window, sample)
+                exportOK = exportOK && follows
+                details.append(
+                    "t=\(String(format: "%.1f", sample.time)) follows=\(follows)"
+                        + " center=(\(Int(rect[frameIndex].x + rect[frameIndex].width / 2)),\(Int(rect[frameIndex].y + rect[frameIndex].height / 2)))")
+            }
+            report(
+                "export-follow", exportOK,
+                "frames=\(exportTrack?.count ?? 0) " + details.joined(separator: " | "))
+        } else {
+            report("export-follow", false, "no usable face samples")
+        }
         let composition = session.player.currentItem?.videoComposition != nil
         report("composition", composition, "videoComposition=\(composition)")
         if let item = session.player.currentItem,
@@ -168,6 +289,10 @@ enum PlaybackCropCheck {
         await session.refreshPlaybackCrop()
         let detached = session.player.currentItem?.videoComposition == nil
         report("detach", detached, "videoComposition=\(detached ? "nil" : "set")")
+        let sidecarUnchanged = (try? Data(contentsOf: sidecarURL)) == originalSidecar
+        report(
+            "persistence", sidecarUnchanged,
+            "sidecar=\(sidecarUnchanged ? "unchanged" : "changed")")
         print("self-check-playback-crop \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
         return failures == 0 ? 0 : 1
     }

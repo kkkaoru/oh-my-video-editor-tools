@@ -93,7 +93,7 @@ final class CropCompositionInstruction: NSObject, AVVideoCompositionInstructionP
     let timeRange: CMTimeRange
     let enablePostProcessing = false
     let containsTweening = false
-    let requiredSourceTrackIDs: [NSValue]?
+    nonisolated(unsafe) let requiredSourceTrackIDs: [NSValue]?
     let passthroughTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
     let trackID: CMPersistentTrackID
     let state: CropPlaybackState

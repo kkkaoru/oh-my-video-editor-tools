@@ -194,6 +194,7 @@ final class PlaybackSession {
     @ObservationIgnored private var cropCompositionInstalled = false
     /// Counts paused redraw seeks made after a crop change, for the self-check.
     @ObservationIgnored private(set) var pausedCropRedraws = 0
+    @ObservationIgnored private var cropRefreshGeneration = 0
     /// The movie whose BGM is open, so a join piece of another movie does not reopen it.
     private var bgmMovie: URL?
     /// The movie the player has loaded; a join piece of another movie opens it here while the
@@ -1072,8 +1073,43 @@ final class PlaybackSession {
     /// Rebuilds the video composition that crops the original footage to the selected group's
     /// face track or the live Vision character detection. The player view itself is not scaled.
     func refreshPlaybackCrop() async {
+        cropRefreshGeneration += 1
+        let generation = cropRefreshGeneration
+        let selectedGroup =
+            export.groups.indices.contains(export.selectedGroupIndex)
+            ? export.groups[export.selectedGroupIndex] : nil
+        captions.verticalCropZoom =
+            export.verticalCropEnabled && (selectedGroup?.verticalCropEnabled ?? true)
+            ? export.liveCropZoom() : 1
+        let track: [CropWindow]?
+        if let frame = export.frameSize, let selectedGroup {
+            let vertical = export.verticalCropEnabled && selectedGroup.verticalCropEnabled
+            let activeGroup =
+                vertical ? selectedGroup : export.effectiveCropGroup(selectedGroup, active: false)
+            if vertical || activeGroup != nil {
+                let request = PlaybackCropRequest(
+                    vertical: vertical,
+                    frameCount: max(1, (export.faces?.samples.last?.frame ?? 0) + 1),
+                    frame: frame, faces: export.faces, group: activeGroup ?? selectedGroup,
+                    content: export.contentRect)
+                track = await Task.detached(priority: .userInitiated) {
+                    if request.vertical {
+                        return FaceCrop.verticalPlaybackTrack(
+                            frameCount: request.frameCount, frame: request.frame, faces: request.faces,
+                            group: request.group, content: request.content)
+                    }
+                    return FaceCrop.playbackTrack(
+                        frameCount: request.frameCount, frame: request.frame, faces: request.faces,
+                        group: request.group)
+                }.value
+            } else {
+                track = nil
+            }
+        } else {
+            track = nil
+        }
+        guard generation == cropRefreshGeneration, !Task.isCancelled else { return }
         guard let item = player.currentItem, let asset = item.asset as? AVURLAsset else { return }
-        let track = export.playbackCropTrack()
         let hasFaceTrack =
             export.faces?.samples.contains { sample in
                 let boxes = sample.boxes ?? [sample.box].compactMap { $0 }
@@ -1101,7 +1137,9 @@ final class PlaybackSession {
                     let duration = try? await asset.load(.duration),
                     let rate = try? await video.load(.nominalFrameRate)
                 else { return }
-                guard !Task.isCancelled, player.currentItem === item else { return }
+                guard !Task.isCancelled, generation == cropRefreshGeneration,
+                    player.currentItem === item
+                else { return }
                 let upright = size.applying(transform)
                 let sourceW = abs(upright.width).rounded()
                 let sourceH = abs(upright.height).rounded()
@@ -1261,6 +1299,11 @@ final class PlaybackSession {
     /// this to prove a planar source is never fed to the packed BGRA scaler (user, 2026-12-24).
     func playbackCropFormats() -> (source: OSType?, output: OSType?) {
         cropPlaybackState.formats()
+    }
+
+    /// The window the playback compositor is using at seconds, for the self-check.
+    func playbackCropWindow(at seconds: Double) -> CropWindow? {
+        cropPlaybackState.window(at: seconds)
     }
 
     /// Opens the movie paused at its mapped or saved position once its duration is known, unless
@@ -1941,4 +1984,13 @@ final class PlaybackSession {
         advanceObserver = nil
     }
 
+}
+
+private struct PlaybackCropRequest: @unchecked Sendable {
+    let vertical: Bool
+    let frameCount: Int
+    let frame: (width: Int, height: Int)
+    let faces: CaptionFaces?
+    let group: ExportGroup
+    let content: CGRect?
 }

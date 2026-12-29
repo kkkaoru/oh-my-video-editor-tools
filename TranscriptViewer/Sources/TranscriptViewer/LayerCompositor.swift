@@ -10,7 +10,7 @@ final class LayerCompositionInstruction: NSObject, AVVideoCompositionInstruction
     let enablePostProcessing = false
     let containsTweening = false
     /// Every layer's track, so the compositor is handed each layer's frame.
-    let requiredSourceTrackIDs: [NSValue]?
+    nonisolated(unsafe) let requiredSourceTrackIDs: [NSValue]?
     /// No track alone is the picture: the stack is.
     let passthroughTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
 
@@ -41,7 +41,7 @@ final class LayerCompositionInstruction: NSObject, AVVideoCompositionInstruction
 final class LayerCompositor: NSObject, AVVideoCompositing {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let lock = NSLock()
-    private var renderContext: AVVideoCompositionRenderContext?
+    nonisolated(unsafe) private var renderContext: AVVideoCompositionRenderContext?
 
     let sourcePixelBufferAttributes: [String: any Sendable]? = [
         kCVPixelBufferPixelFormatTypeKey as String: [

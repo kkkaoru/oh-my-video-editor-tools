@@ -586,6 +586,10 @@ struct ExportJob: Sendable {
     let speakerFills: [String: CaptionFill]
     /// The movie's registered subtitle preset, drawn instead of its plan's own style.
     var style: MotionCaptionStyle? = nil
+    /// The movie's face track, for face-aware caption placement at the drawn size/crop.
+    var faces: CaptionFaces? = nil
+    /// The vertical face-anchored crop zoom, so exported captions clear the cropped face.
+    var verticalCropZoom: Double = 1
     let nameplate: MotionCaptionBitmap?
     /// Drawn instead of `nameplate` on the plan's `iconsHidden` frames.
     var iconless: MotionCaptionBitmap? = nil
@@ -1483,14 +1487,10 @@ final class ExportModel {
         guard groups.indices.contains(selectedGroupIndex), let frameSize else { return nil }
         let group = groups[selectedGroupIndex]
         if verticalCropEnabled, group.verticalCropEnabled {
-            let zoom = liveCropZoom()
-            let rect =
-                contentRect
-                ?? CGRect(
-                    x: 0, y: 0, width: frameSize.width, height: frameSize.height)
             return FaceCrop.verticalWindow(
-                zoom: zoom, center: (Double(rect.midX), Double(rect.midY)),
-                frame: (frameSize.width, frameSize.height), content: contentRect)
+                at: seconds, zoom: liveCropZoom(),
+                frame: (frameSize.width, frameSize.height), faces: faces,
+                content: contentRect)
         }
         guard let group = effectiveCropGroup(group, active: false) else { return nil }
         let range = group.ranges.first { $0.start <= seconds && seconds < $0.end }
@@ -1565,6 +1565,7 @@ final class ExportModel {
     func setGroupVerticalCrop(enabled: Bool) {
         guard groups.indices.contains(selectedGroupIndex) else { return }
         groups[selectedGroupIndex].verticalCropEnabled = enabled
+        if enabled { clearRangeCropZoomOverrides() }
         saveGroups()
     }
 
@@ -1572,7 +1573,20 @@ final class ExportModel {
     func setGroupCropZoom(_ zoom: Double) {
         guard groups.indices.contains(selectedGroupIndex) else { return }
         groups[selectedGroupIndex].cropZoom = CropWindow.clampedZoom(zoom)
+        clearRangeCropZoomOverrides()
         saveGroups()
+    }
+
+    /// A group zoom applies to every interval unless an interval override is intentionally
+    /// re-applied after the group change; stale per-range zoom=1 entries must not disable it.
+    private func clearRangeCropZoomOverrides() {
+        guard groups.indices.contains(selectedGroupIndex) else { return }
+        for index in groups[selectedGroupIndex].items.indices {
+            if case .range(var range) = groups[selectedGroupIndex].items[index] {
+                range.cropZoom = nil
+                groups[selectedGroupIndex].items[index] = .range(range)
+            }
+        }
     }
 
     /// A linked group's own saved crop settings, read from the other movie's sidecar.
@@ -2981,6 +2995,11 @@ final class ExportModel {
                         images: captions.countdown, startFrame: span.start, endFrame: span.end,
                         box: captions.countdownBox, fadeSeconds: CaptionStandIn.fadeSeconds)
             }
+        let selectedGroupForJob =
+            groups.indices.contains(selectedGroupIndex) ? groups[selectedGroupIndex] : nil
+        let verticalZoomForJob =
+            verticalCropEnabled && (selectedGroupForJob?.verticalCropEnabled ?? true)
+            ? liveCropZoom() : 1
         var job = ExportJob(
             movie: movie, plan: includesCaptions ? shown : nil,
             ranges: Self.jobRanges(ranges, pieces: pieces(), movie: movie).map {
@@ -2990,6 +3009,7 @@ final class ExportModel {
             },
             fill: captions.fill, shadow: captions.shadow,
             speakerFills: captions.speakerFills, style: captions.presetStyle,
+            faces: captions.captions?.faces, verticalCropZoom: verticalZoomForJob,
             nameplate: shown == nil ? nil : captions.underlay?.bitmap,
             iconless: shown == nil ? nil : captions.iconless?.bitmap,
             spanIcons: shown == nil ? [] : captions.spanIcons,
@@ -3312,8 +3332,16 @@ final class ExportModel {
                                     _ = try await CaptionExport.export(
                                         movie: titleless, plan: plan,
                                         ranges: [CaptionExportRange(start: 0, end: duration)],
+                                        faces: job.faces?.scaled(by: planScale),
+                                        verticalCropZoom: job.verticalCropZoom,
+                                        style: job.style?.scaled(by: planScale),
+                                        fill: job.fill,
+                                        shadow: job.shadow?.scaled(by: planScale),
+                                        speakerFills: job.speakerFills,
                                         output: finalTemp, allowBurned: false, music: nil,
-                                        audioCorrection: nil)
+                                        maxShortEdge: outputs720p ? 720 : nil,
+                                        audioCorrection: nil,
+                                        supersampleCaptions: outputs720p)
                                     if FileManager.default.fileExists(
                                         atPath: finalTemp.path(percentEncoded: false))
                                     {
@@ -3863,7 +3891,8 @@ final class ExportModel {
                         start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted,
                         showsCaptions: $0.showsCaptions)
                 },
-                layout: same ? nil : own?.layout, faces: same ? nil : own?.faces,
+                layout: same ? nil : own?.layout, faces: same ? job.faces : own?.faces,
+                verticalCropZoom: same ? job.verticalCropZoom : 1,
                 style: pieceStyle,
                 fill: drawnLook.fill, shadow: drawnLook.shadow,
                 speakerFills: drawnLook.fills,
@@ -4101,7 +4130,8 @@ final class ExportModel {
             return try await CropExport.run(job, progress: progress)
         }
         _ = try await CaptionExport.export(
-            movie: job.movie, plan: job.plan, ranges: job.ranges, style: job.style,
+            movie: job.movie, plan: job.plan, ranges: job.ranges,
+            faces: job.faces, verticalCropZoom: job.verticalCropZoom, style: job.style,
             fill: job.fill,
             shadow: job.shadow, speakerFills: job.speakerFills,
             nameplate: job.nameplate, iconless: job.iconless, spanIcons: job.spanIcons,

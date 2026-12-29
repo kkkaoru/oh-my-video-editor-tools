@@ -121,6 +121,80 @@ public struct CaptionOverlay {
     }
   }
 
+  /// One face top in the drawn canvas at the title's frames. A vertical face-anchored crop
+  /// centres the face, so a face of height h at zoom z has top H/2 - h*z/2; zoom 1 keeps its
+  /// source top. The earliest (highest) face over the title wins so no frame overlaps a face.
+  static func faceTop(
+    _ faces: CaptionFaces, startFrame: Int, endFrame: Int, zoom: Double, canvasHeight: Double
+  ) -> Double? {
+    let samples = faces.samples
+    guard !samples.isEmpty else { return nil }
+    var low = 0
+    var high = samples.count
+    while low < high {
+      let mid = (low + high) / 2
+      if samples[mid].frame < startFrame { low = mid + 1 } else { high = mid }
+    }
+    var index = max(0, low - 1)
+    var best: Double?
+    while index < samples.count && samples[index].frame <= endFrame {
+      let boxes = samples[index].boxes ?? [samples[index].box].compactMap { $0 }
+      for box in boxes where box.y > 0 {
+        let top = zoom > 1.0001 ? canvasHeight / 2 - box.h * zoom / 2 : box.y
+        best = best.map { min($0, top) } ?? top
+      }
+      index += 1
+    }
+    return best
+  }
+
+  /// Lift a caption block above any face it would cover at the drawn size. A vertical crop
+  /// moves and enlarges the face; the block is moved up to the same 60 px face gap used by
+  /// `aboveFace` and shrunk only when the safe zone above the face is too short.
+  static func avoidingFaces(
+    _ titles: [MotionCaptionTitle], plan: CaptionPlan, style: MotionCaptionStyle,
+    faces: CaptionFaces?, verticalCropZoom: Double
+  ) -> [MotionCaptionTitle] {
+    guard let faces, !faces.samples.isEmpty else { return titles }
+    let height = Double(plan.height)
+    let zoom = verticalCropZoom.isFinite ? max(1.0, verticalCropZoom) : 1.0
+    let safeTop = Double(plan.safeTop ?? Int((height / 10).rounded()))
+    let lineHeight = 150.0 / 82.95580110497238
+    let lineAdvance = 1.448
+    let ascent = 1.16
+    // The gap and padding are calibrated on the 1920-pixel reference canvas; scale them with
+    // the plan so a supersampled or downscaled export keeps the Viewer's geometry.
+    let referenceScale = max(Double(plan.width), Double(plan.height)) / 1920.0
+    let padding = 24.0 * referenceScale
+    let faceGap = 60.0 * referenceScale
+    return titles.map { title in
+      let own = title.style ?? style
+      let lines = Double(title.text.count { $0 == "\n" } + 1)
+      let box = lineHeight * own.fontSize + (lines - 1) * lineAdvance * own.fontSize
+      let top = height / 2 - title.y - padding - ascent * own.fontSize
+      guard let face = faceTop(
+        faces, startFrame: title.startFrame, endFrame: title.endFrame, zoom: zoom,
+        canvasHeight: height)
+      else { return title }
+      let limit = face - faceGap
+      if top + box <= limit { return title }
+      var chosen = own
+      var chosenBox = box
+      if limit - safeTop > 0 && chosenBox > limit - safeTop {
+        let scale = max(0.35, (limit - safeTop) / chosenBox)
+        chosen = own.scaled(by: scale)
+        chosenBox = lineHeight * chosen.fontSize + (lines - 1) * lineAdvance * chosen.fontSize
+      }
+      let newTop = max(safeTop, limit - chosenBox)
+      let newY = height / 2 - (newTop + padding + ascent * chosen.fontSize)
+      return MotionCaptionTitle(
+        text: title.text, startFrame: title.startFrame, endFrame: title.endFrame, x: title.x,
+        y: newY, graphemeFrames: title.graphemeFrames,
+        style: chosen == own ? title.style : chosen, alignment: title.alignment,
+        speaker: title.speaker)
+    }
+  }
+
   /// The plan's titles on its canvas, placed by `layout` (`faces` is needed by `aboveFace`).
   /// nil keeps the titles where they are: pass it only for a plan already resolved
   /// (`CaptionPlacement.resolve`); a version-2 plan as written needs at least `.plan` for its
@@ -130,7 +204,8 @@ public struct CaptionOverlay {
   public init(
     plan: CaptionPlan, layout: CaptionLayout? = nil, faces: CaptionFaces? = nil,
     style: MotionCaptionStyle? = nil, fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
-    speakerFills: [String: CaptionFill] = [:], underlay: MotionCaptionBitmap? = nil
+    speakerFills: [String: CaptionFill] = [:], underlay: MotionCaptionBitmap? = nil,
+    verticalCropZoom: Double = 1
   ) throws {
     let placed = try layout.map {
       try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
@@ -140,7 +215,10 @@ public struct CaptionOverlay {
     // A title the placement shrank carries its own style (the plan's, at its smaller face).
     // Drawn in a chosen style (a preset) it must keep the preset's look and only its face size:
     // the title's own style would draw it in style 20 (user, 2026-12-20, 75Qi 1:10:00.247).
-    let titles = Self.rewrapped(plan.titles, plan: plan, style: drawn).map { title in
+    let reflowed = Self.rewrapped(plan.titles, plan: plan, style: drawn)
+    let titles = Self.avoidingFaces(
+      reflowed, plan: plan, style: drawn, faces: faces, verticalCropZoom: verticalCropZoom
+    ).map { title in
       guard style != nil, let own = title.style else { return title }
       return title.styled(drawn.scaled(by: own.fontSize / plan.style.fontSize))
     }

@@ -270,7 +270,8 @@ public enum CaptionExport {
   ///   - progress: called with (frames written, frames in total) after each frame.
   public static func export(
     movie: URL, plan: CaptionPlan?, ranges: [CaptionExportRange]?, layout: CaptionLayout? = nil,
-    faces: CaptionFaces? = nil, style: MotionCaptionStyle? = nil, fill: CaptionFill? = nil,
+    faces: CaptionFaces? = nil, verticalCropZoom: Double = 1,
+    style: MotionCaptionStyle? = nil, fill: CaptionFill? = nil,
     shadow: CaptionShadow? = nil,
     speakerFills: [String: CaptionFill] = [:],
     nameplate: MotionCaptionBitmap? = nil, iconless: MotionCaptionBitmap? = nil,
@@ -351,9 +352,14 @@ public enum CaptionExport {
       let targetShadow = captionCanvas == canvas ? shadow : shadow?.scaled(by: factor)
       let targetStyle =
         captionCanvas == canvas ? style : style.map { $0.scaled(by: factor) }
+      // Faces are in the movie's canvas; the overlay draws on captionCanvas (which may be a
+      // supersampled multiple of it), so the face-avoidance geometry must use the same scale.
+      let overlayFaces =
+        faces?.scaled(by: Double(captionCanvas.width) / Double(canvas.width))
       var overlay = try CaptionOverlay(
-        plan: targetPlan, layout: nil, faces: nil, style: targetStyle, fill: fill,
-        shadow: targetShadow, speakerFills: speakerFills)
+        plan: targetPlan, layout: nil, faces: overlayFaces, style: targetStyle, fill: fill,
+        shadow: targetShadow, speakerFills: speakerFills,
+        verticalCropZoom: verticalCropZoom)
       overlay.spanIcons =
         captionCanvas == canvas
         ? spanIcons

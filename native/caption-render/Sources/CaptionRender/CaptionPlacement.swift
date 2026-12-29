@@ -152,6 +152,25 @@ public struct CaptionFaces: Codable, Equatable, Sendable {
   /// Strictly increasing delivery frames.
   public let samples: [Sample]
 
+  /// The same track in another canvas scale, for a plan already scaled to that canvas.
+  public func scaled(by factor: Double) -> CaptionFaces {
+    guard factor != 1 else { return self }
+    func scaledBox(_ box: Box) -> Box {
+      Box(x: box.x * factor, y: box.y * factor, w: box.w * factor, h: box.h * factor,
+          score: box.score)
+    }
+    return CaptionFaces(
+      version: version, clock: clock, rate: rate,
+      width: max(1, Int((Double(width) * factor).rounded())),
+      height: max(1, Int((Double(height) * factor).rounded())),
+      samples: samples.map { sample in
+        Sample(
+          frame: sample.frame, faceCount: sample.faceCount,
+          box: sample.box.map(scaledBox),
+          boxes: sample.boxes?.map(scaledBox))
+      })
+  }
+
   /// The face track in `data`, validated (exact key sets, as `replay.caption_faces`).
   public static func decode(_ data: Data) throws -> CaptionFaces {
     let shape = try JSONShape.of(data)

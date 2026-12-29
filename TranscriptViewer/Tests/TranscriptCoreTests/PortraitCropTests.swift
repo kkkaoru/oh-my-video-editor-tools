@@ -44,6 +44,36 @@ struct PortraitCropTests {
         #expect(zoomed?.height == 960)
     }
 
+    @Test func portraitVerticalWindowPansToEdgeWithoutBackground() {
+        for centerX in [382.0, 291.0] {
+            let window = FaceCrop.verticalWindow(
+                zoom: 1.3, center: (centerX, 960), frame: (width: 1080, height: 1920))
+            #expect(window?.width == 828)
+            #expect(window?.height == 1472)
+            #expect(window?.x == 0)
+        }
+    }
+
+    @Test func portraitVerticalTrackDoesNotOscillateZoomAtEdge() throws {
+        let data = Data(
+            """
+            {"version":2,"clock":"delivery","rate":30,"width":1080,"height":1920,
+             "source":{"model":"m","modelSha256":"a","file":"f","sha256":"b"},
+             "samples":[
+               {"frame":0,"boxes":[{"x":300.0,"y":900.0,"w":360.0,"h":360.0,"score":0.9}]},
+               {"frame":10,"boxes":[{"x":20.0,"y":900.0,"w":360.0,"h":360.0,"score":0.9}]},
+               {"frame":20,"boxes":[{"x":300.0,"y":900.0,"w":360.0,"h":360.0,"score":0.9}]}
+             ]}
+            """.utf8)
+        let faces = try CaptionFaces.decode(data)
+        let group = ExportGroup(name: "1", cropEnabled: true, cropZoom: 1.3)
+        let track = try #require(
+            FaceCrop.verticalPlaybackTrack(
+                frameCount: 21, frame: (1080, 1920), faces: faces, group: group))
+        #expect(Set(track.map(\.width)).count == 1)
+        #expect(track.allSatisfy { $0.width == 828 })
+    }
+
     @Test func liveCropWindowMovesSmoothlyBetweenRecognitionSamples() {
         let state = CropPlaybackState()
         let start = CropWindow(x: 0, y: 0, width: 608, height: 1080)
@@ -80,6 +110,33 @@ struct PortraitCropTests {
             #expect(Double(zoomed.y) > content.minY)
             #expect(Double(zoomed.y + zoomed.height) < content.maxY)
         }
+    }
+
+
+    @Test func verticalPlaybackTrackMovesWithTheCharacter() throws {
+        let data = Data(
+            """
+            {"version":2,"clock":"delivery","rate":30,"width":1080,"height":1920,
+             "source":{"model":"m","modelSha256":"a","file":"f","sha256":"b"},
+             "samples":[
+               {"frame":0,"boxes":[{"x":260.0,"y":1000.0,"w":180.0,"h":180.0,"score":0.9}]},
+               {"frame":10,"boxes":[{"x":700.0,"y":1000.0,"w":180.0,"h":180.0,"score":0.9}]}
+             ]}
+            """.utf8)
+        let faces = try CaptionFaces.decode(data)
+        let group = ExportGroup(name: "1", cropEnabled: true, cropZoom: 1.0)
+        let content = CGRect(x: 0, y: 656, width: 1080, height: 608)
+        let track = try #require(
+            FaceCrop.verticalPlaybackTrack(
+                frameCount: 11, frame: (1080, 1920), faces: faces, group: group,
+                content: content))
+        #expect(track.count == 11)
+        #expect(track.allSatisfy { $0.width == 342 && $0.height == 608 })
+        #expect(track[0].x < track[10].x)
+        let state = CropPlaybackState()
+        state.update(track: track, rate: 30)
+        #expect(state.window(at: 0) == track[0])
+        #expect(state.window(at: 10.0 / 30.0) == track[10])
     }
 
     @Test func cropScaleKeeps108AndUsesRange() {

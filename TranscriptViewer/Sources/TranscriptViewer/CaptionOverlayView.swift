@@ -18,6 +18,8 @@ struct CaptionOverlaySettings {
     /// The video's registered subtitle preset, drawn instead of the plan's own style; nil keeps
     /// the plan's (style 20).
     var style: MotionCaptionStyle? = nil
+    var faces: CaptionFaces? = nil
+    var verticalCropZoom: Double = 1
     var showsCaptions = false
     var underlay: CaptionUnderlayImage?
     var safeZone: CaptionUnderlayImage? = nil
@@ -87,6 +89,7 @@ final class CaptionOverlayView: NSView {
             || settings.shadow != self.settings.shadow
             || settings.speakerFills != self.settings.speakerFills
             || settings.style != self.settings.style
+            || settings.verticalCropZoom != self.settings.verticalCropZoom
         self.settings = settings
         if replaced || self.player !== player { stopObserving() }
         if replaced {
@@ -95,8 +98,9 @@ final class CaptionOverlayView: NSView {
                 // Already placed: no layout, so hiding a speaker moves no other caption.
                 overlay = try settings.plan.map {
                     var made = try CaptionOverlay(
-                        plan: $0, style: settings.style, fill: settings.fill,
-                        shadow: settings.shadow, speakerFills: settings.speakerFills)
+                        plan: $0, faces: settings.faces, style: settings.style, fill: settings.fill,
+                        shadow: settings.shadow, speakerFills: settings.speakerFills,
+                        verticalCropZoom: settings.verticalCropZoom)
                     made.spanIcons = settings.spanIcons
                     return made
                 }

@@ -164,8 +164,11 @@ final class CaptionsModel {
     /// The open movie's caption position, as saved beside it (`<stem>.caption-layout.json`).
     private(set) var layout = CaptionLayout.plan
     /// The open movie's registered subtitle preset, as stored beside it
-    /// (`<stem>.subtitle-preset.json`); nil draws its plan's own style (style 20).
+    /// (`<stem>.subtitle-preset.json`); nil draws the 100pt standard style.
     private(set) var preset: SubtitlePresetSelection?
+    /// The vertical face-anchored crop zoom used by playback; face-aware caption placement
+    /// transforms face tops by this zoom so captions stay above the cropped face.
+    var verticalCropZoom: Double = 1
     /// Speakers hidden in the open movie (`CaptionPlan.unassigned`: titles without one).
     var hiddenSpeakers: Set<String> = [] { didSet { refresh() } }
     /// The plan placed by `layout` without the hidden speakers: what is drawn and exported.
@@ -674,6 +677,7 @@ final class CaptionsModel {
         CaptionOverlaySettings(
             captions: captions, plan: placed, revision: revision, fill: fill,
             shadow: shadow, speakerFills: speakerFills, style: presetStyle,
+            faces: captions?.faces, verticalCropZoom: verticalCropZoom,
             showsCaptions: isShown && sectionShowsCaptions, underlay: underlay,
             safeZone: safeZone, iconless: iconless, spanIcons: spanIcons,
             standIn: previewImage ?? effectiveStandIn,
